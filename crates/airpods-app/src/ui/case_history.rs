@@ -1,0 +1,182 @@
+use crate::config::Language;
+use airpods_protocol::AirPodsSnapshot;
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Default)]
+pub(super) struct CaseHistory(Option<Sample>);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Sample {
+    name: String,
+    pid: u16,
+    percent: u8,
+    measured: u64,
+}
+
+impl Sample {
+    fn matches(&self, snap: &AirPodsSnapshot) -> bool {
+        self.pid == snap.model.product_id() && self.name == snap.device_name
+    }
+}
+
+fn path() -> std::path::PathBuf {
+    crate::log_path().with_file_name("case-reading.json")
+}
+
+impl CaseHistory {
+    pub(super) fn load() -> Self {
+        Self(
+            std::fs::read(path())
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok()),
+        )
+    }
+
+    pub(super) fn observe(&mut self, snap: &AirPodsSnapshot) {
+        let Some((percent, at)) = snap.last_exact_case else {
+            return;
+        };
+        let Ok(elapsed) = at.duration_since(UNIX_EPOCH) else {
+            return;
+        };
+        let measured = elapsed.as_secs();
+        if !snap.model.is_known() || snap.device_name.is_empty() || percent > 100 {
+            return;
+        }
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|s| s.matches(snap) && s.percent == percent && s.measured == measured)
+        {
+            return;
+        }
+        self.0 = Some(Sample {
+            name: snap.device_name.clone(),
+            pid: snap.model.product_id(),
+            percent,
+            measured,
+        });
+        if let Ok(data) = serde_json::to_vec(&self.0)
+            && let Err(err) = std::fs::write(path(), data)
+        {
+            crate::log_line(&format!("Cannot save case reading: {err}"));
+        }
+    }
+
+    // Apply history only to a display copy, never to lid, wear or audio logic.
+    pub(super) fn popup_snapshot<'a>(
+        &self,
+        snap: &'a AirPodsSnapshot,
+        now: SystemTime,
+    ) -> std::borrow::Cow<'a, AirPodsSnapshot> {
+        use std::borrow::Cow;
+        if snap.case_level.as_percent().is_some() {
+            return Cow::Borrowed(snap);
+        }
+        let Some(s) = self.0.as_ref() else {
+            return Cow::Borrowed(snap);
+        };
+        let age = now
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| d.as_secs().checked_sub(s.measured));
+        if !s.matches(snap)
+            || s.percent > 100
+            || !matches!(age, Some(0..1800))
+            || (snap.last_case_signal_at.is_some() && s.percent >= 10)
+        {
+            return Cow::Borrowed(snap);
+        }
+        let mut display = snap.clone();
+        display.case_level = airpods_protocol::BatteryLevel::Percent(s.percent);
+        display.case_level_cached = true;
+        display.case_charging = false;
+        Cow::Owned(display)
+    }
+
+    pub(super) fn reading(
+        &self,
+        snap: &AirPodsSnapshot,
+        lang: Language,
+        now: SystemTime,
+    ) -> Option<(u8, String)> {
+        let s = self.0.as_ref()?;
+        if !s.matches(snap)
+            || s.percent > 100
+            || snap.case_charging
+            || snap
+                .case_level
+                .as_percent()
+                .is_some_and(|p| !snap.case_level_cached || p != s.percent)
+        {
+            return None;
+        }
+        let age = now
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs()
+            .checked_sub(s.measured)?;
+        let caption = match (lang, age) {
+            (_, 86400..) => return None,
+            (Language::Ru, 0..60) => "<1 мин назад".into(),
+            (Language::En, 0..60) => "<1 min ago".into(),
+            (Language::Ru, 60..3600) => format!("{} мин назад", age / 60),
+            (Language::En, 60..3600) => format!("{} min ago", age / 60),
+            (Language::Ru, _) => format!("{} ч назад", age / 3600),
+            (Language::En, _) => format!("{} h ago", age / 3600),
+        };
+        Some((s.percent, caption))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airpods_protocol::{AirPodsModel, BatteryLevel};
+    use std::time::Duration;
+
+    #[test]
+    fn history_is_scoped_and_never_overrides_live_data() {
+        let mut snap = AirPodsSnapshot {
+            model: AirPodsModel::AirPods5Wireless,
+            ..Default::default()
+        };
+        let history = CaseHistory(Some(Sample {
+            name: snap.device_name.clone(),
+            pid: 0x2030,
+            percent: 7,
+            measured: 100,
+        }));
+        let read = |s: &AirPodsSnapshot, t| {
+            history.reading(s, Language::Ru, UNIX_EPOCH + Duration::from_secs(t))
+        };
+        assert_eq!(read(&snap, 7300), Some((7, "2 ч назад".into())));
+        let at = UNIX_EPOCH + Duration::from_secs(200);
+        let display = history.popup_snapshot(&snap, at);
+        assert_eq!(display.case_level, BatteryLevel::Percent(7));
+        assert!(display.case_level_cached && !display.case_charging);
+        assert_eq!(display.last_case_signal_at, None);
+        assert_eq!(
+            history
+                .popup_snapshot(&snap, at + Duration::from_secs(1800))
+                .case_level,
+            BatteryLevel::Unknown
+        );
+        assert!(read(&snap, 99).is_none());
+        assert!(read(&snap, 86500).is_none());
+        snap.case_level = BatteryLevel::Percent(0);
+        assert_eq!(
+            history.popup_snapshot(&snap, at).case_level,
+            BatteryLevel::Percent(0)
+        );
+        assert!(read(&snap, 200).is_none());
+        snap.case_level = BatteryLevel::Unknown;
+        snap.device_name.push('X');
+        assert_eq!(
+            history.popup_snapshot(&snap, at).case_level,
+            BatteryLevel::Unknown
+        );
+        assert!(read(&snap, 200).is_none());
+    }
+}

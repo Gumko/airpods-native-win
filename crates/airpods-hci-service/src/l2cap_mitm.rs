@@ -1,0 +1,1652 @@
+use airpods_protocol::aap::{
+    AAP_L2CAP_PSM, encode_claim_connection, encode_enable_features, encode_handshake,
+    encode_subscribe_notifications,
+};
+use std::collections::{HashMap, VecDeque};
+
+/// Private high Local CID reserved for our injected AAP L2CAP channel so it never collides
+/// with Windows `BthPort.sys` dynamic CIDs (`0x0040..0x0FFF`).
+pub const LOCAL_AAP_CID: u16 = 0x7F01;
+
+/// L2CAP Signaling Channel CID for Bluetooth Classic ACL.
+const L2CAP_SIGNALING_CID: u16 = 0x0001;
+
+/// Default controller ACL payload MTU for safe outbound fragmentation
+/// (matches 1024-byte Qualcomm FastConnect 7800 `HC_ACL_Data_Packet_Length` with 4-byte margin).
+pub const DEFAULT_ACL_FRAG_SIZE: usize = 1020;
+
+/// Conservative default Classic ACL controller credit pool (Qualcomm FastConnect 7800 reports 7 via `0x1005`).
+pub const DEFAULT_CLASSIC_MAX_BUFFERS: usize = 7;
+
+// HCI Event Codes
+const HCI_EVT_CONN_COMPLETE: u8 = 0x03;
+const HCI_EVT_CONN_REQUEST: u8 = 0x04;
+const HCI_EVT_DISCONN_COMPLETE: u8 = 0x05;
+const HCI_EVT_ENCRYPTION_CHANGE: u8 = 0x08;
+const HCI_EVT_COMMAND_COMPLETE: u8 = 0x0E;
+const HCI_EVT_NUM_COMPLETED_PACKETS: u8 = 0x13;
+
+// L2CAP Signaling Command Codes
+const L2CAP_CMD_REJECT: u8 = 0x01;
+const L2CAP_CONN_REQ: u8 = 0x02;
+const L2CAP_CONN_RSP: u8 = 0x03;
+const L2CAP_CONF_REQ: u8 = 0x04;
+const L2CAP_CONF_RSP: u8 = 0x05;
+const L2CAP_DISCONN_REQ: u8 = 0x06;
+const L2CAP_DISCONN_RSP: u8 = 0x07;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum L2capState {
+    Idle,
+    WaitingForEncryption,
+    ConnReqSent {
+        sig_id: u8,
+    },
+    Configuring {
+        remote_cid: u16,
+        local_cfg_done: bool,
+        remote_cfg_done: bool,
+        sig_id: u8,
+    },
+    Open {
+        remote_cid: u16,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MitmEventAction {
+    /// Forward the (possibly credit-adjusted) HCI Event to Windows `BthPort.sys`.
+    Forward(Vec<u8>),
+    /// Consume completely (e.g. a Number Of Completed Packets solely for our injected TX).
+    Consume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MitmAclRxAction {
+    /// Forward untouched to Windows `BthPort.sys` (all other devices: Xbox gamepad, mice, A2DP, AVRCP).
+    Forward,
+    /// Forward a rebuilt ACL packet (e.g. compound/reassembled `CID 0x0001` with private AAP commands stripped).
+    ForwardRebuilt(Vec<u8>),
+    /// Consume (belongs exclusively to our private L2CAP `LOCAL_AAP_CID` / signaling `sig_id`).
+    Consume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastTx {
+    Target,
+    OtherClassic(u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AapInitStage {
+    NotStarted,
+    HandshakeSent,
+    FeaturesSent,
+    Subscribed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AclOwner {
+    Windows,
+    Aap,
+}
+
+/// Pure-Rust Bluetooth Classic HCI/ACL/L2CAP multiplexer for opening and maintaining
+/// Apple Accessory Protocol (`PSM 0x1001`) alongside Windows' native Bluetooth stack.
+///
+/// Key isolation guarantees:
+/// - Only inspects the single `acl_handle` matching `target_bd_addr` (the paired AirPods).
+/// - Leaves every other connected device (Xbox gamepad, mice, keyboards, BLE) 100% untouched.
+/// - Reconciles `HCI_Number_Of_Completed_Packets` (`0x13`) credits for all injected TX packets
+///   so Windows `BthPort.sys` controller flow control stays exact.
+pub struct L2capMitm {
+    target_bd_addr: [u8; 6],
+    safe_mode: bool,
+    encrypted: bool,
+    acl_handle: Option<u16>,
+    state: L2capState,
+    aap_stage: AapInitStage,
+    settings_burst_seen: bool,
+    settings_reasked: bool,
+    next_sig_id: u8,
+    acl_frag_size: usize,
+    classic_max_buffers: usize,
+    /// Actual Bulk OUT submission order on the target handle. Queued packets have no credits.
+    in_flight: VecDeque<AclOwner>,
+    /// In-flight packet counts for non-target Classic ACL handles (`0x03` `link_type == 0x01`),
+    /// keeping LE mouse/keyboard/Xbox handles (`0x3E`, separate 16-slot LE pool) isolated.
+    other_classic_in_flight: HashMap<u16, usize>,
+    last_tx: Option<LastTx>,
+    /// Remaining bytes of a Windows L2CAP PDU. AAP must not split its ACL fragments.
+    windows_fragment_remaining: usize,
+    /// Partial L2CAP reassembly buffer for RX packets on `acl_handle`.
+    rx_reassembly: Vec<u8>,
+    rx_expected_total_len: usize,
+    rx_target_cid: u16,
+    rx_buffering_for_us: bool,
+    /// Passively observed `LE_Set_Scan_Enable` (`0x200C`) / `LE_Set_Extended_Scan_Enable` (`0x2042`).
+    le_scan_enabled: Option<bool>,
+    /// Last HCI `Disconnection Complete` (`0x05`) reason byte for `target_bd_addr`.
+    last_disconnect_reason: Option<u8>,
+    /// Latched when `HCI_Connection_Request` (`0x04`, ACL) arrives from `target_bd_addr`.
+    pending_incoming_acl: bool,
+    /// Outbound HCI ACL frames ready to transmit directly to the physical USB Bulk OUT pipe.
+    tx_queue: VecDeque<Vec<u8>>,
+    /// Decoded inbound raw AAP payloads ready to broadcast to Named Pipe IPC clients.
+    inbound_aap: VecDeque<Vec<u8>>,
+    pub packets_rx: u64,
+    pub packets_tx: u64,
+}
+
+impl L2capMitm {
+    /// Creates a new MITM state machine targeting a paired AirPods Bluetooth address (`u64` big-endian
+    /// as returned by Win32 `BLUETOOTH_ADDRESS.ullLong`, stored internally as 6-byte HCI little-endian).
+    pub fn new(target_bt_addr_u64: u64) -> Self {
+        let be = target_bt_addr_u64.to_be_bytes();
+        // HCI Connection Complete encodes BD_ADDR in little-endian byte order!
+        let target_bd_addr = [be[7], be[6], be[5], be[4], be[3], be[2]];
+        Self {
+            target_bd_addr,
+            safe_mode: false,
+            encrypted: false,
+            acl_handle: None,
+            state: L2capState::Idle,
+            aap_stage: AapInitStage::NotStarted,
+            settings_burst_seen: false,
+            settings_reasked: false,
+            next_sig_id: 0xE1,
+            acl_frag_size: DEFAULT_ACL_FRAG_SIZE,
+            classic_max_buffers: DEFAULT_CLASSIC_MAX_BUFFERS,
+            in_flight: VecDeque::new(),
+            other_classic_in_flight: HashMap::new(),
+            last_tx: None,
+            windows_fragment_remaining: 0,
+            rx_reassembly: Vec::new(),
+            rx_expected_total_len: 0,
+            rx_target_cid: 0,
+            rx_buffering_for_us: false,
+            le_scan_enabled: None,
+            last_disconnect_reason: None,
+            pending_incoming_acl: false,
+            tx_queue: VecDeque::new(),
+            inbound_aap: VecDeque::new(),
+            packets_rx: 0,
+            packets_tx: 0,
+        }
+    }
+
+    pub fn set_safe_mode(&mut self, enabled: bool) {
+        if self.safe_mode == enabled {
+            return;
+        }
+        self.safe_mode = enabled;
+        if enabled {
+            self.disconnect_aap_cleanly();
+        } else if self.encrypted
+            && let Some(handle) = self.acl_handle
+        {
+            // The ACL can remain encrypted throughout game mode. Windows won't
+            // generate another encryption-change event just because we resumed.
+            self.initiate_l2cap_aap(handle);
+        }
+    }
+
+    pub fn is_safe_mode(&self) -> bool {
+        self.safe_mode
+    }
+
+    pub fn is_aap_open(&self) -> bool {
+        matches!(self.state, L2capState::Open { .. })
+    }
+
+    pub fn acl_handle(&self) -> Option<u16> {
+        self.acl_handle
+    }
+
+    pub fn le_scan_enabled(&self) -> Option<bool> {
+        self.le_scan_enabled
+    }
+
+    pub fn last_disconnect_reason(&self) -> Option<u8> {
+        self.last_disconnect_reason
+    }
+
+    pub fn take_incoming_acl_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_incoming_acl)
+    }
+
+    pub fn total_classic_in_flight(&self) -> usize {
+        self.in_flight.len() + self.other_classic_in_flight.values().sum::<usize>()
+    }
+
+    pub fn has_pending_aap_tx(&self) -> bool {
+        !self.tx_queue.is_empty() && self.windows_fragment_remaining == 0
+    }
+
+    pub fn at_classic_credit_cap(&self) -> bool {
+        self.total_classic_in_flight() >= self.classic_max_buffers
+    }
+
+    /// Passively observes host-to-controller HCI commands on EP0 OUT without mutating or consuming them.
+    pub fn on_hci_command(&mut self, cmd: &[u8]) {
+        if cmd.len() < 3 {
+            return;
+        }
+        let opcode = u16::from_le_bytes([cmd[0], cmd[1]]);
+        let param_len = cmd[2] as usize;
+        if cmd.len() < 3 + param_len {
+            return;
+        }
+        let params = &cmd[3..3 + param_len];
+        // HCI_LE_Set_Scan_Enable (0x200C) & HCI_LE_Set_Extended_Scan_Enable (0x2042)
+        if matches!(opcode, 0x200C | 0x2042) && !params.is_empty() {
+            self.le_scan_enabled = Some(params[0] != 0);
+        }
+    }
+
+    /// Softens Windows `DeviceWatcher` 50-100% duty-cycle Active LE scan parameters
+    /// (`0x2041` / `0x200B`, e.g. `11.25 ms / 11.25 ms`) to low-duty-cycle scanning so the
+    /// 2.4 GHz radio is not starved during Classic A2DP audio and AirPods bud handoffs.
+    ///
+    /// Leaves `HCI_Write_Automatic_Flush_Timeout` (`0x0C28`) at Windows' native 95.6 ms so stale
+    /// A2DP packets from a Primary<->Secondary handoff are flushed instead of bursting late and
+    /// causing a second decoder resync glitch.
+    ///
+    /// Returns `true` if `cmd` was modified. Strict no-op in Safe/Game Mode.
+    pub fn rewrite_hci_command(&mut self, cmd: &mut [u8]) -> bool {
+        if self.safe_mode || cmd.len() < 3 {
+            return false;
+        }
+        let opcode = u16::from_le_bytes([cmd[0], cmd[1]]);
+        let param_len = cmd[2] as usize;
+        if cmd.len() < 3 + param_len {
+            return false;
+        }
+        let params = &mut cmd[3..3 + param_len];
+
+        match opcode {
+            // HCI_LE_Set_Extended_Scan_Parameters (OGF 0x08, OCF 0x0041)
+            0x2041 if params.len() >= 8 => {
+                let phy_count = (params[2] & 0x05).count_ones() as usize;
+                if phy_count == 0 || params.len() < 3 + phy_count * 5 {
+                    return false;
+                }
+                let mut changed = false;
+                for i in 0..phy_count {
+                    let base = 3 + i * 5;
+                    let interval = u16::from_le_bytes([params[base + 1], params[base + 2]]);
+                    let window = u16::from_le_bytes([params[base + 3], params[base + 4]]);
+                    if interval <= 0x0030 && window.saturating_mul(2) >= interval {
+                        let (new_type, new_interval, new_window) = if self.acl_handle.is_some() {
+                            // Connected to AirPods: Passive 12.5 ms / 100 ms (12.5% duty, zero SCAN_REQ TX).
+                            (0x00u8, 0x00A0u16, 0x0014u16)
+                        } else {
+                            // Idle/disconnected: preserve Scan_Type for OS pairing, cap at 25% duty (15 ms / 60 ms).
+                            (params[base], 0x0060u16, 0x0018u16)
+                        };
+                        params[base] = new_type;
+                        params[base + 1..base + 3].copy_from_slice(&new_interval.to_le_bytes());
+                        params[base + 3..base + 5].copy_from_slice(&new_window.to_le_bytes());
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            // HCI_LE_Set_Scan_Parameters (legacy, OGF 0x08, OCF 0x000B)
+            0x200B if params.len() == 7 => {
+                let interval = u16::from_le_bytes([params[1], params[2]]);
+                let window = u16::from_le_bytes([params[3], params[4]]);
+                if interval <= 0x0030 && window.saturating_mul(2) >= interval {
+                    let (new_type, new_interval, new_window) = if self.acl_handle.is_some() {
+                        (0x00u8, 0x00A0u16, 0x0014u16)
+                    } else {
+                        (params[0], 0x0060u16, 0x0018u16)
+                    };
+                    params[0] = new_type;
+                    params[1..3].copy_from_slice(&new_interval.to_le_bytes());
+                    params[3..5].copy_from_slice(&new_window.to_le_bytes());
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Called only by the single Bulk OUT worker, immediately before submitting to USB.
+    pub fn pop_tx_acl(&mut self) -> Option<Vec<u8>> {
+        if self.windows_fragment_remaining != 0 || self.at_classic_credit_cap() {
+            return None;
+        }
+        let packet = self.tx_queue.pop_front()?;
+        self.in_flight.push_back(AclOwner::Aap);
+        self.last_tx = Some(LastTx::Target);
+        Some(packet)
+    }
+
+    pub fn next_is_continuation(&self) -> bool {
+        self.tx_queue
+            .front()
+            .is_some_and(|acl| acl[1] & 0x30 == 0x10)
+    }
+
+    /// Returns true if this write belongs to a tracked Classic handle and needs rollback on failure.
+    pub fn begin_windows_tx(&mut self, acl: &[u8]) -> bool {
+        if acl.len() < 4 || u16::from_le_bytes([acl[2], acl[3]]) as usize != acl.len() - 4 {
+            return false;
+        }
+        let flags = u16::from_le_bytes([acl[0], acl[1]]);
+        let handle = flags & 0x0fff;
+        if self.acl_handle != Some(handle) {
+            if let Some(other_cnt) = self.other_classic_in_flight.get_mut(&handle) {
+                *other_cnt += 1;
+                self.last_tx = Some(LastTx::OtherClassic(handle));
+                return true;
+            }
+            return false;
+        }
+        let data = &acl[4..];
+        self.windows_fragment_remaining = match (flags >> 12) & 3 {
+            1 => self.windows_fragment_remaining.saturating_sub(data.len()),
+            0 | 2 if data.len() >= 2 => {
+                let total = 4 + u16::from_le_bytes([data[0], data[1]]) as usize;
+                total.saturating_sub(data.len())
+            }
+            _ => 0,
+        };
+        self.in_flight.push_back(AclOwner::Windows);
+        self.last_tx = Some(LastTx::Target);
+        true
+    }
+
+    /// No later write can have started, but the interrupt reader may already have completed
+    /// earlier packets or cleared the ledger on disconnect.
+    pub fn abort_tx(&mut self) {
+        match self.last_tx.take() {
+            Some(LastTx::OtherClassic(handle)) => {
+                if let Some(cnt) = self.other_classic_in_flight.get_mut(&handle) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+            }
+            Some(LastTx::Target) | None => match self.in_flight.pop_back() {
+                Some(AclOwner::Windows) => self.windows_fragment_remaining = 0,
+                Some(AclOwner::Aap) => {
+                    while self.next_is_continuation() {
+                        self.tx_queue.pop_front();
+                    }
+                }
+                None => {}
+            },
+        }
+    }
+
+    pub fn reset_link(&mut self) {
+        self.acl_handle = None;
+        self.encrypted = false;
+        self.state = L2capState::Idle;
+        self.aap_stage = AapInitStage::NotStarted;
+        self.settings_burst_seen = false;
+        self.settings_reasked = false;
+        self.in_flight.clear();
+        self.last_tx = None;
+        self.windows_fragment_remaining = 0;
+        self.pending_incoming_acl = false;
+        self.tx_queue.clear();
+        self.inbound_aap.clear();
+        self.rx_reassembly.clear();
+        self.rx_buffering_for_us = false;
+    }
+
+    pub fn pop_inbound_aap(&mut self) -> Option<Vec<u8>> {
+        self.inbound_aap.pop_front()
+    }
+
+    /// Queues an outbound AAP command payload (e.g. ANC / Adaptive / Conversation Awareness)
+    /// over our open L2CAP `PSM 0x1001` channel.
+    pub fn queue_aap_payload(&mut self, aap_bytes: &[u8]) -> Result<(), &'static str> {
+        if self.safe_mode {
+            return Err("Safe/Game Mode is active");
+        }
+        let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) else {
+            return Err("AAP L2CAP 0x1001 channel is not open");
+        };
+        if aap_bytes.len() > u16::MAX as usize {
+            return Err("AAP payload exceeds the L2CAP length field");
+        }
+        self.enqueue_l2cap_pdu(handle, remote_cid, aap_bytes);
+        self.packets_tx = self.packets_tx.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn disconnect_aap_cleanly(&mut self) {
+        if let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) {
+            let sig_id = self.alloc_sig_id();
+            let mut body = Vec::with_capacity(8);
+            body.push(L2CAP_DISCONN_REQ);
+            body.push(sig_id);
+            body.extend_from_slice(&4u16.to_le_bytes());
+            body.extend_from_slice(&remote_cid.to_le_bytes());
+            body.extend_from_slice(&LOCAL_AAP_CID.to_le_bytes());
+            self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &body);
+        }
+        self.state = L2capState::Idle;
+        self.aap_stage = AapInitStage::NotStarted;
+        self.settings_burst_seen = false;
+        self.settings_reasked = false;
+        self.rx_reassembly.clear();
+        self.rx_buffering_for_us = false;
+    }
+
+    /// Processes an inbound USB Interrupt IN packet (HCI Event) from the physical BT adapter.
+    pub fn on_hci_event(&mut self, evt: &[u8]) -> MitmEventAction {
+        if evt.len() < 2 {
+            return MitmEventAction::Forward(evt.to_vec());
+        }
+        let code = evt[0];
+        let param_len = evt[1] as usize;
+        if evt.len() < 2 + param_len {
+            return MitmEventAction::Forward(evt.to_vec());
+        }
+        let params = &evt[2..2 + param_len];
+
+        match code {
+            HCI_EVT_CONN_REQUEST if params.len() >= 10 => {
+                // params: [bd_addr(6 LE), class_of_device(3), link_type(1: 0x01 = ACL)]
+                if params[0..6] == self.target_bd_addr
+                    && params[9] == 0x01
+                    && self.acl_handle.is_none()
+                {
+                    self.pending_incoming_acl = true;
+                }
+                MitmEventAction::Forward(evt.to_vec())
+            }
+            HCI_EVT_CONN_COMPLETE if params.len() >= 11 => {
+                // params: [status(1), handle(2 LE), bd_addr(6 LE), link_type(1), enc_enabled(1)]
+                let status = params[0];
+                let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+                let link_type = params[9]; // 0x01 = ACL
+                if status == 0 && link_type == 0x01 {
+                    if params[3..9] == self.target_bd_addr {
+                        self.other_classic_in_flight.remove(&handle);
+                        self.reset_link();
+                        self.last_disconnect_reason = None;
+                        self.acl_handle = Some(handle);
+                        self.state = L2capState::WaitingForEncryption;
+                        let enc_enabled = params[10];
+                        self.encrypted = enc_enabled != 0;
+                        if enc_enabled != 0 && !self.safe_mode {
+                            self.initiate_l2cap_aap(handle);
+                        }
+                    } else {
+                        self.other_classic_in_flight.insert(handle, 0);
+                    }
+                }
+                MitmEventAction::Forward(evt.to_vec())
+            }
+            HCI_EVT_ENCRYPTION_CHANGE if params.len() >= 4 => {
+                // params: [status(1), handle(2 LE), enc_enabled(1)]
+                let status = params[0];
+                let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+                let enc_enabled = params[3];
+                if status == 0 && self.acl_handle == Some(handle) {
+                    self.encrypted = enc_enabled != 0;
+                }
+                if status == 0
+                    && enc_enabled != 0
+                    && self.acl_handle == Some(handle)
+                    && matches!(
+                        self.state,
+                        L2capState::WaitingForEncryption | L2capState::Idle
+                    )
+                    && !self.safe_mode
+                {
+                    self.initiate_l2cap_aap(handle);
+                }
+                MitmEventAction::Forward(evt.to_vec())
+            }
+            HCI_EVT_DISCONN_COMPLETE if params.len() >= 4 => {
+                let status = params[0];
+                let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
+                let reason = params[3];
+                if status == 0 {
+                    if self.acl_handle == Some(handle) {
+                        self.last_disconnect_reason = Some(reason);
+                        self.reset_link();
+                    } else {
+                        self.other_classic_in_flight.remove(&handle);
+                    }
+                }
+                MitmEventAction::Forward(evt.to_vec())
+            }
+            // Successful HCI Reset (opcode 0x0C03) invalidates all connection handles & disables LE scan.
+            HCI_EVT_COMMAND_COMPLETE if matches!(params, [_, 0x03, 0x0c, 0]) => {
+                self.other_classic_in_flight.clear();
+                if self.le_scan_enabled.is_some() {
+                    self.le_scan_enabled = Some(false);
+                }
+                self.reset_link();
+                MitmEventAction::Forward(evt.to_vec())
+            }
+            // Successful HCI Read_Buffer_Size (opcode 0x1005) reports controller Classic ACL MTU & buffer count.
+            HCI_EVT_COMMAND_COMPLETE
+                if params.len() >= 9 && params[1..3] == [0x05, 0x10] && params[3] == 0 =>
+            {
+                let acl_mtu = u16::from_le_bytes([params[4], params[5]]) as usize;
+                let acl_pkts = u16::from_le_bytes([params[7], params[8]]) as usize;
+                if acl_mtu >= 27 {
+                    self.acl_frag_size = acl_mtu.min(DEFAULT_ACL_FRAG_SIZE);
+                }
+                if acl_pkts > 0 {
+                    self.classic_max_buffers = acl_pkts;
+                }
+                MitmEventAction::Forward(evt.to_vec())
+            }
+            HCI_EVT_NUM_COMPLETED_PACKETS
+                if !params.is_empty()
+                    && (!self.in_flight.is_empty() || !self.other_classic_in_flight.is_empty()) =>
+            {
+                self.reconcile_completed_packets_event(evt)
+            }
+            _ => MitmEventAction::Forward(evt.to_vec()),
+        }
+    }
+
+    /// Processes an inbound USB Bulk IN packet (HCI ACL Data RX) from the physical BT adapter.
+    ///
+    /// Returns `MitmAclRxAction::Forward` for every packet not belonging to our private L2CAP channel
+    /// (zero impact on Xbox gamepad, mice, keyboards, A2DP stereo, AVRCP, SDP, RFCOMM).
+    pub fn on_acl_rx(&mut self, acl: &[u8]) -> MitmAclRxAction {
+        if self.safe_mode || acl.len() < 4 {
+            return MitmAclRxAction::Forward;
+        }
+        let Some(target_handle) = self.acl_handle else {
+            return MitmAclRxAction::Forward;
+        };
+
+        let handle_flags = u16::from_le_bytes([acl[0], acl[1]]);
+        let handle = handle_flags & 0x0FFF;
+        if handle != target_handle {
+            return MitmAclRxAction::Forward;
+        }
+
+        let pb_flag = (handle_flags >> 12) & 0x03;
+        let data_len = u16::from_le_bytes([acl[2], acl[3]]) as usize;
+        if acl.len() < 4 + data_len {
+            return MitmAclRxAction::Forward;
+        }
+        let payload = &acl[4..4 + data_len];
+
+        match pb_flag {
+            // 0b10 = First automatically flushable L2CAP fragment
+            0x02 => {
+                // A fresh start invalidates any truncated PDU. Otherwise a continuation
+                // on a Windows channel could be consumed as the tail of an old AAP frame.
+                self.rx_buffering_for_us = false;
+                self.rx_reassembly.clear();
+                if payload.len() < 4 {
+                    return MitmAclRxAction::Forward;
+                }
+                let l2cap_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+                let cid = u16::from_le_bytes([payload[2], payload[3]]);
+                let body = &payload[4..];
+
+                if cid == LOCAL_AAP_CID {
+                    if body.len() >= l2cap_len {
+                        self.handle_inbound_aap_frame(&body[..l2cap_len]);
+                    } else {
+                        self.rx_reassembly.extend_from_slice(body);
+                        self.rx_expected_total_len = l2cap_len;
+                        self.rx_target_cid = cid;
+                        self.rx_buffering_for_us = true;
+                    }
+                    return MitmAclRxAction::Consume;
+                }
+
+                if cid == L2CAP_SIGNALING_CID {
+                    if body.len() >= l2cap_len {
+                        return self.process_signaling_pdu(
+                            target_handle,
+                            &body[..l2cap_len],
+                            false,
+                        );
+                    }
+                    self.rx_reassembly.extend_from_slice(body);
+                    self.rx_expected_total_len = l2cap_len;
+                    self.rx_target_cid = cid;
+                    self.rx_buffering_for_us = true;
+                    return MitmAclRxAction::Consume;
+                }
+
+                MitmAclRxAction::Forward
+            }
+            // 0b01 = Continuing L2CAP fragment
+            0x01 if self.rx_buffering_for_us => {
+                self.rx_reassembly.extend_from_slice(payload);
+                if self.rx_reassembly.len() >= self.rx_expected_total_len {
+                    let complete: Vec<u8> = self
+                        .rx_reassembly
+                        .drain(..self.rx_expected_total_len)
+                        .collect();
+                    self.rx_buffering_for_us = false;
+                    if self.rx_target_cid == LOCAL_AAP_CID {
+                        self.handle_inbound_aap_frame(&complete);
+                    } else if self.rx_target_cid == L2CAP_SIGNALING_CID {
+                        return self.process_signaling_pdu(target_handle, &complete, true);
+                    }
+                }
+                MitmAclRxAction::Consume
+            }
+            _ => MitmAclRxAction::Forward,
+        }
+    }
+
+    fn alloc_sig_id(&mut self) -> u8 {
+        let id = self.next_sig_id;
+        self.next_sig_id = if self.next_sig_id >= 0xEF {
+            0xE1
+        } else {
+            self.next_sig_id + 1
+        };
+        id
+    }
+
+    fn initiate_l2cap_aap(&mut self, handle: u16) {
+        let sig_id = self.alloc_sig_id();
+        let mut sig = Vec::with_capacity(8);
+        sig.push(L2CAP_CONN_REQ);
+        sig.push(sig_id);
+        sig.extend_from_slice(&4u16.to_le_bytes());
+        sig.extend_from_slice(&AAP_L2CAP_PSM.to_le_bytes());
+        sig.extend_from_slice(&LOCAL_AAP_CID.to_le_bytes());
+        self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &sig);
+        self.state = L2capState::ConnReqSent { sig_id };
+    }
+
+    /// Iterates every TLV command inside a `CID 0x0001` L2CAP Signaling PDU (Core Vol 3 Part A §4.1
+    /// permits packing multiple signaling commands into one PDU). Consumes commands targeting
+    /// `LOCAL_AAP_CID` / our active `sig_id`, and rebuilds a clean `CID 0x0001` ACL packet if any
+    /// non-AAP Windows signaling commands were coalesced in the same PDU.
+    fn process_signaling_pdu(
+        &mut self,
+        handle: u16,
+        sig_pdu: &[u8],
+        was_reassembled: bool,
+    ) -> MitmAclRxAction {
+        let mut offset = 0usize;
+        let mut consumed_any = false;
+        let mut windows_cmds: Vec<u8> = Vec::new();
+
+        while offset < sig_pdu.len() {
+            if offset + 4 > sig_pdu.len() {
+                windows_cmds.extend_from_slice(&sig_pdu[offset..]);
+                break;
+            }
+            let code = sig_pdu[offset];
+            let id = sig_pdu[offset + 1];
+            let cmd_len = u16::from_le_bytes([sig_pdu[offset + 2], sig_pdu[offset + 3]]) as usize;
+            if offset + 4 + cmd_len > sig_pdu.len() {
+                windows_cmds.extend_from_slice(&sig_pdu[offset..]);
+                break;
+            }
+            let cmd_slice = &sig_pdu[offset..offset + 4 + cmd_len];
+            let data = &cmd_slice[4..];
+
+            if self.maybe_handle_single_signaling_cmd(handle, code, id, data) {
+                consumed_any = true;
+            } else {
+                windows_cmds.extend_from_slice(cmd_slice);
+            }
+            offset += 4 + cmd_len;
+        }
+
+        if !consumed_any {
+            if was_reassembled {
+                return MitmAclRxAction::ForwardRebuilt(build_acl_l2cap_rx(
+                    handle,
+                    L2CAP_SIGNALING_CID,
+                    &windows_cmds,
+                ));
+            }
+            return MitmAclRxAction::Forward;
+        }
+        if windows_cmds.is_empty() {
+            return MitmAclRxAction::Consume;
+        }
+        MitmAclRxAction::ForwardRebuilt(build_acl_l2cap_rx(
+            handle,
+            L2CAP_SIGNALING_CID,
+            &windows_cmds,
+        ))
+    }
+
+    fn maybe_handle_single_signaling_cmd(
+        &mut self,
+        handle: u16,
+        code: u8,
+        id: u8,
+        data: &[u8],
+    ) -> bool {
+        match code {
+            L2CAP_CMD_REJECT => {
+                let matches_sig = matches!(
+                    self.state,
+                    L2capState::ConnReqSent { sig_id } | L2capState::Configuring { sig_id, .. }
+                        if id == sig_id
+                );
+                let mentions_our_cid = data.len() >= 6
+                    && u16::from_le_bytes([data[0], data[1]]) == 0x0002
+                    && (u16::from_le_bytes([data[2], data[3]]) == LOCAL_AAP_CID
+                        || u16::from_le_bytes([data[4], data[5]]) == LOCAL_AAP_CID);
+                if matches_sig || mentions_our_cid {
+                    self.state = L2capState::Idle;
+                    return true;
+                }
+                false
+            }
+            L2CAP_CONN_RSP if data.len() >= 8 => {
+                let dcid = u16::from_le_bytes([data[0], data[1]]);
+                let scid = u16::from_le_bytes([data[2], data[3]]);
+                let result = u16::from_le_bytes([data[4], data[5]]);
+                if scid != LOCAL_AAP_CID {
+                    return false;
+                }
+                if let L2capState::ConnReqSent { sig_id } = self.state
+                    && id == sig_id
+                {
+                    match result {
+                        0x0000 => {
+                            // Connection successful -> send Configuration Request (MTU = 1024)
+                            let cfg_id = self.alloc_sig_id();
+                            let mut cfg_req = Vec::with_capacity(12);
+                            cfg_req.push(L2CAP_CONF_REQ);
+                            cfg_req.push(cfg_id);
+                            cfg_req.extend_from_slice(&8u16.to_le_bytes());
+                            cfg_req.extend_from_slice(&dcid.to_le_bytes());
+                            cfg_req.extend_from_slice(&0u16.to_le_bytes()); // flags
+                            cfg_req.push(0x01); // Option: MTU
+                            cfg_req.push(0x02); // Len: 2
+                            cfg_req.extend_from_slice(&1024u16.to_le_bytes());
+                            self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &cfg_req);
+                            self.state = L2capState::Configuring {
+                                remote_cid: dcid,
+                                local_cfg_done: false,
+                                remote_cfg_done: false,
+                                sig_id: cfg_id,
+                            };
+                        }
+                        0x0001 => {
+                            // Pending (authentication/authorization in progress) — wait for final response
+                        }
+                        _ => {
+                            self.state = L2capState::Idle;
+                        }
+                    }
+                }
+                true
+            }
+            L2CAP_CONF_REQ if data.len() >= 4 => {
+                let dcid = u16::from_le_bytes([data[0], data[1]]);
+                if dcid != LOCAL_AAP_CID {
+                    return false;
+                }
+                // Reply with Configuration Response (Success)
+                if let L2capState::Configuring {
+                    remote_cid,
+                    local_cfg_done,
+                    sig_id,
+                    ..
+                } = self.state
+                {
+                    let mut rsp = Vec::with_capacity(10);
+                    rsp.push(L2CAP_CONF_RSP);
+                    rsp.push(id);
+                    rsp.extend_from_slice(&6u16.to_le_bytes());
+                    rsp.extend_from_slice(&remote_cid.to_le_bytes());
+                    rsp.extend_from_slice(&0u16.to_le_bytes()); // flags
+                    rsp.extend_from_slice(&0u16.to_le_bytes()); // result = Success
+                    self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &rsp);
+
+                    if local_cfg_done {
+                        self.enter_open_state(handle, remote_cid);
+                    } else {
+                        self.state = L2capState::Configuring {
+                            remote_cid,
+                            local_cfg_done,
+                            remote_cfg_done: true,
+                            sig_id,
+                        };
+                    }
+                }
+                true
+            }
+            L2CAP_CONF_RSP if data.len() >= 6 => {
+                let scid = u16::from_le_bytes([data[0], data[1]]);
+                let result = u16::from_le_bytes([data[4], data[5]]);
+                if scid != LOCAL_AAP_CID {
+                    return false;
+                }
+                if let L2capState::Configuring {
+                    remote_cid,
+                    remote_cfg_done,
+                    sig_id,
+                    ..
+                } = self.state
+                    && id == sig_id
+                {
+                    if result == 0 {
+                        if remote_cfg_done {
+                            self.enter_open_state(handle, remote_cid);
+                        } else {
+                            self.state = L2capState::Configuring {
+                                remote_cid,
+                                local_cfg_done: true,
+                                remote_cfg_done,
+                                sig_id,
+                            };
+                        }
+                    } else {
+                        self.state = L2capState::Idle;
+                    }
+                }
+                true
+            }
+            L2CAP_DISCONN_REQ if data.len() >= 4 => {
+                let dcid = u16::from_le_bytes([data[0], data[1]]);
+                let scid = u16::from_le_bytes([data[2], data[3]]);
+                if dcid != LOCAL_AAP_CID {
+                    return false;
+                }
+                let mut rsp = Vec::with_capacity(8);
+                rsp.push(L2CAP_DISCONN_RSP);
+                rsp.push(id);
+                rsp.extend_from_slice(&4u16.to_le_bytes());
+                rsp.extend_from_slice(&dcid.to_le_bytes());
+                rsp.extend_from_slice(&scid.to_le_bytes());
+                self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &rsp);
+                self.state = L2capState::Idle;
+                self.aap_stage = AapInitStage::NotStarted;
+                self.settings_burst_seen = false;
+                self.settings_reasked = false;
+                true
+            }
+            L2CAP_DISCONN_RSP if data.len() >= 4 => {
+                let scid = u16::from_le_bytes([data[2], data[3]]);
+                // disconnect_aap_cleanly already moved to Idle. A delayed
+                // response must not close a new session on the same ACL.
+                scid == LOCAL_AAP_CID
+            }
+            _ => false,
+        }
+    }
+
+    fn enter_open_state(&mut self, handle: u16, remote_cid: u16) {
+        self.state = L2capState::Open { remote_cid };
+        self.aap_stage = AapInitStage::HandshakeSent;
+        // Stage 1 of Apple H2 AAP init: send ONLY Handshake first, then wait for
+        // Handshake ACK (`01 00 04 00`) before sending Features (`0x4D`), then wait for
+        // Features ACK (`04 00 04 00 2B 00`) before subscribing to Notifications (`0x0F`).
+        self.enqueue_l2cap_pdu(handle, remote_cid, &encode_handshake());
+        self.packets_tx = self.packets_tx.saturating_add(1);
+    }
+
+    fn handle_inbound_aap_frame(&mut self, aap_bytes: &[u8]) {
+        self.packets_rx = self.packets_rx.saturating_add(1);
+
+        // Advance staged Apple H2 AAP initialization cleanly upon each ACK
+        if let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) {
+            if self.aap_stage == AapInitStage::HandshakeSent
+                && aap_bytes.starts_with(&[0x01, 0x00, 0x04, 0x00])
+            {
+                println!("[aap] Handshake ACK received -> sending H2 Features (0x4D)");
+                self.enqueue_l2cap_pdu(handle, remote_cid, &encode_enable_features());
+                self.packets_tx = self.packets_tx.saturating_add(1);
+                self.aap_stage = AapInitStage::FeaturesSent;
+            } else if self.aap_stage == AapInitStage::FeaturesSent
+                && aap_bytes.starts_with(&[0x04, 0x00, 0x04, 0x00, 0x2B, 0x00])
+            {
+                println!(
+                    "[aap] Features ACK (0x2B) received -> subscribing Notifications (0x0F) + OwnsConnection"
+                );
+                self.enqueue_l2cap_pdu(handle, remote_cid, &encode_subscribe_notifications());
+                self.enqueue_l2cap_pdu(handle, remote_cid, &encode_claim_connection());
+                self.packets_tx = self.packets_tx.saturating_add(2);
+                self.aap_stage = AapInitStage::Subscribed;
+            } else if self.aap_stage == AapInitStage::Subscribed
+                && aap_bytes.len() >= 6
+                && aap_bytes[0..4] == [0x04, 0x00, 0x04, 0x00]
+            {
+                let opcode = u16::from_le_bytes([aap_bytes[4], aap_bytes[5]]);
+                if opcode == 0x0009 || opcode == 0x001D {
+                    self.settings_burst_seen = true;
+                } else if opcode == 0x0006
+                    && !self.settings_burst_seen
+                    && !self.settings_reasked
+                    && aap_bytes.len() >= 8
+                    && (aap_bytes[6] == 0x00 || aap_bytes[7] == 0x00)
+                {
+                    // AirPods 5 sometimes hold back the initial 0x1D + 0x09 burst for 10-30s
+                    // when subscribed while both buds are still inside the case; re-ask once
+                    // as soon as a bud enters an ear so ListeningMode arrives right away.
+                    self.settings_reasked = true;
+                    self.enqueue_l2cap_pdu(handle, remote_cid, &encode_subscribe_notifications());
+                    self.enqueue_l2cap_pdu(handle, remote_cid, &encode_claim_connection());
+                    self.packets_tx = self.packets_tx.saturating_add(2);
+                }
+            }
+        }
+
+        self.inbound_aap.push_back(aap_bytes.to_vec());
+    }
+
+    fn enqueue_l2cap_pdu(&mut self, handle: u16, cid: u16, payload: &[u8]) {
+        let mut pdu = Vec::with_capacity(4 + payload.len());
+        pdu.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        pdu.extend_from_slice(&cid.to_le_bytes());
+        pdu.extend_from_slice(payload);
+
+        let frag_size = self.acl_frag_size.max(27);
+        let mut offset = 0usize;
+        let mut first = true;
+        while offset < pdu.len() {
+            let end = (offset + frag_size).min(pdu.len());
+            let chunk = &pdu[offset..end];
+            // PB=0b00 (First Non-Automatically-Flushable) matches Windows BthPort.sys so
+            // A2DP Automatic_Flush_Timeout never flushes AAP control/signaling packets!
+            let pb: u16 = if first { 0x0000 } else { 0x1000 };
+            let hdr_handle = (handle & 0x0FFF) | pb;
+            let mut acl = Vec::with_capacity(4 + chunk.len());
+            acl.extend_from_slice(&hdr_handle.to_le_bytes());
+            acl.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            acl.extend_from_slice(chunk);
+            self.tx_queue.push_back(acl);
+            first = false;
+            offset = end;
+        }
+    }
+
+    /// Subtracts our injected TX packet credits from `HCI_Number_Of_Completed_Packets` (`0x13`)
+    /// so Windows `BthPort.sys` never observes negative/corrupted controller buffer counts,
+    /// while also tracking completions across non-target Classic handles.
+    fn reconcile_completed_packets_event(&mut self, evt: &[u8]) -> MitmEventAction {
+        let target_handle = self.acl_handle;
+        let params = &evt[2..];
+        let num_handles = params[0] as usize;
+        if num_handles == 0
+            || params.len() != evt[1] as usize
+            || params.len() != 1 + num_handles * 4
+        {
+            return MitmEventAction::Forward(evt.to_vec());
+        }
+
+        // Core Vol 4 Part E §5: arrayed parameters are interleaved (handle, count) pairs.
+        let mut rebuilt = Vec::with_capacity(evt.len());
+        rebuilt.extend_from_slice(&[HCI_EVT_NUM_COMPLETED_PACKETS, 1, 0]);
+        for pair in params[1..].as_chunks::<4>().0 {
+            let handle = u16::from_le_bytes([pair[0], pair[1]]) & 0x0fff;
+            let mut count = u16::from_le_bytes([pair[2], pair[3]]);
+            if Some(handle) == target_handle && count > 0 {
+                let tracked = self.in_flight.len().min(count as usize);
+                for owner in self.in_flight.drain(..tracked) {
+                    if owner == AclOwner::Aap {
+                        count -= 1;
+                    }
+                }
+                if count == 0 {
+                    continue;
+                }
+            } else if let Some(other_cnt) = self.other_classic_in_flight.get_mut(&handle) {
+                *other_cnt = other_cnt.saturating_sub(count as usize);
+            }
+            rebuilt.extend_from_slice(&pair[..2]);
+            rebuilt.extend_from_slice(&count.to_le_bytes());
+            rebuilt[1] += 4;
+            rebuilt[2] += 1;
+        }
+        if rebuilt[2] == 0 {
+            return MitmEventAction::Consume;
+        }
+        MitmEventAction::Forward(rebuilt)
+    }
+}
+
+fn build_acl_l2cap_rx(handle: u16, cid: u16, body: &[u8]) -> Vec<u8> {
+    let mut acl = Vec::with_capacity(8 + body.len());
+    acl.extend_from_slice(&((handle & 0x0FFF) | 0x2000).to_le_bytes());
+    acl.extend_from_slice(&((4 + body.len()) as u16).to_le_bytes());
+    acl.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    acl.extend_from_slice(&cid.to_le_bytes());
+    acl.extend_from_slice(body);
+    acl
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airpods_protocol::{AapEvent, EarState, decode_aap_packet};
+
+    fn make_acl_rx(handle: u16, cid: u16, body: &[u8]) -> Vec<u8> {
+        let mut acl = Vec::with_capacity(8 + body.len());
+        acl.extend_from_slice(&((handle & 0x0FFF) | 0x2000).to_le_bytes());
+        acl.extend_from_slice(&((4 + body.len()) as u16).to_le_bytes());
+        acl.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        acl.extend_from_slice(&cid.to_le_bytes());
+        acl.extend_from_slice(body);
+        acl
+    }
+
+    fn connected() -> L2capMitm {
+        let mut m = L2capMitm::new(0);
+        m.acl_handle = Some(1);
+        m.state = L2capState::Open { remote_cid: 0x0509 };
+        m
+    }
+
+    #[test]
+    fn leaving_safe_mode_reopens_aap_only_on_a_live_encrypted_link() {
+        let mut m = L2capMitm::new(0);
+        m.set_safe_mode(true);
+        m.on_hci_event(&[3, 11, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+        m.set_safe_mode(false);
+        assert!(m.pop_tx_acl().is_none());
+        m.set_safe_mode(true);
+        m.on_hci_event(&[8, 4, 0, 1, 0, 1]);
+        assert!(m.pop_tx_acl().is_none());
+        m.set_safe_mode(false);
+        m.set_safe_mode(false);
+        assert!(m.pop_tx_acl().is_some());
+        assert!(m.pop_tx_acl().is_none());
+        m.set_safe_mode(true);
+        m.reset_link();
+        m.set_safe_mode(false);
+        assert!(m.pop_tx_acl().is_none());
+    }
+
+    #[test]
+    fn credits_follow_wire_order_even_if_aap_was_queued_first() {
+        let mut m = connected();
+        let one = [0x13, 5, 1, 1, 0, 1, 0];
+        m.queue_aap_payload(&[1]).unwrap();
+        // The captured incoming link submits two Windows packets before the AAP ConnReq.
+        let windows = make_acl_rx(1, L2CAP_SIGNALING_CID, &[0; 8]);
+        assert!(m.begin_windows_tx(&windows));
+        assert!(m.begin_windows_tx(&windows));
+        assert!(m.pop_tx_acl().is_some());
+        assert!(m.begin_windows_tx(&windows));
+        assert_eq!(m.on_hci_event(&one), MitmEventAction::Forward(one.to_vec()));
+        assert_eq!(m.on_hci_event(&one), MitmEventAction::Forward(one.to_vec()));
+        assert_eq!(m.on_hci_event(&one), MitmEventAction::Consume);
+        assert_eq!(m.on_hci_event(&one), MitmEventAction::Forward(one.to_vec()));
+        assert!(m.in_flight.is_empty());
+    }
+
+    #[test]
+    fn completed_packets_preserve_interleaved_other_handles_and_windows_counts() {
+        let mut m = connected();
+        m.queue_aap_payload(&[1]).unwrap();
+        assert!(m.pop_tx_acl().is_some());
+        assert!(!m.begin_windows_tx(&make_acl_rx(0x99, 0x40, &[1, 2])));
+        assert!(m.begin_windows_tx(&make_acl_rx(1, 0x42, &[1, 2])));
+        let mixed = [0x13, 13, 3, 0x99, 0, 5, 0, 1, 0, 2, 0, 0x23, 1, 4, 0];
+        let kept = vec![0x13, 13, 3, 0x99, 0, 5, 0, 1, 0, 1, 0, 0x23, 1, 4, 0];
+        assert_eq!(m.on_hci_event(&mixed), MitmEventAction::Forward(kept));
+        m.queue_aap_payload(&[2]).unwrap();
+        assert!(m.pop_tx_acl().is_some());
+        let mixed = [0x13, 9, 2, 1, 0, 1, 0, 0x99, 0, 5, 0];
+        let kept = vec![0x13, 5, 1, 0x99, 0, 5, 0];
+        assert_eq!(m.on_hci_event(&mixed), MitmEventAction::Forward(kept));
+        assert!(m.in_flight.is_empty());
+    }
+
+    #[test]
+    fn aborted_aap_does_not_consume_windows_credit_or_send_an_orphan_fragment() {
+        let mut m = connected();
+        let one = [0x13, 5, 1, 1, 0, 1, 0];
+        assert!(m.begin_windows_tx(&make_acl_rx(1, 0x42, &[1, 2])));
+        m.queue_aap_payload(&[0; 1024]).unwrap();
+        assert!(m.pop_tx_acl().is_some());
+        assert!(m.next_is_continuation());
+        m.abort_tx();
+        assert!(m.pop_tx_acl().is_none());
+        assert_eq!(m.on_hci_event(&one), MitmEventAction::Forward(one.to_vec()));
+        assert!(m.in_flight.is_empty());
+    }
+
+    #[test]
+    fn fragmentation_keeps_aap_and_windows_separate_in_both_directions() {
+        let mut m = connected();
+        let mut partial = make_acl_rx(1, 0x42, &[1, 2]);
+        partial[4] = 4;
+        m.queue_aap_payload(&[1]).unwrap();
+        assert!(m.begin_windows_tx(&partial));
+        assert!(m.pop_tx_acl().is_none());
+        assert!(m.begin_windows_tx(&[1, 0x10, 2, 0, 3, 4]));
+        assert!(m.pop_tx_acl().is_some());
+
+        let mut truncated = make_acl_rx(1, LOCAL_AAP_CID, &[1, 2]);
+        truncated[4] = 4;
+        assert_eq!(m.on_acl_rx(&truncated), MitmAclRxAction::Consume);
+        assert_eq!(m.on_acl_rx(&partial), MitmAclRxAction::Forward);
+        assert_eq!(
+            m.on_acl_rx(&[1, 0x10, 2, 0, 3, 4]),
+            MitmAclRxAction::Forward
+        );
+        assert!(m.pop_inbound_aap().is_none());
+    }
+
+    #[test]
+    fn disconnect_and_controller_reset_discard_stale_traffic_before_handle_reuse() {
+        for event in [[0x05, 4, 0, 1, 0, 0x13], [0x0e, 4, 1, 3, 0x0c, 0]] {
+            let mut m = connected();
+            m.queue_aap_payload(&[1]).unwrap();
+            m.queue_aap_payload(&[2]).unwrap();
+            assert!(m.pop_tx_acl().is_some());
+            m.on_hci_event(&event);
+            assert_eq!(m.acl_handle(), None);
+            assert!(m.in_flight.is_empty());
+            assert!(m.pop_tx_acl().is_none());
+            m.on_hci_event(&[3, 11, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1]);
+            assert_eq!(m.pop_tx_acl().unwrap()[8], L2CAP_CONN_REQ);
+            assert!(m.pop_tx_acl().is_none());
+        }
+    }
+
+    #[test]
+    fn full_airpods_l2cap_handshake_aap_and_credit_reconciliation() {
+        let airpods_mac: u64 = 0xAABB_CCDD_EEFF;
+        let mut mitm = L2capMitm::new(airpods_mac);
+
+        // 1. HCI Connection Complete for AirPods (handle 0x0042, BD_ADDR LE)
+        let conn_evt = [
+            HCI_EVT_CONN_COMPLETE,
+            11,
+            0x00, // status OK
+            0x42,
+            0x00, // handle 0x0042
+            0xFF,
+            0xEE,
+            0xDD,
+            0xCC,
+            0xBB,
+            0xAA, // BD_ADDR LE
+            0x01, // ACL
+            0x00, // enc not yet enabled
+        ];
+        assert!(matches!(
+            mitm.on_hci_event(&conn_evt),
+            MitmEventAction::Forward(_)
+        ));
+        assert_eq!(mitm.acl_handle(), Some(0x0042));
+        assert!(mitm.pop_tx_acl().is_none());
+
+        // 2. HCI Encryption Change -> sends L2CAP Connection Request for PSM 0x1001
+        let enc_evt = [HCI_EVT_ENCRYPTION_CHANGE, 4, 0x00, 0x42, 0x00, 0x01];
+        assert!(matches!(
+            mitm.on_hci_event(&enc_evt),
+            MitmEventAction::Forward(_)
+        ));
+        let conn_req = mitm.pop_tx_acl().expect("L2CAP ConnReq queued");
+        assert_eq!(conn_req[8], L2CAP_CONN_REQ);
+        let sig_id = conn_req[9];
+
+        // 3. AirPods replies L2CAP Connection Response (DCID=0x0055, SCID=0x7F01, Success)
+        let conn_rsp = [
+            L2CAP_CONN_RSP,
+            sig_id,
+            8,
+            0,
+            0x55,
+            0x00, // DCID
+            (LOCAL_AAP_CID & 0xFF) as u8,
+            (LOCAL_AAP_CID >> 8) as u8,
+            0x00,
+            0x00, // Success
+            0x00,
+            0x00,
+        ];
+        assert_eq!(
+            mitm.on_acl_rx(&make_acl_rx(0x0042, L2CAP_SIGNALING_CID, &conn_rsp)),
+            MitmAclRxAction::Consume
+        );
+        let cfg_req = mitm.pop_tx_acl().expect("L2CAP ConfReq queued");
+        let cfg_id = cfg_req[9];
+
+        // 4. AirPods sends its ConfReq + ConfRsp
+        let peer_cfg_req = [
+            L2CAP_CONF_REQ,
+            0x07,
+            4,
+            0,
+            (LOCAL_AAP_CID & 0xFF) as u8,
+            (LOCAL_AAP_CID >> 8) as u8,
+            0x00,
+            0x00,
+        ];
+        assert_eq!(
+            mitm.on_acl_rx(&make_acl_rx(0x0042, L2CAP_SIGNALING_CID, &peer_cfg_req)),
+            MitmAclRxAction::Consume
+        );
+        let _cfg_rsp_tx = mitm.pop_tx_acl().expect("our ConfRsp queued");
+
+        let peer_cfg_rsp = [
+            L2CAP_CONF_RSP,
+            cfg_id,
+            6,
+            0,
+            (LOCAL_AAP_CID & 0xFF) as u8,
+            (LOCAL_AAP_CID >> 8) as u8,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        assert_eq!(
+            mitm.on_acl_rx(&make_acl_rx(0x0042, L2CAP_SIGNALING_CID, &peer_cfg_rsp)),
+            MitmAclRxAction::Consume
+        );
+        assert!(mitm.is_aap_open());
+
+        // Stage 1: Expect ONLY Handshake frame first!
+        assert!(mitm.pop_tx_acl().is_some());
+        assert!(mitm.pop_tx_acl().is_none());
+
+        // Stage 2: AirPods replies with Handshake ACK (01 00 04 00) -> queues H2 Features (0x4D)
+        let hs_ack = [0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00];
+        assert_eq!(
+            mitm.on_acl_rx(&make_acl_rx(0x0042, LOCAL_AAP_CID, &hs_ack)),
+            MitmAclRxAction::Consume
+        );
+        let _ = mitm.pop_inbound_aap();
+        assert!(mitm.pop_tx_acl().is_some());
+        assert!(mitm.pop_tx_acl().is_none());
+
+        // Stage 3: AirPods replies with Features ACK (04 00 04 00 2B 00) -> queues 0x0F + 0x06
+        let feat_ack = [0x04, 0x00, 0x04, 0x00, 0x2B, 0x00, 0x01, 0x00];
+        assert_eq!(
+            mitm.on_acl_rx(&make_acl_rx(0x0042, LOCAL_AAP_CID, &feat_ack)),
+            MitmAclRxAction::Consume
+        );
+        let _ = mitm.pop_inbound_aap();
+        assert!(mitm.pop_tx_acl().is_some()); // 0x0F subscribe
+        assert!(mitm.pop_tx_acl().is_some()); // 0x06 claim connection
+
+        // 5. Credit reconciliation: we injected 7 packets total (ConnReq + ConfReq + ConfRsp + 4 AAP).
+        // Controller reports 7 completed packets -> should be completely consumed!
+        let ncp_all_ours = [HCI_EVT_NUM_COMPLETED_PACKETS, 5, 1, 0x42, 0x00, 7, 0x00];
+        assert_eq!(mitm.on_hci_event(&ncp_all_ours), MitmEventAction::Consume);
+
+        // 6. Xbox gamepad traffic on different handle (0x0099) passes through untouched!
+        let xbox_pkt = make_acl_rx(0x0099, 0x0041, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(mitm.on_acl_rx(&xbox_pkt), MitmAclRxAction::Forward);
+
+        // 7. Inbound AAP Ear Detection frame on LOCAL_AAP_CID is consumed & emitted to IPC!
+        let ear_aap = [0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02];
+        assert_eq!(
+            mitm.on_acl_rx(&make_acl_rx(0x0042, LOCAL_AAP_CID, &ear_aap)),
+            MitmAclRxAction::Consume
+        );
+        let raw_out = mitm.pop_inbound_aap().expect("decoded AAP event queued");
+        assert_eq!(
+            decode_aap_packet(&raw_out),
+            Some(AapEvent::EarDetection {
+                primary: EarState::InEar,
+                secondary: EarState::InCase,
+            })
+        );
+    }
+
+    #[test]
+    fn settings_reasked_fires_once_on_first_in_ear_before_burst_and_resets_on_disconnect() {
+        let mut m = L2capMitm::new(0);
+        m.acl_handle = Some(0x0001);
+        m.state = L2capState::Open { remote_cid: 0x0055 };
+        m.aap_stage = AapInitStage::Subscribed;
+
+        // Both buds still in case (0x02, 0x02) -> must NOT re-ask yet.
+        let both_in_case = [0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x02, 0x02];
+        assert_eq!(
+            m.on_acl_rx(&make_acl_rx(1, LOCAL_AAP_CID, &both_in_case)),
+            MitmAclRxAction::Consume
+        );
+        assert!(m.pop_tx_acl().is_none());
+
+        // First InEar (primary=0x00) before 0x09/0x1D burst -> re-sends 0x0F + 0x06 once!
+        let one_in_ear = [0x04, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x02];
+        assert_eq!(
+            m.on_acl_rx(&make_acl_rx(1, LOCAL_AAP_CID, &one_in_ear)),
+            MitmAclRxAction::Consume
+        );
+        assert!(m.pop_tx_acl().is_some()); // 0x0F subscribe
+        assert!(m.pop_tx_acl().is_some()); // 0x06 claim
+        assert!(m.pop_tx_acl().is_none());
+
+        // Second InEar event -> must NOT re-send a second time.
+        m.on_acl_rx(&make_acl_rx(1, LOCAL_AAP_CID, &one_in_ear));
+        assert!(m.pop_tx_acl().is_none());
+
+        // Reset link + new Subscribed session where 0x0009 arrives first -> blocks re-ask!
+        m.reset_link();
+        m.acl_handle = Some(0x0001);
+        m.state = L2capState::Open { remote_cid: 0x0055 };
+        m.aap_stage = AapInitStage::Subscribed;
+        let listening_mode_pkt = [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, 0x02, 0, 0, 0];
+        m.on_acl_rx(&make_acl_rx(1, LOCAL_AAP_CID, &listening_mode_pkt));
+        m.on_acl_rx(&make_acl_rx(1, LOCAL_AAP_CID, &one_in_ear));
+        assert!(m.pop_tx_acl().is_none());
+    }
+
+    #[test]
+    fn compound_and_fragmented_l2cap_signaling_handles_multi_aap_and_mixed_windows_commands() {
+        let airpods_mac: u64 = 0xAABB_CCDD_EEFF;
+        let mut m = L2capMitm::new(airpods_mac);
+        m.on_hci_event(&[
+            HCI_EVT_CONN_COMPLETE,
+            11,
+            0x00,
+            0x01,
+            0x00,
+            0xFF,
+            0xEE,
+            0xDD,
+            0xCC,
+            0xBB,
+            0xAA,
+            0x01,
+            0x01,
+        ]);
+        let conn_req = m.pop_tx_acl().expect("ConnReq sent");
+        let sig_id = conn_req[9];
+
+        // 1. Compound CID 0x0001 PDU packing TWO AAP commands together: CONN_RSP + peer CONF_REQ!
+        let mut compound_aap = Vec::new();
+        compound_aap.extend_from_slice(&[
+            L2CAP_CONN_RSP,
+            sig_id,
+            8,
+            0,
+            0x55,
+            0x00,
+            (LOCAL_AAP_CID & 0xFF) as u8,
+            (LOCAL_AAP_CID >> 8) as u8,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ]);
+        compound_aap.extend_from_slice(&[
+            L2CAP_CONF_REQ,
+            0x09,
+            4,
+            0,
+            (LOCAL_AAP_CID & 0xFF) as u8,
+            (LOCAL_AAP_CID >> 8) as u8,
+            0x00,
+            0x00,
+        ]);
+        // Deliver fragmented across 2 ACL RX chunks to exercise CID 0x0001 reassembly too!
+        let full_acl = make_acl_rx(0x0001, L2CAP_SIGNALING_CID, &compound_aap);
+        let split = 12; // 4B ACL + 4B L2CAP + first 4 bytes of signaling
+        let mut frag1 = Vec::new();
+        frag1.extend_from_slice(&((0x0001u16) | 0x2000).to_le_bytes());
+        frag1.extend_from_slice(&((split - 4) as u16).to_le_bytes());
+        frag1.extend_from_slice(&full_acl[4..split]);
+        let mut frag2 = Vec::new();
+        frag2.extend_from_slice(&((0x0001u16) | 0x1000).to_le_bytes());
+        frag2.extend_from_slice(&((full_acl.len() - split) as u16).to_le_bytes());
+        frag2.extend_from_slice(&full_acl[split..]);
+
+        assert_eq!(m.on_acl_rx(&frag1), MitmAclRxAction::Consume);
+        assert_eq!(m.on_acl_rx(&frag2), MitmAclRxAction::Consume);
+
+        // Both commands must have been processed: our ConfReq + our ConfRsp queued!
+        let cfg_req = m.pop_tx_acl().expect("our ConfReq queued");
+        let cfg_id = cfg_req[9];
+        assert!(m.pop_tx_acl().is_some(), "our ConfRsp queued");
+
+        // 2. Mixed compound CID 0x0001 PDU: Windows AVDTP ConfReq (DCID=0x0040) + AAP ConfRsp (SCID=0x7F01)!
+        let win_cmd = [L2CAP_CONF_REQ, 0x33, 4, 0, 0x40, 0x00, 0x00, 0x00];
+        let aap_cfg_rsp = [
+            L2CAP_CONF_RSP,
+            cfg_id,
+            6,
+            0,
+            (LOCAL_AAP_CID & 0xFF) as u8,
+            (LOCAL_AAP_CID >> 8) as u8,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&win_cmd);
+        mixed.extend_from_slice(&aap_cfg_rsp);
+
+        let expected_rebuilt = make_acl_rx(0x0001, L2CAP_SIGNALING_CID, &win_cmd);
+        assert_eq!(
+            m.on_acl_rx(&make_acl_rx(0x0001, L2CAP_SIGNALING_CID, &mixed)),
+            MitmAclRxAction::ForwardRebuilt(expected_rebuilt)
+        );
+        // AAP channel must now be Open and have queued the Handshake frame!
+        assert!(m.is_aap_open());
+        assert!(m.pop_tx_acl().is_some());
+    }
+
+    #[test]
+    fn classic_7_buffer_cap_tracks_multi_handle_and_resets_cleanly_on_disconnect_and_hci_reset() {
+        let airpods_mac: u64 = 0xAABB_CCDD_EEFF;
+        let mut m = L2capMitm::new(airpods_mac);
+
+        // Parse Qualcomm FastConnect 7800 Read_Buffer_Size (0x1005 -> MTU=1024, max_pkts=7)
+        m.on_hci_event(&[
+            HCI_EVT_COMMAND_COMPLETE,
+            11,
+            0x01,
+            0x05,
+            0x10,
+            0x00,
+            0x00,
+            0x04,
+            0xF0,
+            0x07,
+            0x00,
+            0x08,
+            0x00,
+        ]);
+
+        // Connect AirPods on handle 0x0001 + a second Classic device (e.g. Classic gamepad) on 0x0005
+        m.on_hci_event(&[
+            HCI_EVT_CONN_COMPLETE,
+            11,
+            0x00,
+            0x01,
+            0x00,
+            0xFF,
+            0xEE,
+            0xDD,
+            0xCC,
+            0xBB,
+            0xAA,
+            0x01,
+            0x00,
+        ]);
+        m.on_hci_event(&[
+            HCI_EVT_CONN_COMPLETE,
+            11,
+            0x00,
+            0x05,
+            0x00,
+            0x11,
+            0x22,
+            0x33,
+            0x44,
+            0x55,
+            0x66,
+            0x01,
+            0x00,
+        ]);
+        m.state = L2capState::Open { remote_cid: 0x0055 };
+
+        // Fill 4 slots on handle 0x0005 + 3 slots on AirPods handle 0x0001 = 7/7 Classic slots full
+        for _ in 0..4 {
+            assert!(m.begin_windows_tx(&make_acl_rx(0x0005, 0x0040, &[1, 2, 3])));
+        }
+        for _ in 0..3 {
+            assert!(m.begin_windows_tx(&make_acl_rx(0x0001, 0x0041, &[4, 5, 6])));
+        }
+        assert!(m.at_classic_credit_cap());
+
+        // Queued AAP frame (600B fits in 1 fragment with 1020B MTU!) must wait while at 7/7 cap
+        m.queue_aap_payload(&[0xAA; 600]).unwrap();
+        assert!(m.has_pending_aap_tx());
+        assert!(m.pop_tx_acl().is_none());
+
+        // Free 1 credit on handle 0x0005 -> AAP immediately takes the freed 7th slot in 1 unfragmented packet!
+        let ncp_other = [HCI_EVT_NUM_COMPLETED_PACKETS, 5, 1, 0x05, 0x00, 1, 0x00];
+        assert_eq!(
+            m.on_hci_event(&ncp_other),
+            MitmEventAction::Forward(ncp_other.to_vec())
+        );
+        assert!(!m.at_classic_credit_cap());
+        assert!(m.pop_tx_acl().is_some());
+        assert!(!m.next_is_continuation());
+
+        // Disconnecting handle 0x0005 prunes its remaining 3 in-flight slots immediately
+        m.on_hci_event(&[HCI_EVT_DISCONN_COMPLETE, 4, 0x00, 0x05, 0x00, 0x13]);
+        assert_eq!(m.total_classic_in_flight(), 4);
+
+        // HCI Reset clears everything and resets passive LE scan state
+        m.on_hci_command(&[0x42, 0x20, 0x06, 0x01, 0, 0, 0, 0, 0]);
+        assert_eq!(m.le_scan_enabled(), Some(true));
+        m.on_hci_event(&[HCI_EVT_COMMAND_COMPLETE, 4, 1, 0x03, 0x0C, 0x00]);
+        assert_eq!(m.total_classic_in_flight(), 0);
+        assert_eq!(m.le_scan_enabled(), Some(false));
+    }
+
+    #[test]
+    fn tracks_incoming_acl_request_and_disconnect_reason_exclusively_for_target_airpods() {
+        let airpods_mac: u64 = 0xAABB_CCDD_EEFF;
+        let mut m = L2capMitm::new(airpods_mac);
+
+        // Unrelated BD_ADDR or SCO link_type (0x02) must NOT trigger IncomingAclRequest
+        m.on_hci_event(&[
+            HCI_EVT_CONN_REQUEST,
+            10,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            0x18,
+            0x04,
+            0x24,
+            0x01,
+        ]);
+        assert!(!m.take_incoming_acl_request());
+        m.on_hci_event(&[
+            HCI_EVT_CONN_REQUEST,
+            10,
+            0xFF,
+            0xEE,
+            0xDD,
+            0xCC,
+            0xBB,
+            0xAA,
+            0x18,
+            0x04,
+            0x24,
+            0x02,
+        ]);
+        assert!(!m.take_incoming_acl_request());
+
+        // Matching AirPods Classic ACL (link_type=0x01) triggers once
+        m.on_hci_event(&[
+            HCI_EVT_CONN_REQUEST,
+            10,
+            0xFF,
+            0xEE,
+            0xDD,
+            0xCC,
+            0xBB,
+            0xAA,
+            0x18,
+            0x04,
+            0x24,
+            0x01,
+        ]);
+        assert!(m.take_incoming_acl_request());
+        assert!(!m.take_incoming_acl_request());
+
+        // Connect and then disconnect with reason 0x13 -> reason preserved for status broadcast
+        m.on_hci_event(&[
+            HCI_EVT_CONN_COMPLETE,
+            11,
+            0x00,
+            0x02,
+            0x00,
+            0xFF,
+            0xEE,
+            0xDD,
+            0xCC,
+            0xBB,
+            0xAA,
+            0x01,
+            0x00,
+        ]);
+        assert_eq!(m.last_disconnect_reason(), None);
+        m.on_hci_event(&[HCI_EVT_DISCONN_COMPLETE, 4, 0x00, 0x02, 0x00, 0x13]);
+        assert_eq!(m.last_disconnect_reason(), Some(0x13));
+    }
+
+    #[test]
+    fn rewrites_airpods_flush_timeout_and_aggressive_ble_scan_params() {
+        let mut m = L2capMitm::new(0xAABB_CCDD_EEFF);
+
+        // 1. Disconnected: Windows DeviceWatcher 100% duty-cycle 0x2041 (11.25ms/11.25ms Active)
+        //    is softened to 25% duty (15ms/60ms) while preserving Active for OS pairing.
+        let mut ext_scan = [0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x01, 0x12, 0x00, 0x12, 0x00];
+        assert!(m.rewrite_hci_command(&mut ext_scan));
+        assert_eq!(ext_scan, [0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x01, 0x60, 0x00, 0x18, 0x00]);
+
+        // Already gentle scan (>30ms interval) is untouched.
+        let mut gentle_scan = [0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0xA0, 0x00, 0x14, 0x00];
+        assert!(!m.rewrite_hci_command(&mut gentle_scan));
+
+        // 2. Connect AirPods ACL handle 0x0005.
+        m.on_hci_event(&[
+            HCI_EVT_CONN_COMPLETE,
+            11,
+            0x00,
+            0x05,
+            0x00,
+            0xFF,
+            0xEE,
+            0xDD,
+            0xCC,
+            0xBB,
+            0xAA,
+            0x01,
+            0x01,
+        ]);
+
+        // Windows' native 95.6ms flush timeout (0x0099) is preserved untouched.
+        let mut flush_target = [0x28, 0x0C, 0x04, 0x05, 0x00, 0x99, 0x00];
+        assert!(!m.rewrite_hci_command(&mut flush_target));
+        assert_eq!(flush_target, [0x28, 0x0C, 0x04, 0x05, 0x00, 0x99, 0x00]);
+
+        // Connected: aggressive 0x2041 and legacy 0x200B become Passive 12.5ms / 100ms (12.5% duty).
+        let mut ext_conn = [0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x01, 0x12, 0x00, 0x12, 0x00];
+        assert!(m.rewrite_hci_command(&mut ext_conn));
+        assert_eq!(ext_conn, [0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0xA0, 0x00, 0x14, 0x00]);
+
+        let mut leg_conn = [0x0B, 0x20, 0x07, 0x01, 0x12, 0x00, 0x12, 0x00, 0x00, 0x00];
+        assert!(m.rewrite_hci_command(&mut leg_conn));
+        assert_eq!(leg_conn, [0x0B, 0x20, 0x07, 0x00, 0xA0, 0x00, 0x14, 0x00, 0x00, 0x00]);
+
+        // Safe Mode disables all rewrites.
+        m.set_safe_mode(true);
+        let mut flush_safe = [0x28, 0x0C, 0x04, 0x05, 0x00, 0x99, 0x00];
+        assert!(!m.rewrite_hci_command(&mut flush_safe));
+        let mut ext_safe = [0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x01, 0x12, 0x00, 0x12, 0x00];
+        assert!(!m.rewrite_hci_command(&mut ext_safe));
+    }
+}

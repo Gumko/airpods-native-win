@@ -1,0 +1,1563 @@
+use crate::config::{AppConfig, Language, WidgetMode};
+use crate::i18n::{listening_mode_short_label, tr};
+use crate::ui::{
+    WM_WIDGET_CLICK, WM_WIDGET_MCLICK, WM_WIDGET_RCLICK, Win11Theme, draw_airpods_glyph,
+    is_fullscreen_active, rgba_u8, window_dpi, with_alpha,
+};
+use airpods_protocol::{AirPodsSnapshot, BatteryLevel, EarState, ListeningMode};
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+    GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ReleaseDC, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
+    FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, HWND_TOP, HWND_TOPMOST, IDC_HAND, IsWindow, IsWindowVisible,
+    LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ULW_ALPHA, UpdateLayeredWindow, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Interface, PCWSTR, w};
+
+const WIDGET_GAP_DIP: f32 = 4.0;
+const WIDGET_DETAILED_WIDTH_DIP: f32 = 136.0;
+
+struct WidgetProcState {
+    host_hwnd: HWND,
+    hovered: Arc<AtomicBool>,
+    tracking: bool,
+}
+
+/// RAII wrapper for offscreen GDI surface used with `UpdateLayeredWindow` — guarantees 0 GDI leaks.
+pub(super) struct LayeredSurface {
+    pub(super) screen_dc: HDC,
+    pub(super) mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
+}
+
+impl LayeredSurface {
+    pub(super) unsafe fn create(w: i32, h: i32) -> Option<Self> {
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+        if mem_dc.is_invalid() {
+            unsafe { ReleaseDC(None, screen_dc) };
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(bitmap) =
+            (unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) })
+        else {
+            unsafe {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+            }
+            return None;
+        };
+
+        let old_obj = unsafe { SelectObject(mem_dc, bitmap) };
+        Some(Self {
+            screen_dc,
+            mem_dc,
+            bitmap,
+            old_obj,
+        })
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.mem_dc);
+            let _ = ReleaseDC(None, self.screen_dc);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WidgetVisualState {
+    Off,
+    ClosedAway,
+    InCaseOpen,
+    Active,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WidgetRenderKey {
+    w: i32,
+    h: i32,
+    dpi: u32,
+    hovered: bool,
+    flyout_open: bool,
+    dark_taskbar: bool,
+    accent_bits: [u32; 3],
+    widget_mode: WidgetMode,
+    lang: Language,
+    visual: WidgetVisualState,
+    left: (Option<u8>, bool, EarState),
+    right: (Option<u8>, bool, EarState),
+    case_bat: (Option<u8>, bool),
+    listening_mode: ListeningMode,
+    aap_connected: bool,
+    classic_connected: bool,
+    rssi_dbm: Option<i16>,
+}
+
+impl WidgetRenderKey {
+    #[allow(clippy::too_many_arguments)]
+    fn from(
+        w: i32,
+        h: i32,
+        dpi: u32,
+        hovered: bool,
+        flyout_open: bool,
+        theme: &Win11Theme,
+        cfg: &AppConfig,
+        state: &AirPodsSnapshot,
+    ) -> Self {
+        Self {
+            w,
+            h,
+            dpi,
+            hovered,
+            flyout_open,
+            dark_taskbar: theme.dark_taskbar,
+            accent_bits: [
+                theme.accent_light.r.to_bits(),
+                theme.accent_light.g.to_bits(),
+                theme.accent_light.b.to_bits(),
+            ],
+            widget_mode: cfg.widget_mode,
+            lang: cfg.language,
+            visual: widget_visual_state(state),
+            left: (
+                state.left.level.as_percent(),
+                state.left.charging,
+                state.left.ear_state,
+            ),
+            right: (
+                state.right.level.as_percent(),
+                state.right.charging,
+                state.right.ear_state,
+            ),
+            case_bat: (state.case_level.as_percent(), state.case_charging),
+            listening_mode: state.listening_mode,
+            aap_connected: state.aap_connected,
+            classic_connected: state.classic_connected,
+            rssi_dbm: state.rssi_dbm,
+        }
+    }
+}
+
+pub struct TaskbarWidget {
+    host: HWND,
+    parent: Option<HWND>,
+    attempted_tray: Option<HWND>,
+    hwnd: HWND,
+    d2d_factory: ID2D1Factory,
+    dc_rt: Option<ID2D1DCRenderTarget>,
+    dwrite_factory: IDWriteFactory,
+    fmt_top: IDWriteTextFormat,
+    fmt_bottom: IDWriteTextFormat,
+    fmt_tiny: IDWriteTextFormat,
+    desired_width_dip: f32,
+    last_rect: Option<RECT>,
+    last_render_key: Option<WidgetRenderKey>,
+    visible: bool,
+    docked: bool,
+    hovered: Arc<AtomicBool>,
+}
+
+impl TaskbarWidget {
+    pub fn create(host_hwnd: HWND) -> windows::core::Result<Self> {
+        let hinstance = unsafe { GetModuleHandleW(None)? };
+        let class_name = w!("AirPodsTaskbarWidgetClass");
+
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(widget_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: unsafe { LoadCursorW(None, IDC_HAND)? },
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassExW(&wc);
+        }
+
+        let d2d_factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let dc_rt = create_dc_render_target(&d2d_factory).ok();
+
+        let dwrite_factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let font = w!("Segoe UI Variable");
+        let locale = w!("");
+
+        let fmt_top = unsafe {
+            let f = dwrite_factory.CreateTextFormat(
+                font,
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                11.0,
+                locale,
+            )?;
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            apply_ellipsis_trimming(&dwrite_factory, &f);
+            f
+        };
+        let fmt_bottom = unsafe {
+            let f = dwrite_factory.CreateTextFormat(
+                font,
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                9.5,
+                locale,
+            )?;
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            apply_ellipsis_trimming(&dwrite_factory, &f);
+            f
+        };
+        let fmt_tiny = unsafe {
+            let f = dwrite_factory.CreateTextFormat(
+                font,
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                8.5,
+                locale,
+            )?;
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            apply_ellipsis_trimming(&dwrite_factory, &f);
+            f
+        };
+
+        let hovered = Arc::new(AtomicBool::new(false));
+        let proc_state = Box::new(WidgetProcState {
+            host_hwnd,
+            hovered: Arc::clone(&hovered),
+            tracking: false,
+        });
+
+        // Explorer moves its taskbar into a higher window band while Start is
+        // open. A top-level overlay cannot follow it, even with HWND_TOPMOST.
+        let attempted_tray = locate_taskbar().map(|(tray, ..)| tray);
+        let mut parent = attempted_tray;
+        let create_window = |parent: Option<HWND>| unsafe {
+            let child = parent.is_some();
+            CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_NOACTIVATE
+                    | if child {
+                        WS_EX_NOPARENTNOTIFY
+                    } else {
+                        WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+                    },
+                class_name,
+                w!("AirPodsWidget"),
+                if child { WS_CHILD } else { WS_POPUP },
+                0,
+                0,
+                124,
+                40,
+                parent.unwrap_or_default(),
+                None,
+                hinstance,
+                None,
+            )
+        };
+        let hwnd = create_window(parent).or_else(|err| {
+            if parent.take().is_none() {
+                return Err(err);
+            }
+            crate::log_line(&format!("Taskbar child unavailable, using overlay: {err}"));
+            create_window(None)
+        })?;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(proc_state) as isize);
+        }
+
+        Ok(Self {
+            host: host_hwnd,
+            attempted_tray,
+            parent,
+            hwnd,
+            d2d_factory,
+            dc_rt,
+            dwrite_factory,
+            fmt_top,
+            fmt_bottom,
+            fmt_tiny,
+            desired_width_dip: 120.0,
+            last_rect: None,
+            last_render_key: None,
+            visible: false,
+            docked: false,
+            hovered,
+        })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn is_docked(&self) -> bool {
+        self.docked
+    }
+
+    pub fn rect(&self) -> Option<RECT> {
+        if self.visible { self.last_rect } else { None }
+    }
+
+    pub fn hide(&mut self) {
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+            self.last_render_key = None;
+        }
+    }
+
+    /// Recomputes placement immediately to the left of `TrayNotifyWnd` (`^`) — automatically
+    /// shifting left of `AirPulseTaskbarWidgetClass` or any other sibling taskbar overlay widget!
+    pub fn sync_position(
+        &mut self,
+        enabled: bool,
+        slot_offset_dip: i32,
+        own_windows: &[HWND],
+    ) -> (bool, bool) {
+        let located = locate_taskbar();
+        let fs_active = if let Some((.., mon_rc)) = located {
+            is_fullscreen_active(own_windows, mon_rc)
+        } else {
+            false
+        };
+
+        if !enabled {
+            let was_vis = self.visible;
+            self.docked = false;
+            self.hide();
+            return (was_vis, fs_active);
+        }
+
+        let Some((shell_tray, notify_rc, tb_rc, mon_rc)) = located else {
+            let was_vis = self.visible;
+            self.docked = false;
+            self.hide();
+            return (was_vis, fs_active);
+        };
+
+        // Recreate once for each new Explorer instance, including login
+        // when the app can start before Shell_TrayWnd exists.
+        if self.attempted_tray != Some(shell_tray) || !unsafe { IsWindow(self.hwnd).as_bool() } {
+            let Ok(mut replacement) = Self::create(self.host) else {
+                self.docked = false;
+                self.hide();
+                return (true, fs_active);
+            };
+            replacement.desired_width_dip = self.desired_width_dip;
+            *self = replacement;
+        }
+        self.docked = true;
+
+        let tb_hidden = !unsafe { IsWindowVisible(shell_tray).as_bool() }
+            || tb_rc.top >= mon_rc.bottom - 4
+            || tb_rc.bottom <= mon_rc.top + 4;
+        if tb_hidden || fs_active {
+            let was_vis = self.visible;
+            self.hide();
+            return (was_vis, fs_active);
+        }
+
+        let dpi = window_dpi(shell_tray);
+        let scale = dpi as f32 / 96.0;
+        let w_px = (self.desired_width_dip * scale).round() as i32;
+        let tb_h = (tb_rc.bottom - tb_rc.top).max(24);
+        let pad_v = (8.0 * scale).round() as i32;
+        let h_px = (tb_h - pad_v).clamp(24, tb_h);
+        let gap_px = (WIDGET_GAP_DIP * scale).round() as i32;
+        let manual_offset_px = (slot_offset_dip as f32 * scale).round() as i32;
+
+        // Smart docking: avoid AirPulseTaskbarWidgetClass and any other sibling taskbar widgets.
+        let mut right_anchor = notify_rc.left;
+        if let Some(sibling_left) = find_leftmost_sibling_widget_left(own_windows, tb_rc, notify_rc)
+        {
+            right_anchor = right_anchor.min(sibling_left);
+        }
+
+        let mut x = right_anchor - w_px - gap_px - manual_offset_px;
+        let min_x = tb_rc.left + (4.0 * scale).round() as i32;
+        if x < min_x {
+            x = min_x;
+        }
+        let y = tb_rc.top + (tb_h - h_px) / 2;
+
+        let target_rc = RECT {
+            left: x,
+            top: y,
+            right: x + w_px,
+            bottom: y + h_px,
+        };
+
+        let rect_changed = self.last_rect != Some(target_rc);
+        let was_hidden = !self.visible;
+
+        if rect_changed {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    if self.parent.is_some() {
+                        HWND_TOP
+                    } else {
+                        insertion_point(self.hwnd, shell_tray)
+                    },
+                    if self.parent.is_some() {
+                        x - tb_rc.left
+                    } else {
+                        x
+                    },
+                    if self.parent.is_some() {
+                        y - tb_rc.top
+                    } else {
+                        y
+                    },
+                    w_px,
+                    h_px,
+                    SWP_NOACTIVATE,
+                );
+            }
+            self.last_rect = Some(target_rc);
+            self.last_render_key = None;
+        } else if self.parent.is_none() {
+            self.ensure_above(shell_tray);
+        }
+
+        if was_hidden {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.visible = true;
+        }
+
+        (was_hidden || rect_changed, fs_active)
+    }
+
+    // Explorer raises the taskbar again ~60 ms after Show Desktop. WM_TIMER
+    // can miss an entire compositor frame. Sleep between short checks and
+    // only wake the UI thread when the relative order actually changes.
+    pub fn watch_shell_order(&self, host: HWND, message: u32) -> std::sync::mpsc::SyncSender<()> {
+        use std::sync::mpsc::{TryRecvError, sync_channel};
+        use std::time::{Duration, Instant};
+        let (tx, rx) = sync_channel(1);
+        if self.parent.is_some() {
+            return tx;
+        }
+        let widget = self.hwnd.0 as usize;
+        let host = host.0 as usize;
+        std::thread::spawn(move || {
+            let widget = HWND(widget as _);
+            while rx.recv().is_ok() {
+                let Ok(tray) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
+                    continue;
+                };
+                let mut end = Instant::now() + Duration::from_millis(220);
+                let mut displaced = false;
+                while Instant::now() < end {
+                    match rx.try_recv() {
+                        Ok(()) => end = Instant::now() + Duration::from_millis(220),
+                        Err(TryRecvError::Disconnected) => return,
+                        Err(TryRecvError::Empty) => {}
+                    }
+                    if !unsafe { IsWindowVisible(widget).as_bool() } {
+                        break;
+                    }
+                    let below = !is_above_window(widget, tray);
+                    if below && !displaced {
+                        unsafe {
+                            let _ = PostMessageW(HWND(host as _), message, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    displaced = below;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        tx
+    }
+
+    // Show Desktop can raise Explorer a second time after the foreground
+    // notification. Only repair the Z order, never show a hidden widget.
+    pub fn recheck_taskbar_order(&self) {
+        if self.visible
+            && self.parent.is_none()
+            && let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+        {
+            self.ensure_above(tray);
+        }
+    }
+
+    fn ensure_above(&self, tray: HWND) {
+        if !is_above_window(self.hwnd, tray) {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    insertion_point(self.hwnd, tray),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    pub fn update_target_width(&mut self, state: &AirPodsSnapshot, cfg: &AppConfig) -> bool {
+        let new_w = match cfg.widget_mode {
+            WidgetMode::Detailed => WIDGET_DETAILED_WIDTH_DIP,
+            WidgetMode::Compact => {
+                let (l1, l2) = format_compact_lines_for_lang(state, cfg.language);
+                let w1 = self.measure_text_width(&l1, &self.fmt_top);
+                let w2 = self.measure_text_width(&l2, &self.fmt_bottom);
+                (34.0 + w1.max(w2).ceil() + 10.0).clamp(88.0, 156.0)
+            }
+            WidgetMode::Minimal => {
+                let txt = format_minimal_text(state);
+                let w1 = self.measure_text_width(&txt, &self.fmt_top);
+                (34.0 + w1.ceil() + 10.0).clamp(66.0, 96.0)
+            }
+        };
+
+        if (new_w - self.desired_width_dip).abs() >= 3.0 {
+            self.desired_width_dip = new_w;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self
+                .dwrite_factory
+                .CreateTextLayout(&wide, fmt, 320.0, 32.0)
+            else {
+                return 60.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.widthIncludingTrailingWhitespace
+            } else {
+                60.0
+            }
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        state: &AirPodsSnapshot,
+        cfg: &AppConfig,
+        theme: &Win11Theme,
+        flyout_open: bool,
+    ) {
+        if !self.visible {
+            return;
+        }
+        let Some(rc) = self.last_rect else {
+            return;
+        };
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+
+        let dpi = window_dpi(self.hwnd);
+        let hovered = self.hovered.load(Ordering::Relaxed);
+        let key = WidgetRenderKey::from(w, h, dpi, hovered, flyout_open, theme, cfg, state);
+        if self.dc_rt.is_some() && self.last_render_key.as_ref() == Some(&key) {
+            return;
+        }
+
+        if self.dc_rt.is_none() {
+            let Ok(rt) = create_dc_render_target(&self.d2d_factory) else {
+                return;
+            };
+            self.dc_rt = Some(rt);
+        }
+        let Some(dc_rt) = self.dc_rt.as_ref() else {
+            return;
+        };
+
+        let scale = dpi as f32 / 96.0;
+        let w_dip = w as f32 / scale;
+        let h_dip = h as f32 / scale;
+
+        let Some(surface) = (unsafe { LayeredSurface::create(w, h) }) else {
+            return;
+        };
+
+        unsafe {
+            dc_rt.SetDpi(dpi as f32, dpi as f32);
+            let bind_rc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            if dc_rt.BindDC(surface.mem_dc, &bind_rc).is_err() {
+                self.dc_rt = None;
+                self.last_render_key = None;
+                return;
+            }
+
+            dc_rt.BeginDraw();
+            dc_rt.Clear(Some(&rgba_u8(0, 0, 0, 0.0)));
+
+            let dark_tb = theme.dark_taskbar;
+
+            // Subtle Win11 pill background on hover / open flyout
+            let bg_color = if flyout_open {
+                if dark_tb {
+                    rgba_u8(255, 255, 255, 0.14)
+                } else {
+                    rgba_u8(0, 0, 0, 0.10)
+                }
+            } else if hovered {
+                if dark_tb {
+                    rgba_u8(255, 255, 255, 0.085)
+                } else {
+                    rgba_u8(0, 0, 0, 0.06)
+                }
+            } else if dark_tb {
+                rgba_u8(255, 255, 255, 0.03)
+            } else {
+                rgba_u8(255, 255, 255, 0.25)
+            };
+
+            let border_color = if flyout_open {
+                with_alpha(theme.accent_light, 0.55)
+            } else if hovered {
+                if dark_tb {
+                    rgba_u8(255, 255, 255, 0.12)
+                } else {
+                    rgba_u8(0, 0, 0, 0.10)
+                }
+            } else {
+                rgba_u8(0, 0, 0, 0.0)
+            };
+
+            let pill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w_dip - 0.5,
+                    bottom: h_dip - 0.5,
+                },
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            if let Ok(bg_br) = dc_rt.CreateSolidColorBrush(&bg_color, None) {
+                dc_rt.FillRoundedRectangle(&pill, &bg_br);
+            }
+            if border_color.a > 0.01
+                && let Ok(bd_br) = dc_rt.CreateSolidColorBrush(&border_color, None)
+            {
+                dc_rt.DrawRoundedRectangle(&pill, &bd_br, 1.0, None);
+            }
+
+            let fg_primary = if dark_tb {
+                rgba_u8(245, 246, 250, 1.0)
+            } else {
+                rgba_u8(24, 24, 28, 1.0)
+            };
+            let fg_secondary = if dark_tb {
+                rgba_u8(182, 188, 200, 0.92)
+            } else {
+                rgba_u8(78, 84, 96, 0.92)
+            };
+            let fg_dim = if dark_tb {
+                rgba_u8(150, 156, 168, 0.45)
+            } else {
+                rgba_u8(90, 96, 108, 0.42)
+            };
+            let detail_bg = if dark_tb {
+                rgba_u8(26, 28, 34, 0.95)
+            } else {
+                rgba_u8(240, 242, 248, 0.95)
+            };
+
+            let visual = key.visual;
+            let dimmed = matches!(
+                visual,
+                WidgetVisualState::Off | WidgetVisualState::ClosedAway
+            );
+
+            // Vector AirPods glyph (dims disconnected / closed side subtly!)
+            let left_col = if dimmed || state.left.level == BatteryLevel::Unknown {
+                fg_dim
+            } else if state.left.ear_state == EarState::InEar {
+                fg_primary
+            } else {
+                fg_secondary
+            };
+            let right_col = if dimmed || state.right.level == BatteryLevel::Unknown {
+                fg_dim
+            } else if state.right.ear_state == EarState::InEar {
+                fg_primary
+            } else {
+                fg_secondary
+            };
+
+            if let (Ok(lb), Ok(rb), Ok(db), Ok(rt_base)) = (
+                dc_rt.CreateSolidColorBrush(&left_col, None),
+                dc_rt.CreateSolidColorBrush(&right_col, None),
+                dc_rt.CreateSolidColorBrush(&detail_bg, None),
+                dc_rt.cast::<ID2D1RenderTarget>(),
+            ) {
+                let icon_sz = (h_dip - 10.0).clamp(16.0, 22.0);
+                let icon_y = (h_dip - icon_sz) * 0.5;
+                draw_airpods_glyph(&rt_base, 7.0, icon_y, icon_sz, &lb, &rb, &db);
+            }
+
+            let text_x = 32.0;
+            let text_right = (w_dip - 6.0).max(text_x + 12.0);
+
+            match cfg.widget_mode {
+                WidgetMode::Compact => {
+                    let (top, bot) = format_compact_lines_for_lang(state, cfg.language);
+                    let top_col = if dimmed { fg_secondary } else { fg_primary };
+                    let bot_col = match visual {
+                        WidgetVisualState::Off => fg_dim,
+                        WidgetVisualState::ClosedAway | WidgetVisualState::InCaseOpen => {
+                            fg_secondary
+                        }
+                        WidgetVisualState::Active => {
+                            if let Some(min_p) = state.min_pod_percent() {
+                                if min_p < 20 {
+                                    theme.red
+                                } else if state.listening_mode == ListeningMode::NoiseCancellation
+                                    || state.listening_mode == ListeningMode::Adaptive
+                                {
+                                    theme.accent_light
+                                } else {
+                                    fg_secondary
+                                }
+                            } else {
+                                fg_secondary
+                            }
+                        }
+                    };
+                    let mid_y = h_dip * 0.50;
+                    draw_text(
+                        dc_rt,
+                        &self.fmt_top,
+                        &top,
+                        D2D_RECT_F {
+                            left: text_x,
+                            top: 1.0,
+                            right: text_right,
+                            bottom: mid_y,
+                        },
+                        top_col,
+                    );
+                    draw_text(
+                        dc_rt,
+                        &self.fmt_bottom,
+                        &bot,
+                        D2D_RECT_F {
+                            left: text_x,
+                            top: mid_y,
+                            right: text_right,
+                            bottom: h_dip - 1.0,
+                        },
+                        bot_col,
+                    );
+                }
+                WidgetMode::Minimal => {
+                    let txt = format_minimal_text(state);
+                    let col = match visual {
+                        WidgetVisualState::Off | WidgetVisualState::ClosedAway => fg_dim,
+                        WidgetVisualState::InCaseOpen => fg_secondary,
+                        WidgetVisualState::Active => {
+                            if let Some(min_p) = state.min_pod_percent() {
+                                if min_p < 20 {
+                                    theme.red
+                                } else if min_p < 35 {
+                                    theme.amber
+                                } else {
+                                    fg_primary
+                                }
+                            } else {
+                                fg_secondary
+                            }
+                        }
+                    };
+                    draw_text(
+                        dc_rt,
+                        &self.fmt_top,
+                        &txt,
+                        D2D_RECT_F {
+                            left: text_x,
+                            top: 1.0,
+                            right: text_right,
+                            bottom: h_dip - 1.0,
+                        },
+                        col,
+                    );
+                }
+                WidgetMode::Detailed => {
+                    let items = [
+                        ("L", state.left.level, state.left.charging),
+                        ("R", state.right.level, state.right.charging),
+                        ("C", state.case_level, state.case_charging),
+                    ];
+                    let col_w = (text_right - text_x) / 3.0;
+                    let label_bottom = h_dip * 0.40;
+                    for (i, (label, level, chg)) in items.iter().enumerate() {
+                        let cx = text_x + i as f32 * col_w;
+                        let show_charge = !dimmed && *chg;
+                        let val_txt = match level.as_percent() {
+                            Some(p) if !dimmed || i == 2 => format!("{p}"),
+                            _ => "--".to_string(),
+                        };
+                        let bar_col = if dimmed {
+                            fg_dim
+                        } else {
+                            theme.battery_color(*level, *chg)
+                        };
+                        let label_txt = if show_charge {
+                            format!("{label}⚡")
+                        } else {
+                            (*label).to_string()
+                        };
+                        draw_text(
+                            dc_rt,
+                            &self.fmt_tiny,
+                            &label_txt,
+                            D2D_RECT_F {
+                                left: cx,
+                                top: 1.0,
+                                right: cx + col_w,
+                                bottom: label_bottom,
+                            },
+                            if dimmed { fg_dim } else { fg_secondary },
+                        );
+                        draw_text(
+                            dc_rt,
+                            &self.fmt_tiny,
+                            &val_txt,
+                            D2D_RECT_F {
+                                left: cx,
+                                top: label_bottom,
+                                right: cx + col_w,
+                                bottom: h_dip - 6.0,
+                            },
+                            if dimmed { fg_secondary } else { fg_primary },
+                        );
+
+                        // Mini battery track under each slot
+                        let track_rc = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx + 4.0,
+                                top: h_dip - 5.0,
+                                right: cx + col_w - 4.0,
+                                bottom: h_dip - 2.5,
+                            },
+                            radiusX: 1.2,
+                            radiusY: 1.2,
+                        };
+                        if let Ok(tr_br) = dc_rt.CreateSolidColorBrush(&fg_dim, None) {
+                            dc_rt.FillRoundedRectangle(&track_rc, &tr_br);
+                        }
+                        if let Some(p) = level.as_percent() {
+                            let frac = (p as f32 / 100.0).clamp(0.08, 1.0);
+                            let fill_w = (track_rc.rect.right - track_rc.rect.left) * frac;
+                            let fill_rc = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: track_rc.rect.left,
+                                    top: track_rc.rect.top,
+                                    right: track_rc.rect.left + fill_w,
+                                    bottom: track_rc.rect.bottom,
+                                },
+                                radiusX: 1.2,
+                                radiusY: 1.2,
+                            };
+                            if let Ok(fl_br) = dc_rt.CreateSolidColorBrush(&bar_col, None) {
+                                dc_rt.FillRoundedRectangle(&fill_rc, &fl_br);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if dc_rt.EndDraw(None, None).is_err() {
+                self.dc_rt = None;
+                self.last_render_key = None;
+                return;
+            }
+            self.last_render_key = Some(key);
+
+            let dst_pt = POINT {
+                x: rc.left,
+                y: rc.top,
+            };
+            let size = SIZE { cx: w, cy: h };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                surface.screen_dc,
+                // SetWindowPos already positioned the child in taskbar coordinates.
+                if self.parent.is_some() {
+                    None
+                } else {
+                    Some(&dst_pt)
+                },
+                Some(&size),
+                surface.mem_dc,
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+}
+
+impl Drop for TaskbarWidget {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+unsafe fn draw_text(
+    rt: &ID2D1DCRenderTarget,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    rect: D2D_RECT_F,
+    color: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+) {
+    let Ok(brush) = (unsafe { rt.CreateSolidColorBrush(&color, None) }) else {
+        return;
+    };
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        rt.DrawText(
+            &wide,
+            fmt,
+            &rect,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+}
+
+pub(super) fn create_dc_render_target(
+    factory: &ID2D1Factory,
+) -> windows::core::Result<ID2D1DCRenderTarget> {
+    let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    let dc_rt = unsafe { factory.CreateDCRenderTarget(&rt_props)? };
+    unsafe {
+        dc_rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    }
+    Ok(dc_rt)
+}
+
+unsafe fn apply_ellipsis_trimming(dw: &IDWriteFactory, fmt: &IDWriteTextFormat) {
+    let trimming = DWRITE_TRIMMING {
+        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+        delimiter: 0,
+        delimiterCount: 0,
+    };
+    if let Ok(sign) = unsafe { dw.CreateEllipsisTrimmingSign(fmt) } {
+        unsafe {
+            let _ = fmt.SetTrimming(&trimming, &sign);
+        }
+    }
+}
+
+fn both_in_case_charging(state: &AirPodsSnapshot) -> bool {
+    state.left.ear_state == EarState::InCase
+        && state.right.ear_state == EarState::InCase
+        && state.left.charging
+        && state.right.charging
+}
+
+fn widget_visual_state(state: &AirPodsSnapshot) -> WidgetVisualState {
+    if !state.is_actively_linked() {
+        WidgetVisualState::Off
+    } else if state.is_case_closed_away() {
+        WidgetVisualState::ClosedAway
+    } else if both_in_case_charging(state) {
+        WidgetVisualState::InCaseOpen
+    } else {
+        WidgetVisualState::Active
+    }
+}
+
+fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (String, String) {
+    let s = tr(lang);
+    let ru = lang == Language::Ru;
+    let off_txt = if ru { "Откл." } else { "Off" };
+    match widget_visual_state(state) {
+        WidgetVisualState::Off => {
+            return ("AirPods".to_string(), off_txt.to_string());
+        }
+        WidgetVisualState::ClosedAway => {
+            let bot = match state.case_level.as_percent() {
+                Some(case_p) => {
+                    let cc = if state.case_charging { "⚡" } else { "" };
+                    format!("{} · {case_p}%{cc}", s.case_closed)
+                }
+                None => off_txt.to_string(),
+            };
+            return ("AirPods".to_string(), bot);
+        }
+        WidgetVisualState::InCaseOpen | WidgetVisualState::Active => {}
+    }
+
+    let l = state.left.level.as_percent();
+    let r = state.right.level.as_percent();
+    let top = match (l, r) {
+        (Some(lv), Some(rv)) => {
+            let lc = if state.left.charging { "⚡" } else { "" };
+            let rc = if state.right.charging { "⚡" } else { "" };
+            format!("L{lc} {lv}% · R{rc} {rv}%")
+        }
+        (Some(lv), None) => {
+            let lc = if state.left.charging { "⚡" } else { "" };
+            format!("L{lc} {lv}%")
+        }
+        (None, Some(rv)) => {
+            let rc = if state.right.charging { "⚡" } else { "" };
+            format!("R{rc} {rv}%")
+        }
+        (None, None) => {
+            if state.classic_connected {
+                "AirPods".to_string()
+            } else {
+                "AirPods · --".to_string()
+            }
+        }
+    };
+
+    let bot = if both_in_case_charging(state) {
+        if let Some(case_p) = state.case_level.as_percent() {
+            let cc = if state.case_charging { "⚡" } else { "" };
+            if ru {
+                format!("В кейсе · {case_p}%{cc}")
+            } else {
+                format!("In Case · {case_p}%{cc}")
+            }
+        } else if ru {
+            "В кейсе".to_string()
+        } else {
+            "In Case".to_string()
+        }
+    } else if let Some(case_p) = state.case_level.as_percent() {
+        let cc = if state.case_charging { "⚡" } else { "" };
+        if state.listening_mode != ListeningMode::Unknown {
+            format!(
+                "{} · {} {case_p}%{cc}",
+                listening_mode_short_label(lang, state.listening_mode),
+                s.case_label
+            )
+        } else {
+            format!("{} {case_p}%{cc}", s.case_label)
+        }
+    } else if state.listening_mode != ListeningMode::Unknown {
+        listening_mode_short_label(lang, state.listening_mode).to_string()
+    } else if state.classic_connected {
+        if state.aap_connected {
+            "AAP".to_string()
+        } else if let Some(rssi) = state.rssi_dbm {
+            format!("BLE · {rssi} dBm")
+        } else if ru {
+            "Подкл.".to_string()
+        } else {
+            "Connected".to_string()
+        }
+    } else if let Some(rssi) = state.rssi_dbm {
+        format!("BLE · {rssi} dBm")
+    } else {
+        "--".to_string()
+    };
+
+    (top, bot)
+}
+
+fn format_minimal_text(state: &AirPodsSnapshot) -> String {
+    if !matches!(widget_visual_state(state), WidgetVisualState::Active) {
+        return "--".to_string();
+    }
+    match state.min_pod_percent() {
+        Some(p) => format!("{p}%"),
+        None => "ON".to_string(),
+    }
+}
+
+extern "system" fn widget_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetProcState };
+    if !ptr.is_null() {
+        let st = unsafe { &mut *ptr };
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_SETCURSOR => {
+                if let Ok(cur) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                    unsafe { SetCursor(cur) };
+                }
+                return LRESULT(1);
+            }
+            WM_MOUSEMOVE => {
+                if !st.tracking {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    st.tracking = true;
+                }
+                if !st.hovered.swap(true, Ordering::Relaxed) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            st.host_hwnd,
+                            crate::ui::WM_TELEMETRY_UPDATED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                st.tracking = false;
+                if st.hovered.swap(false, Ordering::Relaxed) {
+                    unsafe {
+                        let _ = PostMessageW(
+                            st.host_hwnd,
+                            crate::ui::WM_TELEMETRY_UPDATED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                unsafe {
+                    let _ = PostMessageW(st.host_hwnd, WM_WIDGET_CLICK, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                unsafe {
+                    let _ = PostMessageW(st.host_hwnd, WM_WIDGET_RCLICK, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            WM_MBUTTONUP => {
+                unsafe {
+                    let _ = PostMessageW(st.host_hwnd, WM_WIDGET_MCLICK, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            },
+            _ => {}
+        }
+    }
+
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn locate_taskbar() -> Option<(HWND, RECT, RECT, RECT)> {
+    unsafe {
+        let shell_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
+        let notify = FindWindowExW(shell_tray, None, w!("TrayNotifyWnd"), PCWSTR::null()).ok()?;
+
+        let mut tb_rc = RECT::default();
+        let mut notify_rc = RECT::default();
+        GetWindowRect(shell_tray, &mut tb_rc).ok()?;
+        GetWindowRect(notify, &mut notify_rc).ok()?;
+
+        let mon = MonitorFromWindow(shell_tray, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+
+        Some((shell_tray, notify_rc, tb_rc, mi.rcMonitor))
+    }
+}
+
+struct SiblingScanCtx<'a> {
+    own_windows: &'a [HWND],
+    tb_rc: RECT,
+    notify_left: i32,
+    tb_mid_x: i32,
+    leftmost_left: Option<i32>,
+}
+
+/// Finds the left edge of `AirPulseTaskbarWidgetClass` or any other visible layered taskbar
+/// widget sitting between the center of the taskbar and `TrayNotifyWnd` (`^`).
+fn find_leftmost_sibling_widget_left(
+    own_windows: &[HWND],
+    tb_rc: RECT,
+    notify_rc: RECT,
+) -> Option<i32> {
+    let mut ctx = SiblingScanCtx {
+        own_windows,
+        tb_rc,
+        notify_left: notify_rc.left,
+        tb_mid_x: tb_rc.left + (tb_rc.right - tb_rc.left) / 2,
+        leftmost_left: None,
+    };
+
+    // Fast path: explicit check for AirPulse widget first
+    unsafe {
+        if let Ok(ap_hwnd) = FindWindowW(w!("AirPulseTaskbarWidgetClass"), PCWSTR::null())
+            && IsWindowVisible(ap_hwnd).as_bool()
+        {
+            let mut rc = RECT::default();
+            if GetWindowRect(ap_hwnd, &mut rc).is_ok() && is_sibling_taskbar_rect(&rc, &ctx) {
+                ctx.leftmost_left = Some(rc.left);
+            }
+        }
+
+        let _ = EnumWindows(
+            Some(enum_sibling_widgets_proc),
+            LPARAM(&mut ctx as *mut SiblingScanCtx<'_> as isize),
+        );
+    }
+
+    ctx.leftmost_left
+}
+
+fn is_sibling_taskbar_rect(rc: &RECT, ctx: &SiblingScanCtx<'_>) -> bool {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let tb_h = (ctx.tb_rc.bottom - ctx.tb_rc.top).max(24);
+
+    // Must be a compact taskbar-sized widget strictly inside the right half of the taskbar,
+    // immediately left of TrayNotifyWnd (`^`).
+    (28..=260).contains(&w)
+        && (18..=tb_h + 6).contains(&h)
+        && rc.top >= ctx.tb_rc.top - 4
+        && rc.bottom <= ctx.tb_rc.bottom + 4
+        && rc.left >= ctx.tb_mid_x
+        && rc.right <= ctx.notify_left + 8
+}
+
+extern "system" fn enum_sibling_widgets_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut SiblingScanCtx<'_>) };
+    if ctx.own_windows.contains(&hwnd) {
+        return BOOL(1);
+    }
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let is_overlay_widget = (ex & WS_EX_TOOLWINDOW.0) != 0
+            && (ex & WS_EX_TOPMOST.0) != 0
+            && (ex & WS_EX_LAYERED.0) != 0;
+        if !is_overlay_widget {
+            return BOOL(1);
+        }
+
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() && is_sibling_taskbar_rect(&rc, ctx) {
+            ctx.leftmost_left = Some(match ctx.leftmost_left {
+                Some(prev) => prev.min(rc.left),
+                None => rc.left,
+            });
+        }
+    }
+    BOOL(1)
+}
+
+// Stay directly above the taskbar without covering its overflow panel.
+fn insertion_point(widget: HWND, tray: HWND) -> HWND {
+    unsafe {
+        GetWindow(tray, GW_HWNDPREV)
+            .ok()
+            .filter(|&w| {
+                w != widget && GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+            })
+            .unwrap_or(HWND_TOPMOST)
+    }
+}
+
+fn is_above_window(target: HWND, below: HWND) -> bool {
+    unsafe {
+        let mut cur = below;
+        for _ in 0..64 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev == target {
+                return true;
+            }
+            cur = prev;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use airpods_protocol::PodBattery;
+
+    fn linked_in_case_snap() -> AirPodsSnapshot {
+        AirPodsSnapshot {
+            classic_connected: true,
+            aap_connected: true,
+            left: PodBattery {
+                level: BatteryLevel::Percent(100),
+                charging: true,
+                level_cached: false,
+                ear_state: EarState::InCase,
+            },
+            right: PodBattery {
+                level: BatteryLevel::Percent(95),
+                charging: true,
+                level_cached: false,
+                ear_state: EarState::InCase,
+            },
+            case_level: BatteryLevel::Percent(40),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn closed_away_shows_closed_case_immediately_ru_en() {
+        let mut s = AirPodsSnapshot {
+            lid_open: false,
+            ble_lid_closed_confirmed: true,
+            ..linked_in_case_snap()
+        };
+
+        assert_eq!(widget_visual_state(&s), WidgetVisualState::ClosedAway);
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru),
+            ("AirPods".to_string(), "Закрыт · 40%".to_string())
+        );
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::En),
+            ("AirPods".to_string(), "Closed · 40%".to_string())
+        );
+        assert_eq!(format_minimal_text(&s), "--");
+
+        s.case_level = BatteryLevel::Unknown;
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru),
+            ("AirPods".to_string(), "Откл.".to_string())
+        );
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::En),
+            ("AirPods".to_string(), "Off".to_string())
+        );
+    }
+
+    #[test]
+    fn unconfirmed_lid_close_stays_in_case_open() {
+        // AAP Case=255->11% seating bounce sets lid_open=false without ble_lid_closed_confirmed
+        let s = AirPodsSnapshot {
+            lid_open: false,
+            ble_lid_closed_confirmed: false,
+            ..linked_in_case_snap()
+        };
+
+        assert_eq!(widget_visual_state(&s), WidgetVisualState::InCaseOpen);
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru),
+            (
+                "L⚡ 100% · R⚡ 95%".to_string(),
+                "В кейсе · 40%".to_string()
+            )
+        );
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::En),
+            (
+                "L⚡ 100% · R⚡ 95%".to_string(),
+                "In Case · 40%".to_string()
+            )
+        );
+        assert_eq!(format_minimal_text(&s), "--");
+    }
+
+    #[test]
+    fn single_charging_pod_places_bolt_after_side_letter() {
+        let mut s = linked_in_case_snap();
+        s.right.ear_state = EarState::InEar;
+        s.right.charging = false;
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru).0,
+            "L⚡ 100% · R 95%"
+        );
+        s.left.charging = false;
+        s.right.charging = true;
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru).0,
+            "L 100% · R⚡ 95%"
+        );
+    }
+
+    #[test]
+    fn authoritative_acl_drop_shows_off_despite_stale_audio() {
+        let s = AirPodsSnapshot {
+            acl_connected_authoritative: true,
+            classic_connected: false,
+            aap_connected: false,
+            audio_endpoint_active: true,
+            ble_lid_closed_confirmed: true,
+            ..linked_in_case_snap()
+        };
+
+        assert_eq!(widget_visual_state(&s), WidgetVisualState::Off);
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru),
+            ("AirPods".to_string(), "Откл.".to_string())
+        );
+        assert_eq!(format_minimal_text(&s), "--");
+    }
+
+    #[test]
+    fn active_mode_uses_localized_short_listening_label() {
+        let mut s = AirPodsSnapshot {
+            classic_connected: true,
+            aap_connected: true,
+            left: PodBattery {
+                level: BatteryLevel::Percent(82),
+                charging: false,
+                level_cached: false,
+                ear_state: EarState::InEar,
+            },
+            right: PodBattery {
+                level: BatteryLevel::Percent(79),
+                charging: false,
+                level_cached: false,
+                ear_state: EarState::InEar,
+            },
+            case_level: BatteryLevel::Percent(55),
+            listening_mode: ListeningMode::NoiseCancellation,
+            ..Default::default()
+        };
+
+        assert_eq!(widget_visual_state(&s), WidgetVisualState::Active);
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru),
+            ("L 82% · R 79%".to_string(), "Шум · Кейс 55%".to_string())
+        );
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::En),
+            ("L 82% · R 79%".to_string(), "ANC · Case 55%".to_string())
+        );
+        assert_eq!(format_minimal_text(&s), "79%");
+
+        s.listening_mode = ListeningMode::Unknown;
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru).1,
+            "Кейс 55%"
+        );
+    }
+}

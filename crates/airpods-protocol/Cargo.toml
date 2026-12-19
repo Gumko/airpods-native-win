@@ -1,0 +1,12 @@
+[package]
+name = "airpods-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Rust Apple AirPods BLE Continuity and AAP protocol parser and state model"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

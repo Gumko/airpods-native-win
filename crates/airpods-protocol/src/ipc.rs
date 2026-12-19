@@ -1,0 +1,109 @@
+use serde::{Deserialize, Serialize};
+
+/// Windows Named Pipe exposed by `airpods-hci-service` for Tier 1 AAP communication.
+pub const AAP_IPC_PIPE_NAME: &str = r"\\.\pipe\airpods-aap-v1";
+
+/// JSON-line message sent from `airpods-hci-service` -> `airpods-app`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServiceToClient {
+    Status {
+        /// Older proxies forward AAP only. Do not start active discovery for them.
+        #[serde(default)]
+        ble_proximity: bool,
+        /// Passively observed `LE_Set_Extended_Scan_Enable` (`0x2042`) / `0x200C` state.
+        /// `None` means unknown (older proxy or no scan command observed yet).
+        #[serde(default)]
+        le_scan_enabled: Option<bool>,
+        /// Last HCI `Disconnection Complete` (`0x05`) reason byte (`0x08` timeout, `0x13` remote user, `0x16` local host).
+        #[serde(default)]
+        last_disconnect_reason: Option<u8>,
+        aap_connected: bool,
+        adapter_taken: bool,
+        safe_mode: bool,
+        acl_handle: Option<u16>,
+        packets_rx: u64,
+        packets_tx: u64,
+        last_error: Option<String>,
+    },
+    AapFrame {
+        /// Uppercase hex-encoded AAP L2CAP payload (`04 00 04 00 ...`).
+        hex: String,
+    },
+    BleProximity {
+        /// RSSI in dBm reported directly by the Bluetooth HCI controller.
+        rssi: i16,
+        /// Uppercase hex-encoded Apple `0x004C` Manufacturer Specific Data payload (`07 19 01 ...`).
+        hex: String,
+    },
+    /// Fired when the controller receives Classic ACL `HCI_Connection_Request` (`0x04`)
+    /// from the paired target AirPods BD_ADDR (often 400-500 ms ahead of BLE `0x07`).
+    IncomingAclRequest,
+}
+
+/// JSON-line command sent from `airpods-app` -> `airpods-hci-service`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientToService {
+    /// Exclusive, pipe-scoped stream. Motion 255 requests the directory, 0 stops.
+    Studio { mic: bool, motion: u8 },
+    SendAap {
+        /// Hex-encoded outbound AAP payload.
+        hex: String,
+    },
+    SetSafeMode {
+        enabled: bool,
+    },
+    SetPcapLogging {
+        enabled: bool,
+    },
+    Ping,
+}
+
+/// Encodes raw bytes into compact uppercase hex (no spaces) for IPC transport.
+pub fn encode_hex_compact(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    out
+}
+
+/// Decodes hex string (with or without spaces) back to raw bytes.
+pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if !clean.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.as_bytes().as_chunks::<2>().0 {
+        let hex_str = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(hex_str, 16).ok()?);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_proxy_does_not_trigger_active_ble_scanning() {
+        let line = r#"{"type":"status","aap_connected":false,"adapter_taken":true,"safe_mode":false,"acl_handle":null,"packets_rx":0,"packets_tx":0,"last_error":null}"#;
+        assert!(matches!(serde_json::from_str::<ServiceToClient>(line),
+            Ok(ServiceToClient::Status { ble_proximity: false, .. })));
+    }
+
+    #[test]
+    fn roundtrips_ipc_messages_and_hex() {
+        let raw = [0x04, 0x00, 0x04, 0x00, 0x09, 0x00, 0x0D, 0x02, 0x00, 0x00, 0x00];
+        let hex = encode_hex_compact(&raw);
+        assert_eq!(decode_hex(&hex).as_deref(), Some(raw.as_slice()));
+
+        let msg = ClientToService::SendAap { hex };
+        let json = serde_json::to_string(&msg).unwrap();
+        let parsed: ClientToService = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, msg);
+    }
+}

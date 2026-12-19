@@ -1,0 +1,929 @@
+//! Native Rust AirPods Studio runtime (runs inside `airpods.exe` with zero Python/Tkinter).
+//!
+//! Master-switch architecture:
+//! - When Studio is OFF (`StudioPhase::Idle`), no pipe or audio handles exist and UI controls stay locked.
+//! - When Studio is ON (`StudioPhase::Running`), individual features (`HD Mic`, `Head Tracking`,
+//!   `OpenTrack`, `Spatial`, `Noise Gate + AGC`, `Mute`, `Spatial Width`) toggle live in real time.
+//! - `HD Mic` is completely optional and OFF by default so users with an external PC microphone
+//!   spend 0% extra AirPods battery on `0x58` uplink.
+
+use airpods_audio::studio::{
+    AacEldDecoder, DriftRingBuffer, SPATIAL_CAPACITY, SPATIAL_TARGET_FILL, SpatialParams,
+    VOICE_CAPACITY, VOICE_TARGET_FILL, VoiceProcessor, WasapiCaptureWorker, WasapiRenderWorker,
+    find_wasapi_endpoint_id, reset_a2dp_after_mic,
+};
+use airpods_protocol::studio::{
+    AAP_MIC_HEADER, HeadTracker, MotionRecord, OPENTRACK_DEFAULT_ADDR, encode_opentrack_udp,
+    parse_aac_eld_access_units, parse_rtbuddy_motion_records,
+};
+use airpods_protocol::{AAP_IPC_PIPE_NAME, ClientToService, ServiceToClient, decode_hex};
+use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, ReadFile, WriteFile,
+};
+use windows::Win32::System::Pipes::PeekNamedPipe;
+use windows::core::PCWSTR;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StudioDesired {
+    pub mic: bool,
+    pub clean: bool,
+    pub tracking: bool,
+    pub opentrack: bool,
+    pub spatial: bool,
+    pub spatial_width_pct: u8,
+}
+
+impl Default for StudioDesired {
+    fn default() -> Self {
+        Self {
+            mic: false,
+            clean: true,
+            tracking: false,
+            opentrack: false,
+            spatial: false,
+            spatial_width_pct: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StudioPhase {
+    #[default]
+    Idle,
+    Starting,
+    Running,
+    Stopping,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StudioSnapshot {
+    pub phase: StudioPhase,
+    pub active_mic: bool,
+    pub active_clean: bool,
+    pub active_tracking: bool,
+    pub active_spatial: bool,
+    pub active_opentrack: bool,
+    pub mic_muted: bool,
+    pub mic_peak: f32,
+    pub angles_deg: Option<[f32; 3]>,
+    pub sensor_id: Option<u8>,
+    pub last_error: Option<String>,
+}
+
+pub struct StudioController {
+    snapshot: Arc<Mutex<StudioSnapshot>>,
+    desired: Arc<Mutex<StudioDesired>>,
+    stop: Arc<AtomicBool>,
+    recenter: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    spatial_params: Arc<SpatialParams>,
+    on_update: Arc<dyn Fn() + Send + Sync>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl StudioController {
+    pub fn new(on_update: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            snapshot: Arc::new(Mutex::new(StudioSnapshot::default())),
+            desired: Arc::new(Mutex::new(StudioDesired::default())),
+            stop: Arc::new(AtomicBool::new(false)),
+            recenter: Arc::new(AtomicBool::new(false)),
+            muted: Arc::new(AtomicBool::new(false)),
+            spatial_params: Arc::new(SpatialParams::new()),
+            on_update,
+            worker: None,
+        }
+    }
+
+    pub fn snapshot(&self) -> StudioSnapshot {
+        self.snapshot
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.snapshot
+            .lock()
+            .is_ok_and(|s| s.phase != StudioPhase::Idle)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.snapshot
+            .lock()
+            .is_ok_and(|s| s.phase == StudioPhase::Running)
+    }
+
+    pub fn update_desired(&self, f: impl FnOnce(&mut StudioDesired)) {
+        if let Ok(mut d) = self.desired.lock() {
+            f(&mut d);
+            // Enforce invariants:
+            // - Mic and Spatial share VB-CABLE -> mutually exclusive.
+            // - OpenTrack & Spatial require Head Tracking.
+            if d.mic && d.spatial {
+                d.spatial = false;
+            }
+            if d.opentrack || d.spatial {
+                d.tracking = true;
+            }
+            self.spatial_params
+                .set_width((d.spatial_width_pct.clamp(50, 150) as f32) / 100.0);
+        }
+        if let Ok(mut s) = self.snapshot.lock() {
+            s.last_error = None;
+        }
+        (self.on_update)();
+    }
+
+    pub fn set_spatial_width_pct(&self, pct: u8) {
+        let clamped = pct.clamp(50, 150);
+        self.spatial_params.set_width(clamped as f32 / 100.0);
+        if let Ok(mut d) = self.desired.lock() {
+            d.spatial_width_pct = clamped;
+        }
+    }
+
+    pub fn toggle_mute(&self) {
+        if !self.is_running() {
+            return;
+        }
+        let now_muted = !self.muted.load(Ordering::Relaxed);
+        self.muted.store(now_muted, Ordering::Relaxed);
+        if let Ok(mut s) = self.snapshot.lock() {
+            s.mic_muted = now_muted;
+        }
+        (self.on_update)();
+    }
+
+    pub fn request_recenter(&self) {
+        if self.is_running() {
+            self.recenter.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Powers Studio ON (connects IPC, keeps all streams OFF until user explicitly toggles them).
+    pub fn start(&mut self, initial_clean: bool, spatial_width_pct: u8) {
+        if let Some(h) = self.worker.take() {
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                self.worker = Some(h);
+                return;
+            }
+        }
+        self.stop.store(false, Ordering::SeqCst);
+        self.recenter.store(false, Ordering::SeqCst);
+        self.muted.store(false, Ordering::SeqCst);
+        let width = spatial_width_pct.clamp(50, 150);
+        self.spatial_params.set_width(width as f32 / 100.0);
+
+        // Start cleanly with mic=false & tracking=false (0% extra battery until toggled!)
+        if let Ok(mut d) = self.desired.lock() {
+            *d = StudioDesired {
+                mic: false,
+                clean: initial_clean,
+                tracking: false,
+                opentrack: false,
+                spatial: false,
+                spatial_width_pct: width,
+            };
+        }
+        if let Ok(mut s) = self.snapshot.lock() {
+            *s = StudioSnapshot {
+                phase: StudioPhase::Starting,
+                active_clean: initial_clean,
+                ..Default::default()
+            };
+        }
+        (self.on_update)();
+
+        let snap = Arc::clone(&self.snapshot);
+        let desired = Arc::clone(&self.desired);
+        let stop = Arc::clone(&self.stop);
+        let recenter = Arc::clone(&self.recenter);
+        let muted = Arc::clone(&self.muted);
+        let spatial_params = Arc::clone(&self.spatial_params);
+        let on_update = Arc::clone(&self.on_update);
+
+        self.worker = thread::Builder::new()
+            .name("airpods-studio-main".to_string())
+            .spawn(move || {
+                let res = run_studio_session(
+                    &snap,
+                    &desired,
+                    &stop,
+                    &recenter,
+                    &muted,
+                    &spatial_params,
+                    &on_update,
+                );
+                if let Ok(mut d) = desired.lock() {
+                    d.mic = false;
+                    d.tracking = false;
+                    d.opentrack = false;
+                    d.spatial = false;
+                }
+                if let Ok(mut s) = snap.lock() {
+                    *s = StudioSnapshot {
+                        phase: StudioPhase::Idle,
+                        last_error: res.err(),
+                        ..Default::default()
+                    };
+                }
+                (on_update)();
+            })
+            .ok();
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut s) = self.snapshot.lock()
+            && matches!(s.phase, StudioPhase::Starting | StudioPhase::Running)
+        {
+            s.phase = StudioPhase::Stopping;
+        }
+        (self.on_update)();
+    }
+
+    pub fn stop_blocking(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for StudioController {
+    fn drop(&mut self) {
+        self.stop_blocking();
+    }
+}
+
+struct PipeGuard(HANDLE);
+
+impl PipeGuard {
+    fn open() -> Result<Self, String> {
+        let wide: Vec<u16> = AAP_IPC_PIPE_NAME.encode_utf16().chain([0]).collect();
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }
+        .map_err(|_| "Служба AirPodsHci не запущена".to_string())?;
+        if h.is_invalid() {
+            return Err("Служба AirPodsHci не запущена".to_string());
+        }
+        Ok(Self(h))
+    }
+
+    fn send_studio(&self, mic: bool, motion: u8) -> Result<(), String> {
+        let mut line = serde_json::to_string(&ClientToService::Studio { mic, motion })
+            .map_err(|e| format!("IPC serialize: {e}"))?;
+        line.push('\n');
+        let mut written = 0u32;
+        unsafe { WriteFile(self.0, Some(line.as_bytes()), Some(&mut written), None) }
+            .map_err(|_| "Соединение со службой AirPodsHci прервано".to_string())?;
+        Ok(())
+    }
+
+    fn poll_lines(&self, buf: &mut Vec<u8>) -> Result<Vec<ServiceToClient>, String> {
+        let mut avail = 0u32;
+        unsafe { PeekNamedPipe(self.0, None, 0, None, Some(&mut avail), None) }
+            .map_err(|_| "Соединение со службой AirPodsHci прервано".to_string())?;
+        if avail == 0 {
+            return Ok(Vec::new());
+        }
+        let mut tmp = [0u8; 4096];
+        let to_read = (avail as usize).min(tmp.len());
+        let mut got = 0u32;
+        unsafe { ReadFile(self.0, Some(&mut tmp[..to_read]), Some(&mut got), None) }
+            .map_err(|_| "Соединение со службой AirPodsHci прервано".to_string())?;
+        if got == 0 {
+            return Err("Соединение со службой AirPodsHci прервано".to_string());
+        }
+        buf.extend_from_slice(&tmp[..got as usize]);
+        if buf.len() > 65_536 {
+            return Err("Слишком большой кадр IPC".to_string());
+        }
+        let mut out = Vec::new();
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            if let Ok(s) = std::str::from_utf8(&line)
+                && let Ok(msg) = serde_json::from_str::<ServiceToClient>(s.trim())
+            {
+                out.push(msg);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for PipeGuard {
+    fn drop(&mut self) {
+        let _ = self.send_studio(false, 0);
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn discover_motion_sensor(
+    pipe: &PipeGuard,
+    read_buf: &mut Vec<u8>,
+    active_mic: bool,
+    stop: &AtomicBool,
+) -> Result<u8, String> {
+    pipe.send_studio(active_mic, 255)?;
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while !stop.load(Ordering::Relaxed) {
+        if Instant::now() > deadline {
+            let _ = pipe.send_studio(active_mic, 0);
+            return Err("Датчик devmotion6 не найден или канал занят".to_string());
+        }
+        let msgs = pipe.poll_lines(read_buf)?;
+        if msgs.is_empty() {
+            thread::sleep(Duration::from_millis(4));
+            continue;
+        }
+        for msg in msgs {
+            match msg {
+                ServiceToClient::Status {
+                    aap_connected,
+                    safe_mode,
+                    ..
+                } if !aap_connected || safe_mode => {
+                    return Err("Связь AAP потеряна".to_string());
+                }
+                ServiceToClient::AapFrame { hex } => {
+                    if let Some(raw) = decode_hex(&hex) {
+                        for rec in parse_rtbuddy_motion_records(&raw) {
+                            if let MotionRecord::CatalogService(s) = rec {
+                                return Ok(s);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_studio_session(
+    snap: &Arc<Mutex<StudioSnapshot>>,
+    desired: &Arc<Mutex<StudioDesired>>,
+    stop: &Arc<AtomicBool>,
+    recenter: &Arc<AtomicBool>,
+    muted: &Arc<AtomicBool>,
+    spatial_params: &Arc<SpatialParams>,
+    on_update: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), String> {
+    let mut active_mic = false;
+
+    let session_result = (|| -> Result<(), String> {
+        let pipe = PipeGuard::open()?;
+        let mut read_buf = Vec::<u8>::with_capacity(8192);
+
+        // 1. Verify AAP is connected and Safe Mode is off
+        let status_deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_status = false;
+        while !stop.load(Ordering::Relaxed) && !got_status {
+            if Instant::now() > status_deadline {
+                return Err("Нет ответа службы AirPodsHci".to_string());
+            }
+            for msg in pipe.poll_lines(&mut read_buf)? {
+                if let ServiceToClient::Status {
+                    aap_connected,
+                    safe_mode,
+                    ..
+                } = msg
+                {
+                    if !aap_connected || safe_mode {
+                        return Err("Подключите AirPods и выключите игровой режим".to_string());
+                    }
+                    got_status = true;
+                    break;
+                }
+            }
+            if !got_status {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        if let Ok(mut s) = snap.lock() {
+            s.phase = StudioPhase::Running;
+        }
+        (on_update)();
+
+        let voice_ring = Arc::new(DriftRingBuffer::new(VOICE_CAPACITY, VOICE_TARGET_FILL));
+        let spatial_ring = Arc::new(DriftRingBuffer::new(SPATIAL_CAPACITY, SPATIAL_TARGET_FILL));
+        let mut voice_worker: Option<WasapiRenderWorker> = None;
+        let mut decoder: Option<AacEldDecoder> = None;
+        let mut voice_dsp = VoiceProcessor::new(true);
+        let mut spatial_cap: Option<WasapiCaptureWorker> = None;
+        let mut spatial_out: Option<WasapiRenderWorker> = None;
+        let mut udp: Option<UdpSocket> = None;
+
+        let mut active_motion: u8 = 0;
+        let mut known_sensor_id: u8 = 0;
+        let mut tracker = HeadTracker::new();
+        let mut angles: Option<[f32; 3]> = None;
+        let mut pcm_48k = Vec::<f32>::with_capacity(360);
+        let mut last_sound = Instant::now();
+        let mut last_pose = Instant::now();
+        let mut last_ui = Instant::now();
+
+        let publish_state = |snap: &Arc<Mutex<StudioSnapshot>>,
+                             active_mic: bool,
+                             active_clean: bool,
+                             active_motion: u8,
+                             active_spatial: bool,
+                             active_opentrack: bool,
+                             mic_peak: f32,
+                             angles: Option<[f32; 3]>,
+                             err: Option<String>| {
+            if let Ok(mut s) = snap.lock() {
+                s.active_mic = active_mic;
+                s.active_clean = active_clean;
+                s.active_tracking = active_motion != 0;
+                s.active_spatial = active_spatial;
+                s.active_opentrack = active_opentrack;
+                s.sensor_id = (active_motion != 0).then_some(active_motion);
+                s.mic_peak = if active_mic { mic_peak } else { 0.0 };
+                s.angles_deg = if active_motion != 0 { angles } else { None };
+                if err.is_some() {
+                    s.last_error = err;
+                }
+            }
+            (on_update)();
+        };
+
+        while !stop.load(Ordering::Relaxed) {
+            let want = desired.lock().map(|d| *d).unwrap_or_default();
+            voice_dsp.set_muted(muted.load(Ordering::Relaxed));
+            voice_dsp.set_clean(want.clean);
+
+            // Reconcile Spatial OFF first if turning Mic ON or Tracking OFF
+            let want_spatial = want.spatial && want.tracking && !want.mic;
+            if !want_spatial && (spatial_cap.is_some() || spatial_out.is_some()) {
+                drop(spatial_out.take());
+                drop(spatial_cap.take());
+                spatial_ring.reset();
+                publish_state(
+                    snap,
+                    active_mic,
+                    want.clean,
+                    active_motion,
+                    false,
+                    udp.is_some(),
+                    voice_dsp.peak(),
+                    angles,
+                    None,
+                );
+            }
+
+            // Reconcile HD Mic ON / OFF
+            if want.mic != active_mic {
+                if want.mic {
+                    match (|| -> Result<(), String> {
+                        let (cable_in_id, _) = find_wasapi_endpoint_id("CABLE Input (", false)?;
+                        let dec = AacEldDecoder::new()?;
+                        voice_ring.reset();
+                        let w = WasapiRenderWorker::start(
+                            cable_in_id,
+                            Arc::clone(&voice_ring),
+                            None,
+                        )?;
+                        pipe.send_studio(true, active_motion)?;
+                        decoder = Some(dec);
+                        voice_worker = Some(w);
+                        Ok(())
+                    })() {
+                        Ok(()) => {
+                            active_mic = true;
+                            muted.store(false, Ordering::Relaxed);
+                            last_sound = Instant::now();
+                            publish_state(
+                                snap,
+                                active_mic,
+                                want.clean,
+                                active_motion,
+                                spatial_out.is_some(),
+                                udp.is_some(),
+                                0.0,
+                                angles,
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            if let Ok(mut d) = desired.lock() {
+                                d.mic = false;
+                            }
+                            publish_state(
+                                snap,
+                                false,
+                                want.clean,
+                                active_motion,
+                                spatial_out.is_some(),
+                                udp.is_some(),
+                                0.0,
+                                angles,
+                                Some(e),
+                            );
+                        }
+                    }
+                } else {
+                    let _ = pipe.send_studio(false, active_motion);
+                    drop(voice_worker.take());
+                    decoder = None;
+                    voice_ring.reset();
+                    active_mic = false;
+                    muted.store(false, Ordering::Relaxed);
+                    // Restore secondary bud A2DP stereo right after 0x58 mic stops
+                    let _ = reset_a2dp_after_mic();
+                    publish_state(
+                        snap,
+                        false,
+                        want.clean,
+                        active_motion,
+                        spatial_out.is_some(),
+                        udp.is_some(),
+                        0.0,
+                        angles,
+                        None,
+                    );
+                }
+            }
+
+            // Reconcile Head Tracking ON / OFF
+            if want.tracking != (active_motion != 0) {
+                if want.tracking {
+                    let sid_res = if known_sensor_id != 0 {
+                        Ok(known_sensor_id)
+                    } else {
+                        discover_motion_sensor(&pipe, &mut read_buf, active_mic, stop)
+                    };
+                    match sid_res.and_then(|sid| {
+                        if sid == 0 {
+                            return Ok(0);
+                        }
+                        pipe.send_studio(active_mic, sid)?;
+                        Ok(sid)
+                    }) {
+                        Ok(sid) if sid != 0 => {
+                            known_sensor_id = sid;
+                            active_motion = sid;
+                            tracker.reset();
+                            angles = None;
+                            spatial_params.set_yaw(0.0);
+                            last_pose = Instant::now();
+                            publish_state(
+                                snap,
+                                active_mic,
+                                want.clean,
+                                active_motion,
+                                spatial_out.is_some(),
+                                udp.is_some(),
+                                voice_dsp.peak(),
+                                angles,
+                                None,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            if let Ok(mut d) = desired.lock() {
+                                d.tracking = false;
+                                d.opentrack = false;
+                                d.spatial = false;
+                            }
+                            publish_state(
+                                snap,
+                                active_mic,
+                                want.clean,
+                                0,
+                                false,
+                                false,
+                                voice_dsp.peak(),
+                                None,
+                                Some(e),
+                            );
+                        }
+                    }
+                } else {
+                    drop(spatial_out.take());
+                    drop(spatial_cap.take());
+                    udp = None;
+                    let _ = pipe.send_studio(active_mic, 0);
+                    active_motion = 0;
+                    angles = None;
+                    spatial_params.set_yaw(0.0);
+                    publish_state(
+                        snap,
+                        active_mic,
+                        want.clean,
+                        0,
+                        false,
+                        false,
+                        voice_dsp.peak(),
+                        None,
+                        None,
+                    );
+                }
+            }
+
+            // Reconcile OpenTrack UDP ON / OFF
+            let want_udp = want.opentrack && active_motion != 0;
+            if want_udp != udp.is_some() {
+                if want_udp {
+                    match UdpSocket::bind("127.0.0.1:0") {
+                        Ok(s) => {
+                            udp = Some(s);
+                            publish_state(
+                                snap,
+                                active_mic,
+                                want.clean,
+                                active_motion,
+                                spatial_out.is_some(),
+                                true,
+                                voice_dsp.peak(),
+                                angles,
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            if let Ok(mut d) = desired.lock() {
+                                d.opentrack = false;
+                            }
+                            publish_state(
+                                snap,
+                                active_mic,
+                                want.clean,
+                                active_motion,
+                                spatial_out.is_some(),
+                                false,
+                                voice_dsp.peak(),
+                                angles,
+                                Some(format!("UDP OpenTrack: {e}")),
+                            );
+                        }
+                    }
+                } else {
+                    udp = None;
+                    publish_state(
+                        snap,
+                        active_mic,
+                        want.clean,
+                        active_motion,
+                        spatial_out.is_some(),
+                        false,
+                        voice_dsp.peak(),
+                        angles,
+                        None,
+                    );
+                }
+            }
+
+            // Reconcile Spatial ON (after tracking is up & mic is off)
+            if want_spatial && active_motion != 0 && spatial_out.is_none() {
+                match (|| -> Result<(WasapiCaptureWorker, WasapiRenderWorker), String> {
+                    let (src_id, _) = find_wasapi_endpoint_id("CABLE Output (", true)?;
+                    let (dst_id, dst_name) = find_wasapi_endpoint_id("AirPods", false)?;
+                    if src_id == dst_id || dst_name.to_lowercase().contains("cable input") {
+                        return Err("Обнаружена аудиопетля VB-CABLE -> VB-CABLE".to_string());
+                    }
+                    spatial_ring.reset();
+                    spatial_params.set_yaw(angles.map_or(0.0, |a| a[0]));
+                    let cap = WasapiCaptureWorker::start(src_id, Arc::clone(&spatial_ring))?;
+                    let out = WasapiRenderWorker::start(
+                        dst_id,
+                        Arc::clone(&spatial_ring),
+                        Some(Arc::clone(spatial_params)),
+                    )?;
+                    Ok((cap, out))
+                })() {
+                    Ok((cap, out)) => {
+                        spatial_cap = Some(cap);
+                        spatial_out = Some(out);
+                        publish_state(
+                            snap,
+                            active_mic,
+                            want.clean,
+                            active_motion,
+                            true,
+                            udp.is_some(),
+                            voice_dsp.peak(),
+                            angles,
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        if let Ok(mut d) = desired.lock() {
+                            d.spatial = false;
+                        }
+                        publish_state(
+                            snap,
+                            active_mic,
+                            want.clean,
+                            active_motion,
+                            false,
+                            udp.is_some(),
+                            voice_dsp.peak(),
+                            angles,
+                            Some(e),
+                        );
+                    }
+                }
+            }
+
+            if recenter.swap(false, Ordering::Relaxed) && active_motion != 0 {
+                tracker.reset();
+                angles = None;
+                spatial_params.set_yaw(0.0);
+            }
+
+            let msgs = pipe.poll_lines(&mut read_buf)?;
+            if msgs.is_empty() {
+                thread::sleep(Duration::from_millis(if active_mic || active_motion != 0 {
+                    2
+                } else {
+                    15
+                }));
+            } else {
+                for msg in msgs {
+                    match msg {
+                        ServiceToClient::Status {
+                            aap_connected,
+                            safe_mode,
+                            ..
+                        } if !aap_connected || safe_mode => {
+                            return Err("Связь AAP потеряна".to_string());
+                        }
+                        ServiceToClient::AapFrame { hex } => {
+                            let Some(raw) = decode_hex(&hex) else {
+                                continue;
+                            };
+                            if active_mic
+                                && raw.starts_with(&AAP_MIC_HEADER)
+                                && let Some(dec) = decoder.as_mut()
+                                && let Ok(units) = parse_aac_eld_access_units(&raw)
+                            {
+                                let before = dec.good_frames;
+                                for unit in units {
+                                    dec.decode_unit(unit, &mut pcm_48k);
+                                    voice_dsp.process_into(&pcm_48k, &voice_ring);
+                                }
+                                if dec.good_frames > before {
+                                    last_sound = Instant::now();
+                                }
+                            }
+                            if active_motion != 0 {
+                                for rec in parse_rtbuddy_motion_records(&raw) {
+                                    if let MotionRecord::Sample { service, xyz } = rec
+                                        && service == active_motion
+                                        && let Some(a) = tracker.update(xyz)
+                                    {
+                                        last_pose = Instant::now();
+                                        angles = Some([a[0] as f32, a[1] as f32, a[2] as f32]);
+                                        spatial_params.set_yaw(a[0] as f32);
+                                        if let Some(sock) = udp.as_ref() {
+                                            let pkt = encode_opentrack_udp(a);
+                                            let _ = sock.send_to(&pkt, OPENTRACK_DEFAULT_ADDR);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            if active_mic && now.duration_since(last_sound) > Duration::from_secs(3) {
+                let _ = pipe.send_studio(false, active_motion);
+                drop(voice_worker.take());
+                decoder = None;
+                active_mic = false;
+                if let Ok(mut d) = desired.lock() {
+                    d.mic = false;
+                }
+                let _ = reset_a2dp_after_mic();
+                publish_state(
+                    snap,
+                    false,
+                    want.clean,
+                    active_motion,
+                    spatial_out.is_some(),
+                    udp.is_some(),
+                    0.0,
+                    angles,
+                    Some("Нет сигнала микрофона. Проверьте AirPods.".to_string()),
+                );
+            }
+            if active_motion != 0 && now.duration_since(last_pose) > Duration::from_secs(3) {
+                drop(spatial_out.take());
+                drop(spatial_cap.take());
+                udp = None;
+                let _ = pipe.send_studio(active_mic, 0);
+                active_motion = 0;
+                angles = None;
+                if let Ok(mut d) = desired.lock() {
+                    d.tracking = false;
+                    d.opentrack = false;
+                    d.spatial = false;
+                }
+                publish_state(
+                    snap,
+                    active_mic,
+                    want.clean,
+                    0,
+                    false,
+                    false,
+                    voice_dsp.peak(),
+                    None,
+                    Some("Нет данных движения. Наденьте наушники.".to_string()),
+                );
+            }
+            if voice_worker.as_ref().is_some_and(|w| !w.is_alive()) {
+                let _ = pipe.send_studio(false, active_motion);
+                drop(voice_worker.take());
+                decoder = None;
+                active_mic = false;
+                if let Ok(mut d) = desired.lock() {
+                    d.mic = false;
+                }
+                publish_state(
+                    snap,
+                    false,
+                    want.clean,
+                    active_motion,
+                    spatial_out.is_some(),
+                    udp.is_some(),
+                    0.0,
+                    angles,
+                    Some("Устройство CABLE Input отключено".to_string()),
+                );
+            }
+            if spatial_cap.as_ref().is_some_and(|w| !w.is_alive())
+                || spatial_out.as_ref().is_some_and(|w| !w.is_alive())
+            {
+                drop(spatial_out.take());
+                drop(spatial_cap.take());
+                if let Ok(mut d) = desired.lock() {
+                    d.spatial = false;
+                }
+                publish_state(
+                    snap,
+                    active_mic,
+                    want.clean,
+                    active_motion,
+                    false,
+                    udp.is_some(),
+                    voice_dsp.peak(),
+                    angles,
+                    Some("Аудиоустройство Spatial отключено".to_string()),
+                );
+            }
+            if (active_mic || active_motion != 0)
+                && now.duration_since(last_ui) >= Duration::from_millis(75)
+            {
+                if let Ok(mut s) = snap.lock() {
+                    s.mic_peak = if active_mic { voice_dsp.peak() } else { 0.0 };
+                    s.angles_deg = if active_motion != 0 { angles } else { None };
+                    s.active_clean = want.clean;
+                }
+                (on_update)();
+                last_ui = now;
+            }
+        }
+
+        drop(voice_worker);
+        drop(spatial_out);
+        drop(spatial_cap);
+        drop(pipe);
+        Ok(())
+    })();
+
+    if active_mic {
+        let _ = reset_a2dp_after_mic();
+    }
+
+    session_result
+}

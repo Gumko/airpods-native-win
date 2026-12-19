@@ -1,0 +1,858 @@
+use airpods_protocol::{
+    AAP_IPC_PIPE_NAME, ClientToService, ServiceToClient, decode_hex, encode_hex_compact,
+};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    LocalFree, WAIT_OBJECT_0,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, PeekNamedPipe,
+};
+use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::core::{PCWSTR, w};
+
+const PIPE_IO_TIMEOUT_MS: u32 = 1500;
+
+/// Inbound command delivered from `airpods.exe` to the HCI/L2CAP service loop.
+#[derive(Debug, Clone)]
+pub enum IpcInboundCmd {
+    SendAap(Vec<u8>),
+    SetSafeMode(bool),
+}
+
+fn private_frame(raw: &[u8]) -> bool {
+    matches!(raw, [4, 0, 4, 0, 0x58 | 0x17, 0, ..])
+}
+
+struct StreamOwner {
+    client: usize,
+    frames: mpsc::SyncSender<ServiceToClient>,
+    mic: bool,
+    motion: u8,
+}
+
+fn motion_command(id: u8, enabled: bool) -> Vec<u8> {
+    let mut packet = vec![
+        4,
+        0,
+        4,
+        0,
+        23,
+        0,
+        0,
+        0,
+        16,
+        0,
+        15,
+        0,
+        8,
+        if enabled { 3 } else { 4 },
+        66,
+        11,
+        8,
+        id,
+        16,
+        2,
+        26,
+        5,
+        1,
+    ];
+    packet.extend_from_slice(&(if enabled { 10000u32 } else { 0 }).to_le_bytes());
+    packet
+}
+
+// Registration and publication share the session lock, so a replay cannot
+// overwrite a newer control notification. Never replay wear or case events.
+struct Session {
+    studio: Option<StreamOwner>,
+    status: ServiceToClient,
+    settings: std::collections::BTreeMap<u8, ServiceToClient>,
+}
+
+impl Session {
+    fn stream(
+        &mut self,
+        client: usize,
+        frames: &mpsc::SyncSender<ServiceToClient>,
+        commands: &Sender<IpcInboundCmd>,
+        mic: bool,
+        motion: u8,
+    ) {
+        if Self::active_handle(&self.status).is_none()
+            || !matches!(motion, 0 | 14..=16 | 255)
+            || self.studio.as_ref().is_some_and(|s| s.client != client)
+        {
+            return;
+        }
+        let send = |packet| {
+            let _ = commands.send(IpcInboundCmd::SendAap(packet));
+        };
+        let (old_mic, old_motion) = self
+            .studio
+            .as_ref()
+            .map_or((false, 0), |s| (s.mic, s.motion));
+        if old_motion != motion && matches!(old_motion, 14..=16) {
+            send(motion_command(old_motion, false));
+        }
+        if mic != old_mic {
+            send(if mic {
+                vec![4, 0, 4, 0, 88, 0, 0, 0, 9, 0, 0, 1, 130, 0, 0, 0, 4, 150, 0]
+            } else {
+                vec![4, 0, 4, 0, 88, 0, 0, 0, 2, 0, 3, 1]
+            });
+        }
+        if motion == 255 {
+            send(vec![4, 0, 4, 0, 23, 0, 0, 0, 16, 0, 5, 0, 8, 129, 2, 34, 0]);
+            send(vec![
+                4, 0, 4, 0, 23, 0, 0, 0, 16, 0, 7, 0, 8, 130, 2, 16, 2, 34, 0,
+            ]);
+        } else if motion != 0 && motion != old_motion {
+            send(motion_command(motion, true));
+        }
+        self.studio = (mic || motion != 0).then(|| StreamOwner {
+            client,
+            frames: frames.clone(),
+            mic,
+            motion,
+        });
+    }
+
+    fn new() -> Self {
+        let status = ServiceToClient::Status {
+            ble_proximity: true,
+            le_scan_enabled: None,
+            last_disconnect_reason: None,
+            aap_connected: false,
+            adapter_taken: false,
+            safe_mode: false,
+            acl_handle: None,
+            packets_rx: 0,
+            packets_tx: 0,
+            last_error: None,
+        };
+
+        Self {
+            studio: None,
+            status,
+            settings: Default::default(),
+        }
+    }
+
+    fn active_handle(status: &ServiceToClient) -> Option<u16> {
+        match status {
+            ServiceToClient::Status {
+                aap_connected: true,
+                safe_mode: false,
+                acl_handle,
+                ..
+            } => *acl_handle,
+            _ => None,
+        }
+    }
+
+    fn update(&mut self, status: ServiceToClient) {
+        if Self::active_handle(&status) != Self::active_handle(&self.status) {
+            self.settings.clear();
+            self.studio = None;
+        }
+        self.status = status;
+    }
+
+    fn remember(&mut self, raw: &[u8], msg: &ServiceToClient) {
+        use airpods_protocol::{AapEvent::*, decode_aap_packet};
+        if Self::active_handle(&self.status).is_none() {
+            return;
+        }
+        let key = match decode_aap_packet(raw) {
+            Some(Metadata { .. }) => 0,
+            Some(DeviceNameChanged(_)) => 0xFF,
+            Some(
+                ListeningMode(_)
+                | ListeningModeCycle(_)
+                | ClickSpeed(_)
+                | HoldDuration(_)
+                | ToneVolume(_)
+                | CaseSoundsConfig(_)
+                | ConversationAwarenessConfig(_)
+                | PersonalizedVolumeConfig(_)
+                | AdaptiveNoiseLevel(_)
+                | OneBudAncConfig(_)
+                | SwipeVolumeConfig(_)
+                | MicMode(_),
+            ) => raw[6],
+            _ => return,
+        };
+        self.settings.insert(key, msg.clone());
+    }
+
+    fn replay(&self, tx: &Sender<ServiceToClient>) {
+        let _ = tx.send(self.status.clone());
+        for msg in self.settings.values() {
+            let _ = tx.send(msg.clone());
+        }
+    }
+}
+
+/// Multi-client Windows Named Pipe IPC server (`\\.\pipe\airpods-aap-v1`).
+///
+/// Uses an explicit SDDL DACL allowing LocalSystem + Administrators full control and
+/// Authenticated Users (unprivileged `airpods.exe`) read/write access cleanly.
+pub struct IpcServer {
+    clients: Arc<Mutex<Vec<Sender<ServiceToClient>>>>,
+    last_status: Arc<Mutex<Session>>,
+    running: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl IpcServer {
+    pub fn start() -> (Self, Receiver<IpcInboundCmd>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<IpcInboundCmd>();
+        let clients: Arc<Mutex<Vec<Sender<ServiceToClient>>>> = Arc::new(Mutex::new(Vec::new()));
+        let last_status = Arc::new(Mutex::new(Session::new()));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let clients_bg = Arc::clone(&clients);
+        let status_bg = Arc::clone(&last_status);
+        let run_bg = Arc::clone(&running);
+
+        let worker = thread::Builder::new()
+            .name("airpods-ipc-accept".to_string())
+            .spawn(move || accept_loop(clients_bg, status_bg, cmd_tx, run_bg))
+            .ok();
+
+        (
+            Self {
+                clients,
+                last_status,
+                running,
+                worker,
+            },
+            cmd_rx,
+        )
+    }
+
+    pub fn broadcast_aap_frame(&self, raw: &[u8]) {
+        let msg = ServiceToClient::AapFrame {
+            hex: encode_hex_compact(raw),
+        };
+        if let Ok(mut session) = self.last_status.lock() {
+            if private_frame(raw) {
+                if let Some(owner) = &session.studio
+                    && ((raw[4] == 0x58 && owner.mic) || (raw[4] == 0x17 && owner.motion != 0))
+                {
+                    let _ = owner.frames.try_send(msg);
+                }
+                return;
+            }
+            session.remember(raw, &msg);
+            self.broadcast(msg);
+        }
+    }
+
+    pub fn broadcast_ble_proximity(&self, rssi: i16, apple_mfg_payload: &[u8]) {
+        self.broadcast(ServiceToClient::BleProximity {
+            rssi,
+            hex: encode_hex_compact(apple_mfg_payload),
+        });
+    }
+
+    pub fn broadcast_incoming_acl(&self) {
+        self.broadcast(ServiceToClient::IncomingAclRequest);
+    }
+
+    pub fn broadcast_status(&self, status: ServiceToClient) {
+        if let Ok(mut guard) = self.last_status.lock() {
+            guard.update(status.clone());
+            self.broadcast(status);
+        }
+    }
+
+    fn broadcast(&self, msg: ServiceToClient) {
+        if let Ok(mut list) = self.clients.lock() {
+            list.retain(|tx| tx.send(msg.clone()).is_ok());
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            wake_blocking_accept();
+            let _ = worker.join();
+        }
+    }
+}
+
+fn wake_blocking_accept() {
+    let wide: Vec<u16> = AAP_IPC_PIPE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if let Ok(h) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        ) && !h.is_invalid()
+        {
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn create_secure_pipe_instance() -> Option<HANDLE> {
+    create_secure_pipe_instance_named(AAP_IPC_PIPE_NAME, 16384)
+}
+
+fn create_secure_pipe_instance_named(name: &str, buf_size: u32) -> Option<HANDLE> {
+    let pipe_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // LocalSystem: GA, Administrators: GA, Interactive desktop users: GRGW.
+    // Excludes non-interactive batch/network/service accounts from touching AAP or mic streams.
+    let sddl = w!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+
+    unsafe {
+        let sd_ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl,
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok();
+
+        // Fail closed if SDDL conversion ever fails (never fall back to default LocalSystem DACL,
+        // which would lock out non-elevated desktop `airpods.exe` in Phase 4 Session 0).
+        if !sd_ok || sd.0.is_null() {
+            return None;
+        }
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+
+        let h = CreateNamedPipeW(
+            PCWSTR(pipe_name.as_ptr()),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            buf_size,
+            buf_size,
+            0,
+            Some(&sa),
+        );
+
+        let _ = LocalFree(windows::Win32::Foundation::HLOCAL(sd.0));
+
+        if h.is_invalid() { None } else { Some(h) }
+    }
+}
+
+fn is_active_console_client(pipe: HANDLE) -> bool {
+    unsafe {
+        let mut pid = 0u32;
+        if GetNamedPipeClientProcessId(pipe, &mut pid).is_err() || pid == 0 {
+            return false;
+        }
+        let mut client_session = 0u32;
+        if ProcessIdToSessionId(pid, &mut client_session).is_err() {
+            return false;
+        }
+        let active_session = WTSGetActiveConsoleSessionId();
+        active_session != u32::MAX && client_session == active_session
+    }
+}
+
+fn connect_pipe_overlapped(pipe: HANDLE, running: &AtomicBool) -> bool {
+    unsafe {
+        let Ok(event) = CreateEventW(None, true, false, None) else {
+            return false;
+        };
+        let mut ov = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let connected = match ConnectNamedPipe(pipe, Some(&mut ov)) {
+            Ok(()) => true,
+            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                let mut ok = false;
+                while running.load(Ordering::Relaxed) {
+                    if WaitForSingleObject(event, 200) == WAIT_OBJECT_0 {
+                        let mut dummy = 0u32;
+                        ok = GetOverlappedResult(pipe, &ov, &mut dummy, false).is_ok();
+                        break;
+                    }
+                }
+                if !ok {
+                    let _ = CancelIoEx(pipe, Some(&ov));
+                    let mut dummy = 0u32;
+                    let _ = GetOverlappedResult(pipe, &ov, &mut dummy, true);
+                }
+                ok
+            }
+            Err(_) => false,
+        };
+        let _ = CloseHandle(event);
+        connected
+    }
+}
+
+fn write_pipe_timeout(pipe: HANDLE, data: &[u8], event: HANDLE, timeout_ms: u32) -> bool {
+    unsafe {
+        let _ = ResetEvent(event);
+        let mut ov = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let mut written = 0u32;
+        match WriteFile(pipe, Some(data), None, Some(&mut ov)) {
+            Ok(()) => {
+                GetOverlappedResult(pipe, &ov, &mut written, false).is_ok()
+                    && written as usize == data.len()
+            }
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                if WaitForSingleObject(event, timeout_ms) == WAIT_OBJECT_0 {
+                    GetOverlappedResult(pipe, &ov, &mut written, false).is_ok()
+                        && written as usize == data.len()
+                } else {
+                    let _ = CancelIoEx(pipe, Some(&ov));
+                    let _ = GetOverlappedResult(pipe, &ov, &mut written, true);
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+fn read_pipe_timeout(pipe: HANDLE, buf: &mut [u8], event: HANDLE, timeout_ms: u32) -> Option<usize> {
+    unsafe {
+        let _ = ResetEvent(event);
+        let mut ov = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+        let mut got = 0u32;
+        match ReadFile(pipe, Some(buf), None, Some(&mut ov)) {
+            Ok(()) => {
+                if GetOverlappedResult(pipe, &ov, &mut got, false).is_ok() && got > 0 {
+                    Some(got as usize)
+                } else {
+                    None
+                }
+            }
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                if WaitForSingleObject(event, timeout_ms) == WAIT_OBJECT_0 {
+                    if GetOverlappedResult(pipe, &ov, &mut got, false).is_ok() && got > 0 {
+                        Some(got as usize)
+                    } else {
+                        None
+                    }
+                } else {
+                    let _ = CancelIoEx(pipe, Some(&ov));
+                    let _ = GetOverlappedResult(pipe, &ov, &mut got, true);
+                    None
+                }
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+fn accept_loop(
+    clients: Arc<Mutex<Vec<Sender<ServiceToClient>>>>,
+    last_status: Arc<Mutex<Session>>,
+    cmd_tx: Sender<IpcInboundCmd>,
+    running: Arc<AtomicBool>,
+) {
+    while running.load(Ordering::Relaxed) {
+        let Some(pipe) = create_secure_pipe_instance() else {
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+
+        let connected = connect_pipe_overlapped(pipe, &running);
+        if !connected || !running.load(Ordering::Relaxed) {
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+            if !running.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        let (tx, rx) = mpsc::channel::<ServiceToClient>();
+        if let Ok(st) = last_status.lock()
+            && let Ok(mut list) = clients.lock()
+        {
+            st.replay(&tx);
+            list.push(tx);
+        }
+
+        let cmd_tx_c = cmd_tx.clone();
+        let session = last_status.clone();
+        let run_c = Arc::clone(&running);
+        let pipe_raw = pipe.0 as isize;
+        let _ = thread::Builder::new()
+            .name("airpods-ipc-client".to_string())
+            .spawn(move || {
+                serve_pipe_client(
+                    HANDLE(pipe_raw as *mut c_void),
+                    rx,
+                    cmd_tx_c,
+                    run_c,
+                    session,
+                );
+            });
+    }
+}
+
+fn serve_pipe_client(
+    pipe: HANDLE,
+    rx: Receiver<ServiceToClient>,
+    cmd_tx: Sender<IpcInboundCmd>,
+    running: Arc<AtomicBool>,
+    session: Arc<Mutex<Session>>,
+) {
+    serve_pipe_client_with_timeout(pipe, rx, cmd_tx, running, session, PIPE_IO_TIMEOUT_MS);
+}
+
+fn serve_pipe_client_with_timeout(
+    pipe: HANDLE,
+    rx: Receiver<ServiceToClient>,
+    cmd_tx: Sender<IpcInboundCmd>,
+    running: Arc<AtomicBool>,
+    session: Arc<Mutex<Session>>,
+    io_timeout_ms: u32,
+) {
+    let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe);
+            let _ = CloseHandle(pipe);
+        }
+        return;
+    };
+    let studio_allowed = is_active_console_client(pipe);
+    let (frames, media) = mpsc::sync_channel(24);
+    let client = pipe.0 as usize;
+    let mut read_buf = Vec::<u8>::with_capacity(2048);
+    let mut chunk = [0u8; 1024];
+
+    while running.load(Ordering::Relaxed) {
+        // 1. Flush outbound service events to UI client with bounded timeout so a hung
+        // client cannot pin `session.studio` and keep the AirPods mic open indefinitely.
+        let mut broken = false;
+        for msg in rx.try_iter().chain(media.try_iter()).take(32) {
+            if let Ok(mut line) = serde_json::to_string(&msg) {
+                line.push('\n');
+                if !write_pipe_timeout(pipe, line.as_bytes(), io_event, io_timeout_ms) {
+                    broken = true;
+                    break;
+                }
+            }
+        }
+        if broken {
+            break;
+        }
+
+        // 2. Peek and read inbound commands from UI client
+        let mut avail = 0u32;
+        if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut avail), None) }.is_err() {
+            break;
+        }
+        if avail > 0 {
+            let to_read = (avail as usize).min(chunk.len());
+            let Some(got) = read_pipe_timeout(pipe, &mut chunk[..to_read], io_event, io_timeout_ms)
+            else {
+                break;
+            };
+            read_buf.extend_from_slice(&chunk[..got]);
+            if read_buf.len() > 16 * 1024 {
+                break;
+            }
+            while let Some(pos) = read_buf.iter().position(|&b| b == b'\n') {
+                let bytes: Vec<u8> = read_buf.drain(..=pos).collect();
+                let Ok(line) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                if let Ok(cmd) = serde_json::from_str::<ClientToService>(line.trim()) {
+                    match cmd {
+                        ClientToService::Studio { mic, motion } => {
+                            if (studio_allowed || (!mic && motion == 0))
+                                && let Ok(mut state) = session.lock()
+                            {
+                                state.stream(client, &frames, &cmd_tx, mic, motion);
+                            }
+                        }
+                        ClientToService::SendAap { hex } => {
+                            if let Some(raw) = decode_hex(&hex)
+                                && raw.len() <= 1024
+                                && !private_frame(&raw)
+                            {
+                                // Keep cached settings fresh for non-echoing H2 0x09 config writes
+                                // (excluding ListeningMode 0x0D which AirPods echo authoritatively)
+                                // and Rename (0x001A).
+                                let is_cacheable_ctrl = raw.len() >= 7
+                                    && raw[0..6] == [4, 0, 4, 0, 9, 0]
+                                    && raw[6] != airpods_protocol::aap::CTRL_LISTENING_MODE;
+                                let is_rename =
+                                    raw.len() >= 10 && raw[0..6] == [4, 0, 4, 0, 0x1A, 0];
+                                if (is_cacheable_ctrl || is_rename)
+                                    && let Ok(mut state) = session.lock()
+                                {
+                                    state.remember(&raw, &ServiceToClient::AapFrame { hex });
+                                }
+                                let _ = cmd_tx.send(IpcInboundCmd::SendAap(raw));
+                            }
+                        }
+                        ClientToService::SetSafeMode { enabled } => {
+                            let _ = cmd_tx.send(IpcInboundCmd::SetSafeMode(enabled));
+                        }
+                        // Packet capture can only be enabled explicitly at service launch.
+                        ClientToService::SetPcapLogging { .. } | ClientToService::Ping => {}
+                    }
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    if let Ok(mut state) = session.lock() {
+        state.stream(client, &frames, &cmd_tx, false, 0);
+    }
+    unsafe {
+        let _ = CloseHandle(io_event);
+        let _ = DisconnectNamedPipe(pipe);
+        let _ = CloseHandle(pipe);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn media_is_exclusive_and_disconnect_stops_both_streams() {
+        let mut s = Session::new();
+        if let ServiceToClient::Status {
+            aap_connected,
+            acl_handle,
+            ..
+        } = &mut s.status
+        {
+            *aap_connected = true;
+            *acl_handle = Some(42);
+        }
+        let (tx, rx) = mpsc::channel();
+        let (frames, _reader) = mpsc::sync_channel(1);
+        s.stream(1, &frames, &tx, true, 15);
+        s.stream(2, &frames, &tx, false, 0);
+        assert_eq!(s.studio.as_ref().unwrap().client, 1);
+        s.stream(1, &frames, &tx, false, 0);
+        assert!(s.studio.is_none());
+        let packets: Vec<_> = rx
+            .try_iter()
+            .map(|cmd| match cmd {
+                IpcInboundCmd::SendAap(raw) => raw,
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(packets.len(), 4);
+        assert!(packets.iter().all(|p| private_frame(p)));
+        assert_eq!(packets[1][17], 15);
+        assert_eq!(&packets[2][23..], &[0; 4]);
+        assert_eq!(packets[3][10], 3);
+    }
+    #[test]
+    fn replay_latest_settings_only_for_current_channel() {
+        let mut session = Session::new();
+        let mut status = session.status.clone();
+        if let ServiceToClient::Status {
+            aap_connected,
+            acl_handle,
+            ..
+        } = &mut status
+        {
+            *aap_connected = true;
+            *acl_handle = Some(42);
+        }
+        session.update(status.clone());
+        let frame = |raw: &[u8]| ServiceToClient::AapFrame {
+            hex: encode_hex_compact(raw),
+        };
+        let latest = [4, 0, 4, 0, 9, 0, 13, 2, 0, 0, 0];
+        let h2 = [4, 0, 4, 0, 9, 0, 37, 1, 0, 0, 0];
+        for raw in [
+            &[4, 0, 4, 0, 9, 0, 13, 1, 0, 0, 0][..],
+            &h2,
+            &latest,
+            &[4, 0, 4, 0, 6, 0, 0, 0],
+            &[4, 0, 4, 0, 4, 0, 1, 8, 1, 50, 2, 1],
+        ] {
+            session.remember(raw, &frame(raw));
+        }
+        session.update(status.clone());
+        let (tx, rx) = mpsc::channel();
+        session.replay(&tx);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [status.clone(), frame(&latest), frame(&h2)]
+        );
+        session.update(Session::new().status);
+        session.update(status.clone());
+        session.replay(&tx);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [status]);
+    }
+
+    #[test]
+    fn aap_drop_clears_studio_ownership_for_reconnect() {
+        let mut s = Session::new();
+        let mut connected = s.status.clone();
+        if let ServiceToClient::Status {
+            aap_connected,
+            acl_handle,
+            ..
+        } = &mut connected
+        {
+            *aap_connected = true;
+            *acl_handle = Some(7);
+        }
+        s.update(connected.clone());
+        let (tx, _rx) = mpsc::channel();
+        let (frames, _reader) = mpsc::sync_channel(1);
+        s.stream(10, &frames, &tx, true, 15);
+        assert_eq!(s.studio.as_ref().unwrap().client, 10);
+
+        // AirPods disconnected (put into case) -> studio ownership released automatically.
+        s.update(Session::new().status);
+        assert!(s.studio.is_none());
+
+        // Reconnect on new ACL handle -> new client can immediately claim Studio.
+        s.update(connected);
+        s.stream(20, &frames, &tx, false, 15);
+        assert_eq!(s.studio.as_ref().unwrap().client, 20);
+    }
+
+    #[test]
+    fn hung_studio_client_times_out_and_stops_streams() {
+        let pipe_name = format!(r"\\.\pipe\airpods-aap-test-{}", std::process::id());
+        // Tiny 256-byte pipe buffer so a client that stops reading stalls WriteFile immediately.
+        let server_pipe = create_secure_pipe_instance_named(&pipe_name, 256).expect("test pipe");
+        let running = Arc::new(AtomicBool::new(true));
+        let session = Arc::new(Mutex::new(Session::new()));
+        {
+            let mut s = session.lock().unwrap();
+            if let ServiceToClient::Status {
+                aap_connected,
+                acl_handle,
+                ..
+            } = &mut s.status
+            {
+                *aap_connected = true;
+                *acl_handle = Some(99);
+            }
+        }
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (srv_tx, srv_rx) = mpsc::channel();
+        let run_srv = Arc::clone(&running);
+        let sess_srv = Arc::clone(&session);
+        let pipe_raw = server_pipe.0 as isize;
+        let server_thread = thread::spawn(move || {
+            let p = HANDLE(pipe_raw as *mut c_void);
+            assert!(connect_pipe_overlapped(p, &run_srv));
+            serve_pipe_client_with_timeout(p, srv_rx, cmd_tx, run_srv, sess_srv, 200);
+        });
+
+        // Connect client, claim Studio {mic:true, motion:15}, then intentionally NEVER read.
+        let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let client_pipe = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+            .expect("client connect")
+        };
+        let req = serde_json::to_string(&ClientToService::Studio {
+            mic: true,
+            motion: 15,
+        })
+        .unwrap()
+            + "\n";
+        let mut written = 0u32;
+        unsafe {
+            WriteFile(client_pipe, Some(req.as_bytes()), Some(&mut written), None).unwrap();
+        }
+
+        // Wait until server registers Studio ownership.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while session.lock().unwrap().studio.is_none() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(session.lock().unwrap().studio.is_some());
+
+        // Flood large frames so the 256-byte pipe buffer fills up and WriteFile stalls -> 200ms timeout.
+        let payload = "AA".repeat(400);
+        for _ in 0..8 {
+            let _ = srv_tx.send(ServiceToClient::AapFrame {
+                hex: payload.clone(),
+            });
+        }
+
+        server_thread.join().expect("server exited on timeout");
+        unsafe {
+            let _ = CloseHandle(client_pipe);
+        }
+
+        // Ownership must be released AND both STOP commands (0x17 disable + 0x58 stop) emitted!
+        assert!(session.lock().unwrap().studio.is_none());
+        let packets: Vec<Vec<u8>> = cmd_rx
+            .try_iter()
+            .map(|c| match c {
+                IpcInboundCmd::SendAap(raw) => raw,
+                _ => panic!("unexpected cmd"),
+            })
+            .collect();
+        assert_eq!(packets.len(), 4, "expected start(mic,motion) + stop(motion,mic)");
+        assert_eq!(packets[2][4], 0x17);
+        assert_eq!(&packets[2][23..], &[0; 4]);
+        assert_eq!(packets[3][4], 0x58);
+        assert_eq!(packets[3][10], 3);
+    }
+}
