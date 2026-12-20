@@ -185,15 +185,17 @@ flowchart LR
 ---
 
 <a id="security"></a>
-## 🛡️ Security & Safety Architecture
+## 🛡️ Security & Virus Scan Report
 
-> Full security policy & vulnerability reporting: **[SECURITY.md](SECURITY.md)** — every GitHub Release includes `SHA256SUMS.txt` on [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest).
+> Full verification details: **[SECURITY.md](SECURITY.md)** — every GitHub Release automatically publishes its exact `SHA256SUMS.txt`, VirusTotal scan link, and Hybrid Analysis link on [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest).
 
 | Audit Criterion | Status | Details |
 | :--- | :--- | :--- |
 | **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 threats found** | Verified clean scan on `AirPods-Setup.exe` (`v0.4.0`) |
+| **VirusTotal** | 🔍 **[View Scan Report (`v0.4.0`)](https://www.virustotal.com/gui/file/1a45bfeea8552ecdb3b05d288f98639b63967ba0358f2c91b9683b2bb62d76f6)** | Automated upload via `release.yml` (link published on every Release page) |
+| **Hybrid Analysis** | 🔍 **[View Sandbox Report (`v0.4.0`)](https://hybrid-analysis.com/sample/1a45bfeea8552ecdb3b05d288f98639b63967ba0358f2c91b9683b2bb62d76f6)** | Automated Falcon Sandbox submission attached to each Release |
 | **Secure Boot & Kernel Integrity** | ✅ **Secure Boot ON** | Zero unsigned kernel drivers, zero Test Signing Mode |
-| **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Published** | Exact checksum in `SHA256SUMS.txt` on every [**Release**](https://github.com/Gumko/airpods-native-win/releases/latest) |
+| **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Auto-Verified** | Exact checksum in `SHA256SUMS.txt` on every [**Release**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Privacy & Telemetry** | ✅ **Zero Telemetry** | 100% offline; MAC addresses & serial numbers stay in RAM and are never written to logs |
 | **Named Pipe Access Control** | ✅ **Hardened SDDL** | Interactive console user + LocalSystem/Admin only (`IU`/`SY`/`BA`); rejects remote & non-interactive clients |
 | **Source Code & Tests** | ✅ **123/123 Passing** | 100% open Rust workspace, `cargo clippy -- -D warnings` (0 warnings) on Windows CI |

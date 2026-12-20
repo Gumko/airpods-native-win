@@ -1,0 +1,133 @@
+name: Build & Release AirPods-Setup.exe
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.4.0)'
+        required: true
+        default: 'v0.4.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests & Clippy
+        shell: pwsh
+        run: |
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          ./scripts/aap-proxy-common.Tests.ps1
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build AirPods-Setup.exe
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+
+      - name: Compute SHA-256 checksum
+        id: hash
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "target\installer\AirPods-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  AirPods-Setup.exe" | Set-Content -Path "target\installer\SHA256SUMS.txt" -Encoding Ascii
+          echo "sha256=$hash" >> $env:GITHUB_OUTPUT
+          echo "vt_url=https://www.virustotal.com/gui/file/$hash" >> $env:GITHUB_OUTPUT
+          echo "ha_url=https://hybrid-analysis.com/sample/$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Upload to VirusTotal (optional, requires VT_API_KEY secret)
+        continue-on-error: true
+        shell: pwsh
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:VT_API_KEY)) {
+            Write-Host "VT_API_KEY secret is not set — skipping VirusTotal upload."
+            exit 0
+          }
+          $headers = @{ "x-apikey" = $env:VT_API_KEY }
+          $uploadUrlResp = Invoke-RestMethod -Uri "https://www.virustotal.com/api/v3/files/upload_url" -Headers $headers -Method Get
+          $uploadUrl = $uploadUrlResp.data
+          Write-Host "Uploading AirPods-Setup.exe to VirusTotal..."
+          $resp = & curl.exe -sS -X POST $uploadUrl -H "x-apikey: $($env:VT_API_KEY)" -F "file=@target/installer/AirPods-Setup.exe"
+          Write-Host "VirusTotal response: $resp"
+
+      - name: Upload to Hybrid Analysis (optional, requires HA_API_KEY secret)
+        continue-on-error: true
+        shell: pwsh
+        env:
+          HA_API_KEY: ${{ secrets.HA_API_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:HA_API_KEY)) {
+            Write-Host "HA_API_KEY secret is not set — skipping Hybrid Analysis upload."
+            exit 0
+          }
+          Write-Host "Uploading AirPods-Setup.exe to Hybrid Analysis..."
+          $resp = & curl.exe -sS -X POST "https://www.hybrid-analysis.com/api/v2/submit/file" `
+            -H "api-key: $($env:HA_API_KEY)" `
+            -H "User-Agent: Falcon Sandbox" `
+            -F "file=@target/installer/AirPods-Setup.exe" `
+            -F "environment_id=120"
+          Write-Host "Hybrid Analysis response: $resp"
+
+      - name: Prepare release body
+        shell: pwsh
+        run: |
+          $notes = if (Test-Path "RELEASE_NOTES.md") { (Get-Content "RELEASE_NOTES.md" -Raw).Trim() } else { "Native pure-Rust Apple AirPods (H2) integration for Windows 11." }
+          $lines = @(
+            $notes,
+            "",
+            "---",
+            "",
+            "### Download & Verification",
+            "- **File:** ``AirPods-Setup.exe`` (Windows 11 x64 installer — app + `AirPodsHci` Windows service)",
+            "- **SHA-256:** ``${{ steps.hash.outputs.sha256 }}``",
+            "- **VirusTotal:** [View Scan Report](${{ steps.hash.outputs.vt_url }})",
+            "- **Hybrid Analysis:** [View Sandbox Report](${{ steps.hash.outputs.ha_url }})"
+          )
+          ($lines -join "`n") | Out-File -FilePath "target\installer\release-body.md" -Encoding utf8
+
+      - name: Create / Update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $tag = $env:REL_TAG
+          $title = "AirPods Native for Windows 11 $tag"
+          $exists = $false
+          & gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+          if ($exists) {
+            & gh release edit $tag --title $title --notes-file target/installer/release-body.md
+            & gh release upload $tag target/installer/AirPods-Setup.exe target/installer/SHA256SUMS.txt --clobber
+          } else {
+            & gh release create $tag target/installer/AirPods-Setup.exe target/installer/SHA256SUMS.txt --title $title --notes-file target/installer/release-body.md
+          }

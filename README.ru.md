@@ -185,15 +185,17 @@ flowchart LR
 ---
 
 <a id="безопасность"></a>
-## 🛡️ Безопасность и проверка
+## 🛡️ Безопасность и отчёты антивирусов
 
-> Политика безопасности: **[SECURITY.md](SECURITY.md)** — каждый релиз публикует точную контрольную сумму `SHA256SUMS.txt` в [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest).
+> Подробности: **[SECURITY.md](SECURITY.md)** — каждый GitHub Release автоматически публикует `SHA256SUMS.txt`, ссылку на отчёт VirusTotal и ссылку на песочницу Hybrid Analysis в [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest).
 
 | Критерий | Статус | Подробности |
 | :--- | :--- | :--- |
 | **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 угроз** | Чистая проверка установщика `AirPods-Setup.exe` (`v0.4.0`) |
+| **VirusTotal** | 🔍 **[Открыть отчёт (`v0.4.0`)](https://www.virustotal.com/gui/file/1a45bfeea8552ecdb3b05d288f98639b63967ba0358f2c91b9683b2bb62d76f6)** | Автоматическая отправка из `release.yml` для каждого релиза |
+| **Hybrid Analysis** | 🔍 **[Отчёт песочницы (`v0.4.0`)](https://hybrid-analysis.com/sample/1a45bfeea8552ecdb3b05d288f98639b63967ba0358f2c91b9683b2bb62d76f6)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
 | **Secure Boot и целостность ядра** | ✅ **Secure Boot ON** | Без самоподписных драйверов ядра и без Test Signing Mode |
-| **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Опубликован** | Точный хэш в `SHA256SUMS.txt` на странице каждого [**Релиза**](https://github.com/Gumko/airpods-native-win/releases/latest) |
+| **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Авто-проверка** | Точный хэш в `SHA256SUMS.txt` на странице каждого [**Релиза**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Приватность и телеметрия** | ✅ **0% телеметрии** | 100% локально; MAC-адреса и серийные номера живут только в RAM и никогда не пишутся в логи |
 | **Доступ к Named Pipe** | ✅ **Жёсткий SDDL** | Только активный интерактивный пользователь + LocalSystem/Admin (`IU`/`SY`/`BA`) |
 | **Исходный код и тесты** | ✅ **123/123 пройдены** | 100% открытый Rust workspace, `cargo clippy -- -D warnings` (0 предупреждений) на Windows CI |
