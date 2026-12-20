@@ -1,4 +1,4 @@
-# AirPods Native for Windows 11 — v0.4.0
+# AirPods Native for Windows — v0.4.0
 
 Initial public release of 100% pure-Rust native **Apple AirPods** (first-class **Apple H2 / AirPods 5 / 4 / Pro 2 / Pro 3**) integration for **Windows 11 (24H2–26H2)**.
 

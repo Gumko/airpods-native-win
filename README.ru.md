@@ -1,4 +1,4 @@
-# <img src="docs/logo.svg" width="32" height="32" align="absmiddle" alt="AirPods Native для Windows 11" /> AirPods Native для Windows 11
+# <img src="docs/logo.svg" width="32" height="32" align="absmiddle" alt="AirPods Native для Windows" /> AirPods Native для Windows
 
 [English](README.md) | **Русский**
 
@@ -24,7 +24,7 @@
 
 AirPods Native объединяет виджет прямо на **панели задач левее системного трея (`^`)**, Acrylic-флайаут Windows 11, iOS-попап открытия кейса, полное двустороннее управление **Apple H2 AAP (`0x1001`) без Test Mode и с включённым Secure Boot**, а также встроенную вкладку **Studio** (AAC-ELD HD-микрофон и отслеживание головы 100 Гц).
 
-![AirPods Native для Windows 11 — Главная, вкладка H2 и попап кейса](docs/screenshot-showcase-ru.png)
+![AirPods Native для Windows — Главная, вкладка H2 и попап кейса](docs/screenshot-showcase-ru.png)
 
 ---
 
@@ -221,7 +221,7 @@ flowchart LR
 2. Если проблема в службе, приложи также `%ProgramData%\AirPodsWin\last-service-error.txt` и вывод `airpods-hci-service --status`.
 3. Создай [Bug Report](https://github.com/Gumko/airpods-native-win/issues/new?template=bug_report.yml), указав модель AirPods, сборку Windows 11 и модель Bluetooth-адаптера.
 
-> Если **AirPods Native для Windows 11** сделал твои AirPods по-настоящему удобными на ПК — поставь репозиторию ⭐, это поможет другим найти проект!
+> Если **AirPods Native для Windows** сделал твои AirPods по-настоящему удобными на ПК — поставь репозиторию ⭐, это поможет другим найти проект!
 
 ---
 
@@ -240,7 +240,7 @@ flowchart LR
 
 ## ☕ Поддержать проект
 
-AirPods Native для Windows 11 — 100% бесплатный open-source проект. Если он оказался полезен, добровольные донаты всегда приветствуются:
+AirPods Native для Windows — 100% бесплатный open-source проект. Если он оказался полезен, добровольные донаты всегда приветствуются:
 
 | Монета / Сеть | Адрес |
 | :--- | :--- |

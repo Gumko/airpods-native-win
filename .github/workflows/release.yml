@@ -121,7 +121,7 @@ jobs:
           REL_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           $tag = $env:REL_TAG
-          $title = "AirPods Native for Windows 11 $tag"
+          $title = "AirPods Native for Windows $tag"
           $exists = $false
           & gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) { $exists = $true }

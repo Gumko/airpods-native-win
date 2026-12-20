@@ -1,4 +1,4 @@
-# Contributing to AirPods Native for Windows 11
+# Contributing to AirPods Native for Windows
 
 Thank you for your interest in improving AirPods Native!
 

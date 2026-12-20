@@ -1,4 +1,4 @@
-# <img src="docs/logo.svg" width="32" height="32" align="absmiddle" alt="AirPods Native for Windows 11" /> AirPods Native for Windows 11
+# <img src="docs/logo.svg" width="32" height="32" align="absmiddle" alt="AirPods Native for Windows" /> AirPods Native for Windows
 
 **English** | [Русский](README.ru.md)
 
@@ -24,7 +24,7 @@
 
 AirPods Native brings a docked **taskbar widget left of the system tray (`^`)**, Win11 Acrylic flyout, iOS-style case popup, full bidirectional **Apple H2 AAP (`0x1001`)** control **with Secure Boot ON and no Test Mode**, and a built-in **AAC-ELD HD Microphone & 100 Hz Head Tracking Studio** into one fast native app.
 
-![AirPods Native for Windows 11 — Overview, H2 Controls & Case Popup](docs/screenshot-showcase.png)
+![AirPods Native for Windows — Overview, H2 Controls & Case Popup](docs/screenshot-showcase.png)
 
 ---
 
@@ -221,7 +221,7 @@ Contributions, new AirPods model tests, and bug reports are welcome!
 2. For service issues, also check `%ProgramData%\AirPodsWin\last-service-error.txt` and `airpods-hci-service --status`.
 3. Open a [Bug Report](https://github.com/Gumko/airpods-native-win/issues/new?template=bug_report.yml) with your AirPods model, Windows 11 build, and Bluetooth adapter model.
 
-> If **AirPods Native for Windows 11** made your AirPods feel native on Windows, consider giving the repository a ⭐ — it helps others discover the project!
+> If **AirPods Native for Windows** made your AirPods feel native on Windows, consider giving the repository a ⭐ — it helps others discover the project!
 
 ---
 
@@ -240,7 +240,7 @@ Contributions, new AirPods model tests, and bug reports are welcome!
 
 ## ☕ Support the Project
 
-AirPods Native for Windows 11 is 100% free and open-source. If it made your AirPods work seamlessly on Windows, voluntary donations are greatly appreciated:
+AirPods Native for Windows is 100% free and open-source. If it made your AirPods work seamlessly on Windows, voluntary donations are greatly appreciated:
 
 | Coin / Network | Address |
 | :--- | :--- |

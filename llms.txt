@@ -1,4 +1,4 @@
-# AirPods Native for Windows 11
+# AirPods Native for Windows
 
 > Ultra-lightweight 100% pure-Rust native integration for Apple AirPods (with first-class Apple H2 support for AirPods 5 / 4 / Pro 2 / Pro 3) on Windows 11 (24H2–26H2), keeping Secure Boot ON and requiring no Test Signing Mode.
 

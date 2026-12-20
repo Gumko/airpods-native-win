@@ -2,7 +2,7 @@
 
 ## Our Pledge
 
-We pledge to make participation in **AirPods Native for Windows 11** a harassment-free, respectful, and constructive experience for everyone, regardless of experience level, background, or identity.
+We pledge to make participation in **AirPods Native for Windows** a harassment-free, respectful, and constructive experience for everyone, regardless of experience level, background, or identity.
 
 ## Expected Behavior
 
