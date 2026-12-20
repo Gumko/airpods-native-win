@@ -8,6 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%2011-24H2%E2%80%9326H2-0078d4?style=flat-square)](README.md)
 [![Pure Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-f97316?style=flat-square)](Cargo.toml)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/8cebb74afc11c1519828a4c0c5c49e1b53ad1621645ab3f4898cc94f0a448dec)
 
 <p>
   <a href="#quick-start">Quick Start</a> •
@@ -27,7 +28,7 @@ AirPods Native brings a docked **taskbar widget left of the system tray (`^`)**,
 ![AirPods Native for Windows — Overview, H2 Controls & Case Popup](docs/screenshot-showcase.png)
 
 <p align="center">
-  <img src="docs/popup-demo.gif" width="380" alt="AirPods Native for Windows — Animated 3D Case Open Popup Demo" /><br/>
+  <img src="docs/popup-demo.gif" width="360" alt="AirPods Native for Windows — Animated 3D Case Open Popup Demo" /><br/>
   <sub><i>Live Direct2D iOS-style case popup: 3D rotation on open → seamless split L/R/Case transition when removing an earbud → instant slide-out on close</i></sub>
 </p>
 
@@ -197,8 +198,8 @@ flowchart LR
 | Audit Criterion | Status | Details |
 | :--- | :--- | :--- |
 | **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 threats found** | Verified clean scan on `AirPods-Setup.exe` (`v0.4.0`) |
-| **VirusTotal** | 🔍 **[View Scan Report (`v0.4.0`)](https://www.virustotal.com/gui/file/cc873f8b41e3f07b6fac1431e95c5b423b2682f3b8826b6ce77befff652b80df)** | Automated upload via `release.yml` (link published on every Release page) |
-| **Hybrid Analysis** | 🔍 **[View Sandbox Report (`v0.4.0`)](https://hybrid-analysis.com/sample/cc873f8b41e3f07b6fac1431e95c5b423b2682f3b8826b6ce77befff652b80df)** | Automated Falcon Sandbox submission attached to each Release |
+| **VirusTotal** | ✅ **[View Scan Report (`v0.4.0`)](https://www.virustotal.com/gui/file/8cebb74afc11c1519828a4c0c5c49e1b53ad1621645ab3f4898cc94f0a448dec)** | Automated upload via `release.yml` (link published on every Release page) |
+| **Hybrid Analysis** | ✅ **[View Sandbox Report (`v0.4.0`)](https://hybrid-analysis.com/sample/8cebb74afc11c1519828a4c0c5c49e1b53ad1621645ab3f4898cc94f0a448dec)** | Automated Falcon Sandbox submission attached to each Release |
 | **Secure Boot & Kernel Integrity** | ✅ **Secure Boot ON** | Zero unsigned kernel drivers, zero Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Auto-Verified** | Exact checksum in `SHA256SUMS.txt` on every [**Release**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Privacy & Telemetry** | ✅ **Zero Telemetry** | 100% offline; MAC addresses & serial numbers stay in RAM and are never written to logs |

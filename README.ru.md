@@ -8,6 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%2011-24H2%E2%80%9326H2-0078d4?style=flat-square)](README.ru.md)
 [![Pure Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-f97316?style=flat-square)](Cargo.toml)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/8cebb74afc11c1519828a4c0c5c49e1b53ad1621645ab3f4898cc94f0a448dec)
 
 <p>
   <a href="#быстрый-старт">Быстрый старт</a> •
@@ -27,7 +28,7 @@ AirPods Native объединяет виджет прямо на **панели 
 ![AirPods Native для Windows — Главная, вкладка H2 и попап кейса](docs/screenshot-showcase-ru.png)
 
 <p align="center">
-  <img src="docs/popup-demo.gif" width="380" alt="AirPods Native для Windows — Демонстрация анимированного 3D-попапа открытия кейса" /><br/>
+  <img src="docs/popup-demo.gif" width="360" alt="AirPods Native для Windows — Демонстрация анимированного 3D-попапа открытия кейса" /><br/>
   <sub><i>Живой Direct2D-попап в стиле iOS: 3D-вращение при открытии кейса → плавный переход к раздельному заряду L/R/Кейс при извлечении наушника → мгновенное скрытие при закрытии</i></sub>
 </p>
 
@@ -197,8 +198,8 @@ flowchart LR
 | Критерий | Статус | Подробности |
 | :--- | :--- | :--- |
 | **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 угроз** | Чистая проверка установщика `AirPods-Setup.exe` (`v0.4.0`) |
-| **VirusTotal** | 🔍 **[Открыть отчёт (`v0.4.0`)](https://www.virustotal.com/gui/file/cc873f8b41e3f07b6fac1431e95c5b423b2682f3b8826b6ce77befff652b80df)** | Автоматическая отправка из `release.yml` для каждого релиза |
-| **Hybrid Analysis** | 🔍 **[Отчёт песочницы (`v0.4.0`)](https://hybrid-analysis.com/sample/cc873f8b41e3f07b6fac1431e95c5b423b2682f3b8826b6ce77befff652b80df)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
+| **VirusTotal** | ✅ **[Открыть отчёт (`v0.4.0`)](https://www.virustotal.com/gui/file/8cebb74afc11c1519828a4c0c5c49e1b53ad1621645ab3f4898cc94f0a448dec)** | Автоматическая отправка из `release.yml` для каждого релиза |
+| **Hybrid Analysis** | ✅ **[Отчёт песочницы (`v0.4.0`)](https://hybrid-analysis.com/sample/8cebb74afc11c1519828a4c0c5c49e1b53ad1621645ab3f4898cc94f0a448dec)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
 | **Secure Boot и целостность ядра** | ✅ **Secure Boot ON** | Без самоподписных драйверов ядра и без Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Авто-проверка** | Точный хэш в `SHA256SUMS.txt` на странице каждого [**Релиза**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Приватность и телеметрия** | ✅ **0% телеметрии** | 100% локально; MAC-адреса и серийные номера живут только в RAM и никогда не пишутся в логи |
