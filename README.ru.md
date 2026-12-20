@@ -26,6 +26,11 @@ AirPods Native объединяет виджет прямо на **панели 
 
 ![AirPods Native для Windows — Главная, вкладка H2 и попап кейса](docs/screenshot-showcase-ru.png)
 
+<p align="center">
+  <img src="docs/popup-demo.gif" width="380" alt="AirPods Native для Windows — Демонстрация анимированного 3D-попапа открытия кейса" /><br/>
+  <sub><i>Живой Direct2D-попап в стиле iOS: 3D-вращение при открытии кейса → плавный переход к раздельному заряду L/R/Кейс при извлечении наушника → мгновенное скрытие при закрытии</i></sub>
+</p>
+
 ---
 
 <a id="быстрый-старт"></a>
@@ -192,8 +197,8 @@ flowchart LR
 | Критерий | Статус | Подробности |
 | :--- | :--- | :--- |
 | **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 угроз** | Чистая проверка установщика `AirPods-Setup.exe` (`v0.4.0`) |
-| **VirusTotal** | 🔍 **[Открыть отчёт (`v0.4.0`)](https://www.virustotal.com/gui/file/1a45bfeea8552ecdb3b05d288f98639b63967ba0358f2c91b9683b2bb62d76f6)** | Автоматическая отправка из `release.yml` для каждого релиза |
-| **Hybrid Analysis** | 🔍 **[Отчёт песочницы (`v0.4.0`)](https://hybrid-analysis.com/sample/1a45bfeea8552ecdb3b05d288f98639b63967ba0358f2c91b9683b2bb62d76f6)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
+| **VirusTotal** | 🔍 **[Открыть отчёт (`v0.4.0`)](https://www.virustotal.com/gui/file/cc873f8b41e3f07b6fac1431e95c5b423b2682f3b8826b6ce77befff652b80df)** | Автоматическая отправка из `release.yml` для каждого релиза |
+| **Hybrid Analysis** | 🔍 **[Отчёт песочницы (`v0.4.0`)](https://hybrid-analysis.com/sample/cc873f8b41e3f07b6fac1431e95c5b423b2682f3b8826b6ce77befff652b80df)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
 | **Secure Boot и целостность ядра** | ✅ **Secure Boot ON** | Без самоподписных драйверов ядра и без Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Авто-проверка** | Точный хэш в `SHA256SUMS.txt` на странице каждого [**Релиза**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Приватность и телеметрия** | ✅ **0% телеметрии** | 100% локально; MAC-адреса и серийные номера живут только в RAM и никогда не пишутся в логи |

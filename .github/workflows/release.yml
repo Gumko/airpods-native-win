@@ -90,7 +90,7 @@ jobs:
             exit 0
           }
           Write-Host "Uploading AirPods-Setup.exe to Hybrid Analysis..."
-          $resp = & curl.exe -sS -X POST "https://www.hybrid-analysis.com/api/v2/submit/file" `
+          $resp = & curl.exe -sS -w "`nHTTP %{http_code}" -X POST "https://hybrid-analysis.com/api/v2/submit/file" `
             -H "api-key: $($env:HA_API_KEY)" `
             -H "User-Agent: Falcon Sandbox" `
             -F "file=@target/installer/AirPods-Setup.exe" `

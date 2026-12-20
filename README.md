@@ -26,6 +26,11 @@ AirPods Native brings a docked **taskbar widget left of the system tray (`^`)**,
 
 ![AirPods Native for Windows — Overview, H2 Controls & Case Popup](docs/screenshot-showcase.png)
 
+<p align="center">
+  <img src="docs/popup-demo.gif" width="380" alt="AirPods Native for Windows — Animated 3D Case Open Popup Demo" /><br/>
+  <sub><i>Live Direct2D iOS-style case popup: 3D rotation on open → seamless split L/R/Case transition when removing an earbud → instant slide-out on close</i></sub>
+</p>
+
 ---
 
 <a id="quick-start"></a>
@@ -192,8 +197,8 @@ flowchart LR
 | Audit Criterion | Status | Details |
 | :--- | :--- | :--- |
 | **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 threats found** | Verified clean scan on `AirPods-Setup.exe` (`v0.4.0`) |
-| **VirusTotal** | 🔍 **[View Scan Report (`v0.4.0`)](https://www.virustotal.com/gui/file/1a45bfeea8552ecdb3b05d288f98639b63967ba0358f2c91b9683b2bb62d76f6)** | Automated upload via `release.yml` (link published on every Release page) |
-| **Hybrid Analysis** | 🔍 **[View Sandbox Report (`v0.4.0`)](https://hybrid-analysis.com/sample/1a45bfeea8552ecdb3b05d288f98639b63967ba0358f2c91b9683b2bb62d76f6)** | Automated Falcon Sandbox submission attached to each Release |
+| **VirusTotal** | 🔍 **[View Scan Report (`v0.4.0`)](https://www.virustotal.com/gui/file/cc873f8b41e3f07b6fac1431e95c5b423b2682f3b8826b6ce77befff652b80df)** | Automated upload via `release.yml` (link published on every Release page) |
+| **Hybrid Analysis** | 🔍 **[View Sandbox Report (`v0.4.0`)](https://hybrid-analysis.com/sample/cc873f8b41e3f07b6fac1431e95c5b423b2682f3b8826b6ce77befff652b80df)** | Automated Falcon Sandbox submission attached to each Release |
 | **Secure Boot & Kernel Integrity** | ✅ **Secure Boot ON** | Zero unsigned kernel drivers, zero Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Auto-Verified** | Exact checksum in `SHA256SUMS.txt` on every [**Release**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Privacy & Telemetry** | ✅ **Zero Telemetry** | 100% offline; MAC addresses & serial numbers stay in RAM and are never written to logs |
