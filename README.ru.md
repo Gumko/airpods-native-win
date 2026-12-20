@@ -24,7 +24,7 @@
 
 AirPods Native объединяет виджет прямо на **панели задач левее системного трея (`^`)**, Acrylic-флайаут Windows 11, iOS-попап открытия кейса, полное двустороннее управление **Apple H2 AAP (`0x1001`) без Test Mode и с включённым Secure Boot**, а также встроенную вкладку **Studio** (AAC-ELD HD-микрофон и отслеживание головы 100 Гц).
 
-![AirPods Native для Windows 11 — Главная, вкладка H2 и попап кейса](docs/screenshot-showcase.png)
+![AirPods Native для Windows 11 — Главная, вкладка H2 и попап кейса](docs/screenshot-showcase-ru.png)
 
 ---
 
@@ -85,7 +85,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   - **HD-микрофон AAC-ELD (`0x58`):** нативный декодер `fdk-aac-rs` без сброса стерео A2DP в глухой 16 кГц HFP, с фильтром 95 Гц, адаптивным шумодавом, AGC, живым уровнем сигнала и мгновенным Mute (через VB-CABLE).
   - **Отслеживание головы 100 Гц и Spatial Stereo (`0x17`):** гироскоп Apple RTBuddy с отправкой в **OpenTrack** (`UDP 127.0.0.1:4242`) и встроенным пространственным стерео (ITD/ILD, ширина сцены `50%–150%`, сброс центра).
 
-![AirPods Studio и Настройки](docs/screenshot-studio-settings.png)
+![AirPods Studio и Настройки](docs/screenshot-studio-settings-ru.png)
 
 - **Звук, эргономика и стабильность:**
   - **Автопауза SMTC:** ставит браузеры/плееры на паузу при снятии и возобновляет в пределах 5 минут (`Оба сняты / Один снят / Выкл`).
