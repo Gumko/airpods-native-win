@@ -7,12 +7,13 @@ use crate::studio_runner::StudioController;
 use crate::ui::popup::{CaseOpenPopup, PopupReason};
 use crate::ui::rename_dialog::show_rename_dialog;
 use crate::ui::renderer::{
-    FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, FlyoutRenderer, FlyoutTab, UiAction, UiState,
+    DONATION_WALLETS, FLYOUT_HEIGHT_DIP, FLYOUT_WIDTH_DIP, FlyoutRenderer, FlyoutTab, UiAction,
+    UiState,
 };
 use crate::ui::taskbar_widget::TaskbarWidget;
 use crate::ui::tray::TrayController;
 use crate::ui::{
-    HOTKEY_CYCLE_NOISE, HOTKEY_TOGGLE_CONNECT, HOTKEY_TOGGLE_FLYOUT, IDM_AUTOSTART,
+    HOTKEY_CYCLE_NOISE, HOTKEY_TOGGLE_CONNECT, HOTKEY_TOGGLE_FLYOUT, IDM_ABOUT, IDM_AUTOSTART,
     IDM_CONNECT_TOGGLE, IDM_EXIT, IDM_OPEN, IDM_SET_DEFAULT_AUDIO, IDM_SHOW_TRAY, IDM_STUDIO,
     IDM_STYLE_COMPACT, IDM_STYLE_DETAILED, IDM_STYLE_MINIMAL, IDM_TASKBAR_WIDGET, WM_AIRPODS_EVENT,
     WM_CONNECT_DONE, WM_STUDIO_UPDATED, WM_TELEMETRY_UPDATED, WM_TRAY_ICON, WM_WIDGET_CLICK,
@@ -356,6 +357,12 @@ impl AppHost {
 
     fn sync_taskbar_and_tray(&mut self) {
         if self.reconcile_pending_mode() {
+            self.repaint();
+        }
+        if let Some((_, ts)) = self.ui.copied_wallet
+            && ts.elapsed() >= Duration::from_millis(2500)
+        {
+            self.ui.copied_wallet = None;
             self.repaint();
         }
         let snap = self.snapshot();
@@ -1117,6 +1124,36 @@ impl AppHost {
                 self.config.save();
                 self.sync_taskbar_and_tray();
             }
+            UiAction::ToggleAbout => {
+                self.ui.tab = if self.ui.tab == FlyoutTab::About {
+                    FlyoutTab::Home
+                } else {
+                    FlyoutTab::About
+                };
+                self.ui.hovered_index = None;
+            }
+            UiAction::OpenUrl(url) => {
+                open_url_in_browser(self.hwnd, url);
+            }
+            UiAction::CopyWallet(idx) => {
+                if let Some((coin, addr)) = DONATION_WALLETS.get(idx) {
+                    if copy_text_to_clipboard(self.hwnd, addr) {
+                        self.ui.copied_wallet = Some((idx, Instant::now()));
+                        self.ui.status_toast = Some(match self.config.language {
+                            Language::Ru => format!("Адрес {coin} скопирован в буфер обмена"),
+                            Language::En => format!("{coin} address copied to clipboard"),
+                        });
+                    } else {
+                        self.ui.status_toast = Some(
+                            match self.config.language {
+                                Language::Ru => "Не удалось скопировать адрес в буфер обмена",
+                                Language::En => "Failed to copy address to clipboard",
+                            }
+                            .to_string(),
+                        );
+                    }
+                }
+            }
             UiAction::OpenStudio => {
                 self.ui.tab = FlyoutTab::Studio;
                 self.ui.hovered_index = None;
@@ -1220,6 +1257,11 @@ impl AppHost {
             IDM_STYLE_MINIMAL => self.handle_action(UiAction::SetWidgetMode(WidgetMode::Minimal)),
             IDM_STYLE_DETAILED => self.handle_action(UiAction::SetWidgetMode(WidgetMode::Detailed)),
             IDM_AUTOSTART => self.handle_action(UiAction::ToggleAutostart),
+            IDM_ABOUT => {
+                self.ui.tab = FlyoutTab::About;
+                self.ui.hovered_index = None;
+                self.show_flyout();
+            }
             IDM_EXIT => unsafe {
                 let _ = DestroyWindow(self.hwnd);
             },
@@ -1710,6 +1752,59 @@ fn lparam_to_dip(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
     (x_px / scale, y_px / scale)
 }
 
+fn open_url_in_browser(hwnd: HWND, url: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            hwnd,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(hmem.0)).is_ok();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1780,5 +1875,23 @@ mod tests {
             Some(5),
             None,
         ));
+    }
+
+    #[test]
+    fn donation_wallets_present_and_non_empty() {
+        assert_eq!(DONATION_WALLETS.len(), 4);
+        assert_eq!(DONATION_WALLETS[0].1, "TATdZicvZd18KQ3L8MqtNuw2t9cLL4WmKu");
+        assert_eq!(
+            DONATION_WALLETS[1].1,
+            "UQApB3sRWs_IygkQLdPznIDHQcECTC6AC2oW_wUp1YZPibsx"
+        );
+        assert_eq!(
+            DONATION_WALLETS[2].1,
+            "bc1qa9p2t2fckj7u2ld22yk6xye5du0pg9r80c6n43"
+        );
+        assert_eq!(
+            DONATION_WALLETS[3].1,
+            "0xCF6d5504aBb02763bc150011015baDCcfd70FBbd"
+        );
     }
 }

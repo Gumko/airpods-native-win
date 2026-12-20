@@ -33,6 +33,16 @@ use windows::core::{Interface, w};
 
 pub const FLYOUT_WIDTH_DIP: f32 = 384.0;
 pub const FLYOUT_HEIGHT_DIP: f32 = 556.0;
+pub const APP_VERSION: &str = "v0.4.0";
+pub const GITHUB_URL: &str = "https://github.com/Gumko/airpods-native-win";
+pub const RELEASES_URL: &str = "https://github.com/Gumko/airpods-native-win/releases/latest";
+
+pub const DONATION_WALLETS: [(&str, &str); 4] = [
+    ("USDT (TRC-20)", "TATdZicvZd18KQ3L8MqtNuw2t9cLL4WmKu"),
+    ("TON / GRAM", "UQApB3sRWs_IygkQLdPznIDHQcECTC6AC2oW_wUp1YZPibsx"),
+    ("Bitcoin (BTC)", "bc1qa9p2t2fckj7u2ld22yk6xye5du0pg9r80c6n43"),
+    ("Ethereum (ETH)", "0xCF6d5504aBb02763bc150011015baDCcfd70FBbd"),
+];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum FlyoutTab {
@@ -41,6 +51,7 @@ pub enum FlyoutTab {
     H2,
     Studio,
     Settings,
+    About,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +97,9 @@ pub enum UiAction {
     ToggleAutostart,
     ToggleLanguage,
     RenameDevice,
+    ToggleAbout,
+    OpenUrl(&'static str),
+    CopyWallet(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +117,7 @@ pub struct UiState {
     pub connect_busy: bool,
     pub active_chime: Option<ChimeSide>,
     pub status_toast: Option<String>,
+    pub copied_wallet: Option<(usize, std::time::Instant)>,
 }
 
 impl UiState {
@@ -314,7 +329,7 @@ impl FlyoutRenderer {
                 D2D_RECT_F {
                     left: pad + 48.0,
                     top: 13.0,
-                    right: w_dip - 102.0,
+                    right: w_dip - 136.0,
                     bottom: 33.0,
                 },
                 theme.text_primary,
@@ -345,13 +360,53 @@ impl FlyoutRenderer {
                 D2D_RECT_F {
                     left: pad + 48.0,
                     top: 32.0,
-                    right: w_dip - 104.0,
+                    right: w_dip - 136.0,
                     bottom: 50.0,
                 },
                 if is_conn {
                     theme.green
                 } else {
                     theme.text_secondary
+                },
+            );
+
+            // About / Support icon button (ⓘ)
+            let about_rect = D2D_RECT_F {
+                left: w_dip - 130.0,
+                top: 18.0,
+                right: w_dip - 102.0,
+                bottom: 46.0,
+            };
+            let about_idx = push_hit(ui, about_rect, UiAction::ToggleAbout);
+            let about_active = ui.tab == FlyoutTab::About;
+            let about_hover = prev_hover == Some(about_idx);
+            let about_bg = if about_active {
+                with_alpha(theme.accent, 0.24)
+            } else if about_hover {
+                theme.card_bg_hover
+            } else {
+                theme.card_bg
+            };
+            draw_rounded_card(
+                rt,
+                about_rect,
+                7.0,
+                about_bg,
+                if about_active {
+                    with_alpha(theme.accent, 0.6)
+                } else {
+                    theme.card_border
+                },
+            );
+            draw_str(
+                rt,
+                &self.fmt_body_center,
+                "i",
+                about_rect,
+                if about_active {
+                    theme.accent_light
+                } else {
+                    theme.text_primary
                 },
             );
 
@@ -448,6 +503,9 @@ impl FlyoutRenderer {
                 }
                 FlyoutTab::Settings => {
                     self.render_settings_tab(rt, w_dip, snap, audio, cfg, theme, ui, prev_hover);
+                }
+                FlyoutTab::About => {
+                    self.render_about_tab(rt, w_dip, cfg, theme, ui, prev_hover);
                 }
             }
 
@@ -1817,6 +1875,239 @@ impl FlyoutRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    unsafe fn render_about_tab(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        w_dip: f32,
+        cfg: &AppConfig,
+        theme: &Win11Theme,
+        ui: &mut UiState,
+        prev_hover: Option<usize>,
+    ) {
+        let pad = 16.0;
+        let s = tr(cfg.language);
+
+        // 1. About Header Card (100..194)
+        let head_card = D2D_RECT_F {
+            left: pad,
+            top: 100.0,
+            right: w_dip - pad,
+            bottom: 194.0,
+        };
+        let ver_pill = D2D_RECT_F {
+            left: head_card.right - 58.0,
+            top: 107.0,
+            right: head_card.right - 10.0,
+            bottom: 127.0,
+        };
+        unsafe {
+            draw_rounded_card(rt, head_card, 10.0, theme.card_bg, theme.card_border);
+            draw_str(
+                rt,
+                &self.fmt_section,
+                s.about_title,
+                D2D_RECT_F {
+                    left: pad + 12.0,
+                    top: 107.0,
+                    right: ver_pill.left - 8.0,
+                    bottom: 127.0,
+                },
+                theme.text_primary,
+            );
+            draw_rounded_card(
+                rt,
+                ver_pill,
+                6.0,
+                with_alpha(theme.accent, 0.22),
+                with_alpha(theme.accent, 0.45),
+            );
+            draw_str(
+                rt,
+                &self.fmt_small_center,
+                APP_VERSION,
+                ver_pill,
+                theme.accent_light,
+            );
+            draw_str(
+                rt,
+                &self.fmt_hint_wrap,
+                s.about_desc,
+                D2D_RECT_F {
+                    left: pad + 12.0,
+                    top: 130.0,
+                    right: head_card.right - 12.0,
+                    bottom: 160.0,
+                },
+                theme.text_secondary,
+            );
+        }
+
+        // GitHub + Releases buttons (162..186)
+        let btn_w = (head_card.right - head_card.left - 24.0 - 8.0) / 2.0;
+        for (i, (label, url)) in [
+            (s.about_github, GITHUB_URL),
+            (s.about_releases, RELEASES_URL),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let x = head_card.left + 12.0 + i as f32 * (btn_w + 8.0);
+            let rc = D2D_RECT_F {
+                left: x,
+                top: 162.0,
+                right: x + btn_w,
+                bottom: 186.0,
+            };
+            let idx = push_hit(ui, rc, UiAction::OpenUrl(url));
+            let hovered = prev_hover == Some(idx);
+            unsafe {
+                draw_rounded_card(
+                    rt,
+                    rc,
+                    6.0,
+                    if hovered {
+                        theme.card_bg_hover
+                    } else {
+                        theme.pill_bg
+                    },
+                    theme.card_border,
+                );
+                draw_str(rt, &self.fmt_small_center, label, rc, theme.text_primary);
+            }
+        }
+
+        // 2. Support the Project / Donations Card (202..482)
+        let sup_card = D2D_RECT_F {
+            left: pad,
+            top: 202.0,
+            right: w_dip - pad,
+            bottom: 482.0,
+        };
+        unsafe {
+            draw_rounded_card(rt, sup_card, 10.0, theme.card_bg, theme.card_border);
+            draw_str(
+                rt,
+                &self.fmt_section,
+                s.about_support_title,
+                D2D_RECT_F {
+                    left: pad + 12.0,
+                    top: 209.0,
+                    right: sup_card.right - 12.0,
+                    bottom: 229.0,
+                },
+                theme.text_primary,
+            );
+            draw_str(
+                rt,
+                &self.fmt_hint_wrap,
+                s.about_support_desc,
+                D2D_RECT_F {
+                    left: pad + 12.0,
+                    top: 230.0,
+                    right: sup_card.right - 12.0,
+                    bottom: 258.0,
+                },
+                theme.text_secondary,
+            );
+        }
+
+        let now = std::time::Instant::now();
+        for (i, (coin, addr)) in DONATION_WALLETS.iter().enumerate() {
+            let y = 262.0 + i as f32 * 54.0;
+            let row = D2D_RECT_F {
+                left: sup_card.left + 10.0,
+                top: y,
+                right: sup_card.right - 10.0,
+                bottom: y + 48.0,
+            };
+            let copy_btn = D2D_RECT_F {
+                left: row.right - 72.0,
+                top: y + 11.0,
+                right: row.right - 8.0,
+                bottom: y + 37.0,
+            };
+            let idx = push_hit(ui, row, UiAction::CopyWallet(i));
+            let hovered = prev_hover == Some(idx);
+            let just_copied = ui
+                .copied_wallet
+                .is_some_and(|(ci, ts)| ci == i && now.saturating_duration_since(ts).as_secs_f32() < 2.5);
+            unsafe {
+                draw_rounded_card(
+                    rt,
+                    row,
+                    8.0,
+                    if hovered {
+                        theme.card_bg_hover
+                    } else {
+                        theme.pill_bg
+                    },
+                    if just_copied {
+                        with_alpha(theme.green, 0.55)
+                    } else {
+                        theme.card_border
+                    },
+                );
+                draw_str(
+                    rt,
+                    &self.fmt_body,
+                    coin,
+                    D2D_RECT_F {
+                        left: row.left + 10.0,
+                        top: y + 5.0,
+                        right: copy_btn.left - 8.0,
+                        bottom: y + 23.0,
+                    },
+                    theme.text_primary,
+                );
+                draw_str(
+                    rt,
+                    &self.fmt_tiny,
+                    addr,
+                    D2D_RECT_F {
+                        left: row.left + 10.0,
+                        top: y + 24.0,
+                        right: copy_btn.left - 8.0,
+                        bottom: y + 43.0,
+                    },
+                    theme.text_muted,
+                );
+                draw_rounded_card(
+                    rt,
+                    copy_btn,
+                    6.0,
+                    if just_copied {
+                        with_alpha(theme.green, 0.22)
+                    } else if hovered {
+                        with_alpha(theme.accent, 0.28)
+                    } else {
+                        theme.card_bg
+                    },
+                    if just_copied {
+                        with_alpha(theme.green, 0.65)
+                    } else {
+                        theme.card_border
+                    },
+                );
+                draw_str(
+                    rt,
+                    &self.fmt_small_center,
+                    if just_copied {
+                        s.about_copied
+                    } else {
+                        s.about_copy
+                    },
+                    copy_btn,
+                    if just_copied {
+                        theme.green
+                    } else {
+                        theme.text_primary
+                    },
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn render_studio_tab(
         &self,
         rt: &ID2D1HwndRenderTarget,
@@ -2434,6 +2725,13 @@ fn action_tooltip(action: &UiAction, lang: Language, is_connected: bool) -> Opti
         UiAction::ToggleAutostart => Some(s.hint_autostart),
         UiAction::ToggleLanguage => Some(s.hint_language),
         UiAction::RenameDevice => Some(s.hint_rename),
+        UiAction::ToggleAbout => Some(s.hint_about),
+        UiAction::OpenUrl(url) => Some(if *url == RELEASES_URL {
+            s.hint_open_releases
+        } else {
+            s.hint_open_github
+        }),
+        UiAction::CopyWallet(_) => Some(s.hint_copy_wallet),
     }
 }
 

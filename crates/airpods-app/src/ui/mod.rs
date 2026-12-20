@@ -56,6 +56,7 @@ pub const IDM_STYLE_COMPACT: u32 = 3020;
 pub const IDM_STYLE_MINIMAL: u32 = 3021;
 pub const IDM_STYLE_DETAILED: u32 = 3022;
 pub const IDM_AUTOSTART: u32 = 3030;
+pub const IDM_ABOUT: u32 = 3031;
 pub const IDM_EXIT: u32 = 3099;
 
 #[derive(Debug, Clone, Copy)]

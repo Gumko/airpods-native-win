@@ -1,8 +1,9 @@
 use crate::config::{AppConfig, WidgetMode, is_autostart_enabled};
 use crate::i18n::tr;
 use crate::ui::{
-    IDM_AUTOSTART, IDM_CONNECT_TOGGLE, IDM_EXIT, IDM_OPEN, IDM_SET_DEFAULT_AUDIO, IDM_SHOW_TRAY,
-    IDM_STUDIO, IDM_STYLE_COMPACT, IDM_STYLE_DETAILED, IDM_STYLE_MINIMAL, IDM_TASKBAR_WIDGET,
+    IDM_ABOUT, IDM_AUTOSTART, IDM_CONNECT_TOGGLE, IDM_EXIT, IDM_OPEN, IDM_SET_DEFAULT_AUDIO,
+    IDM_SHOW_TRAY, IDM_STUDIO, IDM_STYLE_COMPACT, IDM_STYLE_DETAILED, IDM_STYLE_MINIMAL,
+    IDM_TASKBAR_WIDGET,
     TRAY_ICON_ID, WM_TRAY_ICON,
 };
 use airpods_protocol::AirPodsSnapshot;
@@ -201,6 +202,7 @@ impl TrayController {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             append(IDM_AUTOSTART, s.menu_autostart, is_autostart_enabled());
+            append(IDM_ABOUT, s.menu_about, false);
             append(IDM_EXIT, s.menu_exit, false);
 
             let mut pt = POINT::default();
