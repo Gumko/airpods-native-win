@@ -28,7 +28,7 @@ AirPods Native brings a docked **taskbar widget left of the system tray (`^`)**,
 ![AirPods Native for Windows — Overview, H2 Controls & Case Popup](docs/screenshot-showcase.png)
 
 <p align="center">
-  <img src="docs/popup-demo.gif" width="360" alt="AirPods Native for Windows — Animated 3D Case Open Popup Demo" /><br/>
+  <img src="docs/popup-preview.gif" width="360" alt="AirPods Native for Windows — Animated 3D Case Open Popup Demo" /><br/>
   <sub><i>Live Direct2D iOS-style case popup: 3D rotation on open → seamless split L/R/Case transition when removing an earbud → instant slide-out on close</i></sub>
 </p>
 

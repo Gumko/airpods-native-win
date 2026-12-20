@@ -28,7 +28,7 @@ AirPods Native объединяет виджет прямо на **панели 
 ![AirPods Native для Windows — Главная, вкладка H2 и попап кейса](docs/screenshot-showcase-ru.png)
 
 <p align="center">
-  <img src="docs/popup-demo.gif" width="360" alt="AirPods Native для Windows — Демонстрация анимированного 3D-попапа открытия кейса" /><br/>
+  <img src="docs/popup-preview.gif" width="360" alt="AirPods Native для Windows — Демонстрация анимированного 3D-попапа открытия кейса" /><br/>
   <sub><i>Живой Direct2D-попап в стиле iOS: 3D-вращение при открытии кейса → плавный переход к раздельному заряду L/R/Кейс при извлечении наушника → мгновенное скрытие при закрытии</i></sub>
 </p>
 
