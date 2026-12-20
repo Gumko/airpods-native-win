@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest a new Apple AirPods feature or UX improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Describe the feature
+      description: What would you like AirPods Native to do, and which AirPods model is it for?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional context / AAP details
+      description: Optional links, protocol notes, or screenshots.

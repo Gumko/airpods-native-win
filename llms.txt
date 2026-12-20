@@ -1,0 +1,24 @@
+# AirPods Native for Windows 11
+
+> Ultra-lightweight 100% pure-Rust native integration for Apple AirPods (with first-class Apple H2 support for AirPods 5 / 4 / Pro 2 / Pro 3) on Windows 11 (24H2–26H2), keeping Secure Boot ON and requiring no Test Signing Mode.
+
+## Quick Links
+- Repository: https://github.com/Gumko/airpods-native-win
+- Latest Release (`AirPods-Setup.exe` + `SHA256SUMS.txt`): https://github.com/Gumko/airpods-native-win/releases/latest
+- English README: https://github.com/Gumko/airpods-native-win/blob/main/README.md
+- Russian README: https://github.com/Gumko/airpods-native-win/blob/main/README.ru.md
+- Security Policy: https://github.com/Gumko/airpods-native-win/blob/main/SECURITY.md
+- Third-Party & Artwork Notices: https://github.com/Gumko/airpods-native-win/blob/main/crates/airpods-app/assets/NOTICE.md
+
+## Architecture (6 Rust Crates)
+- `crates/airpods-protocol`: Apple BLE Continuity `0x07` decoder, AAP L2CAP `0x1001` encoders/decoders (`0x04` battery, `0x06` ear detection, `0x08` primary pod, `0x09` control commands including ANC `0x0D`, stem cycle `0x1A`, click speed `0x17`, hold duration `0x18`, one-bud ANC `0x1B`, tone volume `0x1F`, swipe volume `0x25`, personalized volume `0x26`, conversation awareness `0x28`, adaptive noise level `0x2E`, case sounds `0x31`, `0x001A` rename, `0x1D` metadata, `0x4B` speech events, `0x58` AAC-ELD, `0x17` RTBuddy IMU), and deterministic telemetry fusion state machine.
+- `crates/airpods-transport`: Tier 0 WinRT BLE watcher + Windows PnP discovery + Tier 1 Named Pipe IPC client (`\\.\pipe\airpods-aap-v1`).
+- `crates/airpods-audio`: CoreAudio Anti-HFP Guard, SMTC Auto-Pause, WearMuteGuard, ConversationDucker, WASAPI Keep-Alive, Find My Earbud (`L`/`R`) WASAPI chime, and AirPods Studio DSP (`fdk-aac-rs` AAC-ELD decoder, 95 Hz high-pass, noise gate, AGC, OpenTrack UDP `:4242`, head-tracked Spatial Stereo).
+- `crates/airpods-app`: Win32 + Direct2D + DirectWrite + DWM Acrylic taskbar widget (docked left of `^`), 4-tab flyout (Overview, H2, Studio, Settings), iOS-style animated case popup, low-battery Windows notifications, and native Win32 rename dialog.
+- `crates/airpods-hci-service`: Windows SCM service implementing Secure-Boot-safe USB/IP HCI/L2CAP MITM proxy (Microsoft inbox `winusb.inf` + Microsoft-signed `usbip-win2`), 3-strike OEM Bluetooth driver Watchdog, and hardened SDDL Named Pipe server.
+- `crates/airpods-probe`: Read-only diagnostic CLI tool for paired AirPods and Bluetooth adapters.
+
+## Key Constraints
+- Target OS: Windows 11 x64 (`24H2–26H2`).
+- Zero Electron, zero WebView2, zero Python runtime, zero `explorer.exe` injection, zero unsigned kernel drivers.
+- All tests: `cargo test --workspace --locked` (123 unit tests) and `cargo clippy --workspace --all-targets --locked -- -D warnings`.

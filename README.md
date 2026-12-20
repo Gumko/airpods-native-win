@@ -1,122 +1,256 @@
-# AirPods Native for Windows 11
+# <img src="docs/logo.svg" width="32" height="32" align="absmiddle" alt="AirPods Native for Windows 11" /> AirPods Native for Windows 11
 
 **English** | [Русский](README.ru.md)
 
-Ultra-lightweight, 100% pure-Rust native integration for **Apple AirPods** (with first-class **Apple H2** support for **AirPods 5 / 4 / Pro 2 / Pro 3**) on **Windows 11 (24H2–26H2)** — featuring a docked **taskbar widget left of the system tray (`^`)**, Win11 Acrylic flyout, iOS-style case popup, full bidirectional **Apple Accessory Protocol (AAP `0x1001`)** control **without Test Mode and with Secure Boot ON**, and built-in **AAC-ELD HD Microphone & 100 Hz Head Tracking Studio**.
+[![Release](https://img.shields.io/github/v/release/Gumko/airpods-native-win?style=flat-square&color=38bdf8)](https://github.com/Gumko/airpods-native-win/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Gumko/airpods-native-win/total?style=flat-square&color=0ea5e9)](https://github.com/Gumko/airpods-native-win/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/Gumko/airpods-native-win/ci.yml?style=flat-square&label=CI)](https://github.com/Gumko/airpods-native-win/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/Windows%2011-24H2%E2%80%9326H2-0078d4?style=flat-square)](README.md)
+[![Pure Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-f97316?style=flat-square)](Cargo.toml)
 
-> Built entirely with native Win32, Direct2D, DirectWrite, DWM Acrylic, WASAPI, and WinRT — zero Electron, zero WebView2, zero Python runtime, and zero `explorer.exe` DLL injection.
+<p>
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#features">Features</a> •
+  <a href="#comparison">Why AirPods Native</a> •
+  <a href="#models">Supported Models</a> •
+  <a href="#how-it-works">How It Works</a> •
+  <a href="#security">Security</a> •
+  <a href="#roadmap">Roadmap</a> •
+  <a href="llms.txt">llms.txt</a>
+</p>
 
----
+**Ultra-lightweight 100% pure-Rust native integration for Apple AirPods on Windows 11** — built with native **Win32 + Direct2D + WASAPI + WinRT** (zero Electron, zero WebView2, zero Python, zero `explorer.exe` injection).
 
-## Key Features
+AirPods Native brings a docked **taskbar widget left of the system tray (`^`)**, Win11 Acrylic flyout, iOS-style case popup, full bidirectional **Apple H2 AAP (`0x1001`)** control **with Secure Boot ON and no Test Mode**, and a built-in **AAC-ELD HD Microphone & 100 Hz Head Tracking Studio** into one fast native app.
 
-### Taskbar Widget & Native Windows 11 UI
-- **Docked Taskbar Widget (left of `^`):** Live Left / Right / Case battery percentages, inline charging indicators (`L⚡ 100% · R 100%`), active Noise Control label, 3 styles (`Compact`, `Minimal`, `Detailed`), auto-docking alongside other widgets, and automatic hiding in fullscreen games.
-- **iOS/macOS Case Open Popup:** Smooth layered Direct2D animation triggered on lid open or auto-connect, with live charging rings and instant dismissal on lid close.
-- **Native Win11 Acrylic Flyout:** 4 tabs (**Overview**, **H2**, **Studio**, **Settings**), Russian & English UI, dark/light theme & Windows accent color sync, and global hotkeys (`Ctrl+Alt+A` panel, `Ctrl+Alt+P` connect/disconnect, `Ctrl+Alt+N` cycle noise control).
-
-### Full Bidirectional Apple H2 Control (AAP L2CAP `0x1001`, Secure Boot ON)
-- **< 50 ms Hardware Ear Detection & 1% Battery Precision** for Left, Right, and Case.
-- **Noise Control Modes:** Off, Active Noise Cancellation (ANC), Transparency, and Adaptive Audio with live **Adaptive Noise Level (`0x2E`)** slider (`0%–100%`).
-- **H2 Smart Features:** One-Bud ANC (`0x1B`), Unified 1/2-Bud Mode sync, Conversation Awareness (`0x28` + automatic Windows volume ducking), Personalized Volume (`0x26`), Stem Swipe Volume (`0x25`), Hardware Mic Side (`0x01`).
-- **Stem & Sound Customization:** Press-and-Hold Listening Mode Cycle (`0x1A`), Multi-Click Speed (`0x17`), Hold Duration (`0x18`), Tone/Chime Volume (`0x1F`), Charging Case Sounds (`0x31`).
-- **Device Management:** Rename AirPods in earbud flash (`0x001A`) + in-memory Model Number & Serial Numbers viewer (`0x1D`, never written to disk or logs).
-- **1-Click Safe / Game Mode:** Cleanly pauses the AAP L2CAP channel (falling back to passive BLE-only) for strict kernel anti-cheats without dropping Bluetooth audio.
-
-### Audio, Ergonomics & Safety
-- **SMTC Auto-Pause & Auto-Resume:** Pauses browsers/media players on ear removal and resumes within 5 minutes (`All Out`, `One Out`, `Off`).
-- **Configurable Mute on Ear Removal:** Independent `Off / All Out / One Out` mute toggle for games and apps without SMTC playback controls.
-- **Anti-HFP Guard:** Stops Windows from downgrading AirPods stereo A2DP to muffled 16 kHz Hands-Free mono.
-- **Find My Earbud (`L` / `R`):** Pure-Rust WASAPI locator chime routed strictly to the AirPods stereo endpoint (never PC speakers) with hearing-safe ramp-in and automatic block/stop if the bud is in-ear.
-- **Low-Battery Notifications:** Hysteresis-guarded Windows notifications at `20%` and `10%` (works even when the tray icon is hidden).
-- **Zero-Stutter A2DP Handoff:** Softens aggressive Windows BLE active scanning during active playback so removing or inserting a second earbud never causes audio glitches.
-
-### Built-in AirPods Studio (Pure Rust, 0% Idle Overhead)
-- **AAC-ELD HD Microphone:** Native `fdk-aac-rs` decoder over AAP `0x58` keeping stereo A2DP playback alive (with optional 95 Hz high-pass, adaptive noise gate, speech AGC, live VU meter, and instant Mute; outputs to VB-CABLE).
-- **100 Hz Head Tracking & Spatial Stereo:** Apple RTBuddy IMU (`0x17`) streaming to **OpenTrack** (`UDP 127.0.0.1:4242`) or built-in head-tracked **Spatial Stereo** (ITD/ILD with live stage width `50%–150%` and recenter).
+![AirPods Native for Windows 11 — Overview, H2 Controls & Case Popup](docs/screenshot-showcase.png)
 
 ---
 
-## Supported AirPods Models
+<a id="quick-start"></a>
+## 🚀 Quick Start (Under 60 Seconds)
 
-| Model | Product ID | Embedded Popup Artwork | Feature Support |
-| :--- | :---: | :---: | :--- |
-| **AirPods 5 (Wireless Case)** | `0x2030` | Yes | **Full H2** *(hardware-verified)* |
-| **AirPods 5** | `0x2036` | Yes | H2 *(no swipe volume / case speaker)* |
-| **AirPods 4 (ANC)** | `0x201B` | Yes | H2 *(no swipe volume)* |
-| **AirPods 4** | `0x2019` | Yes | H2 without ANC |
-| **AirPods Pro 3** | `0x2027` | Yes | Full H2 *(excluding PPG heart-rate / hearing aid)* |
-| **AirPods Pro 2 (USB-C / Lightning)** | `0x2024` / `0x2014` | Yes | Full H2 |
-| **AirPods Pro (1st gen)** | `0x200E` | Yes | Basic + ANC / Transparency |
-| **AirPods (1st / 2nd / 3rd gen)** | `0x2002` / `0x200F` / `0x2013` | Yes | Battery, Ear Detection, Auto-Pause, Popup |
-| **AirPods Max (USB-C / Lightning)** | `0x201F` / `0x200A` | Vector glyph | Battery, Ear Detection, ANC / Transparency |
-
----
-
-## Architecture
-
-The workspace consists of 6 pure-Rust crates:
-
-```text
-crates/
-├── airpods-protocol     # BLE Continuity 0x07, AAP L2CAP 0x1001, RTBuddy IMU, telemetry fusion
-├── airpods-transport    # Tier 0 WinRT BLE + PnP + Tier 1 Named Pipe IPC client
-├── airpods-audio        # CoreAudio Anti-HFP, SMTC Auto-Pause, Keep-Alive, Find My chime, Studio DSP
-├── airpods-app          # Win32 + Direct2D taskbar widget, Acrylic flyout, iOS popup, tray
-├── airpods-hci-service  # Isolated Windows SCM service: inbox WinUSB + usbip-win2 HCI/L2CAP MITM proxy
-└── airpods-probe        # Read-only CLI diagnostic tool for paired AirPods & BT adapters
+### Option 1: One-Line PowerShell (Windows Installer `.exe`)
+Download the latest release installer directly from GitHub and launch it (no Rust required):
+```powershell
+irm https://github.com/Gumko/airpods-native-win/releases/latest/download/AirPods-Setup.exe -OutFile AirPods-Setup.exe; .\AirPods-Setup.exe
 ```
+Or download manually from [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest) and verify `SHA256SUMS.txt` (`Get-FileHash .\AirPods-Setup.exe -Algorithm SHA256`).
 
-### Two-Tier Transport (No Test Mode, Secure Boot Stays ON)
-1. **Tier 0 (`BleOnly` — zero drivers):** Runs out of the box using WinRT BLE advertisements, Windows PnP, CoreAudio, and SMTC.
-2. **Tier 1 (`UsbIpHci` — full AAP):** `airpods-hci-service` temporarily binds the USB Bluetooth radio to Microsoft's built-in inbox `winusb.inf`, proxies all USB traffic locally over `127.0.0.1:3240` to Microsoft-signed [`usbip-win2`](https://github.com/vadimgrn/usbip-win2), and multiplexes only the private AAP L2CAP channel (`PSM 0x1001`) for the paired AirPods. Xbox controllers, mice, keyboards, and A2DP audio pass through untouched.
-3. **Safety & 3-Strike Watchdog:** Stopping the service or hitting 3 unclean exits within 10 minutes automatically restores the original OEM Bluetooth driver (`oem*.inf` / `BTHUSB`).
+> **Prerequisites for full Tier 1 AAP (`ANC` / `H2` / `< 50 ms` ear sensors / `Studio`):**
+> 1. Pair your AirPods in Windows 11 Bluetooth settings.
+> 2. Install Microsoft-signed [**usbip-win2**](https://github.com/vadimgrn/usbip-win2/releases) *(keeps Secure Boot ON and needs no Test Mode)*.
+> 3. *(Optional, only for Studio HD Mic / Spatial Stereo)*: install [**VB-CABLE**](https://vb-audio.com/Cable/).
 
----
-
-## Installation
-
-### Requirements
-- **Windows 11** (`24H2–26H2`, x64) with AirPods already paired in Windows Bluetooth settings.
-- For **Tier 1 AAP** (ANC, H2 features, `< 50 ms` ear sensors, Studio): install Microsoft-signed [`usbip-win2`](https://github.com/vadimgrn/usbip-win2/releases).
-- *(Optional, only for Studio HD Mic / Spatial)*: [VB-CABLE Virtual Audio Device](https://vb-audio.com/Cable/).
-
-### Building from Source
-Requirements: [Rust toolchain](https://rustup.rs/) (Edition 2024) and optionally [Inno Setup 6](https://jrsoftware.org/isinfo.php) for the installer.
+<details>
+<summary><b>Option 2: Build from Source or Preview Demo UI (Rust Edition 2024)</b></summary>
 
 ```powershell
-# Run all unit tests (123 tests) and Clippy
+git clone https://github.com/Gumko/airpods-native-win.git
+cd airpods-native-win
+
+# Run all 123 unit tests & strict Clippy check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Build release binaries + Inno Setup installer (target\installer\AirPods-Setup.exe)
 .\scripts\build-installer.ps1
 ```
-
-### Emergency Bluetooth Restore
-If you ever need to restore your native Bluetooth driver manually, run PowerShell as Administrator:
-
+Preview the UI and animated case popup without AirPods connected:
 ```powershell
-# If installed via AirPods-Setup.exe:
-& 'C:\Program Files\AirPodsWin\service.ps1' -Action Restore
-
-# Or directly from the repository:
-.\scripts\EMERGENCY-RESTORE-BLUETOOTH.ps1
+.\target\next\release\airpods.exe --demo
+.\target\next\release\airpods.exe --preview-popup --pid=2030 --dark --seated --sequence
 ```
 
-### Diagnostics & Preview
-- Logs: `%LOCALAPPDATA%\AirPodsWin\airpods.log` (automatically rotated at 2 MB; never logs MAC addresses or serial numbers) and `%ProgramData%\AirPodsWin\last-service-error.txt`.
-- Popup demo preview (no hardware needed):
-  ```powershell
-  airpods.exe --demo
-  airpods.exe --preview-popup --pid=2030 --dark --seated --sequence
-  ```
+</details>
 
 ---
 
-## Credits & Licensing
+<a id="features"></a>
+## ✨ Features
 
-- **Application & service source code:** licensed under the [MIT License](LICENSE).
-- **Third-party notices & artwork rights:** see [`crates/airpods-app/assets/NOTICE.md`](crates/airpods-app/assets/NOTICE.md) for the Fraunhofer FDK AAC license (`fdk-aac-rs`) and upstream attribution for popup artwork (`LibrePods`, `AirPodsDesktop`).
-- Inspired by the open-source research and engineering of [LibrePods](https://github.com/kavishdevar/librepods), [wpods](https://github.com/FPNDev/wpods), [AirPodsDesktop](https://github.com/SpriteOvO/AirPodsDesktop), [MagicPods](https://github.com/steam3d/MagicPods-Windows), and [windows-taskbar-battery](https://github.com/renanleonel/windows-taskbar-battery).
-- Apple and AirPods are trademarks of Apple Inc. This project is an independent open-source utility and is not affiliated with Apple Inc.
+- **Native Windows 11 Taskbar Widget & Acrylic UI:**
+  - **Docked left of the system tray (`^`):** live `L / R / Case` percentages, inline charging bolts (`L⚡ 100% · R 100%`), active Noise Control mode badge, 3 layout styles (`Compact`, `Minimal`, `Detailed`), auto-docking alongside other widgets, and automatic hide in fullscreen games.
+  - **iOS/macOS Case Open Popup:** smooth layered Direct2D card with model-specific artwork, live charging rings, and instant dismissal when the lid closes.
+  - **Win11 Acrylic Flyout:** 4 tabs (**Overview**, **H2**, **Studio**, **Settings**), English & Russian UI, live dark/light theme + Windows accent sync, and global hotkeys (`Ctrl+Alt+A` panel, `Ctrl+Alt+P` connect/disconnect, `Ctrl+Alt+N` cycle noise control).
+- **Full Bidirectional Apple H2 Control (AAP L2CAP `0x1001`, Secure Boot ON):**
+  - **`< 50 ms` Hardware Ear Detection & 1% Battery Precision** for Left, Right, and Case.
+  - **Noise Control Modes:** Off, ANC, Transparency, and Adaptive Audio with live **Adaptive Noise Level (`0x2E`)** slider (`0%–100%`).
+  - **H2 Smart Toggles:** One-Bud ANC (`0x1B`), Unified 1/2-Bud Mode sync, Conversation Awareness (`0x28` + automatic Windows volume ducking), Personalized Volume (`0x26`), Stem Swipe Volume (`0x25`), Hardware Mic Side (`0x01`).
+  - **Stem & Sound Customization:** Press-and-Hold Listening Mode Cycle (`0x1A`), Multi-Click Speed (`0x17`), Hold Duration (`0x18`), Tone/Chime Volume (`0x1F`), Charging Case Sounds (`0x31`).
+  - **Device Info & Rename:** Rename AirPods in earbud flash (`0x001A`) + in-memory Model Number & Case/L/R Serial Numbers (`0x1D`, never logged to disk).
+  - **1-Click Safe / Game Mode:** cleanly closes the AAP L2CAP channel (BLE-only fallback) for strict kernel anti-cheats without dropping Bluetooth audio.
+- **Built-in AirPods Studio (Pure Rust, 0% Idle Battery Overhead):**
+  - **AAC-ELD HD Microphone (`0x58`):** native `fdk-aac-rs` decoder keeping stereo A2DP playback alive (no muffled 16 kHz HFP!), with 95 Hz high-pass filter, adaptive noise gate, speech AGC, live VU meter, and instant Mute (via VB-CABLE).
+  - **100 Hz Head Tracking & Spatial Stereo (`0x17`):** Apple RTBuddy IMU streaming to **OpenTrack** (`UDP 127.0.0.1:4242`) or built-in head-tracked **Spatial Stereo** (ITD/ILD with live `50%–150%` stage width and Recenter).
+
+![AirPods Studio & Settings](docs/screenshot-studio-settings.png)
+
+- **Audio Ergonomics & Reliability:**
+  - **SMTC Auto-Pause & Auto-Resume:** pauses browsers/media players on removal and resumes within 5 minutes (`All Out / One Out / Off`).
+  - **Independent Mute on Ear Removal:** configurable `Off / All Out / One Out` mute toggle for games and apps without SMTC pause.
+  - **Anti-HFP Guard:** prevents Windows from downgrading stereo A2DP to 16 kHz Hands-Free mono, keeping your external PC mic active.
+  - **Find My Earbud (`L` / `R`):** pure-Rust WASAPI locator chime routed strictly to the AirPods stereo endpoint (never PC speakers) with gentle ramp-in and automatic block/stop if the bud is in-ear.
+  - **Low-Battery Notifications:** hysteresis-guarded Windows alerts at `20%` and `10%` (works even when the tray icon is hidden).
+  - **Zero-Stutter A2DP Switching:** softens aggressive Windows BLE active scanning during active audio so removing or inserting a second earbud never causes clicks or dropouts.
+
+---
+
+<a id="comparison"></a>
+## ⚖️ Why AirPods Native?
+
+| Capability | AirPods Native (Rust) | MagicPods | wpods | AirPodsDesktop | ntpods |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Secure Boot ON & No Test Mode** | ✅ | ⚠️ Driver caveats | ✅ | ✅ | ❌ Test Mode |
+| **Docked Taskbar Widget (left of `^`)** | ✅ | ❌ Tray only | ❌ Tray only | ❌ Tray only | ❌ Tray only |
+| **Full H2 AAP (`0x1001` ANC / Adaptive / Stem)** | ✅ | ✅ Paid / closed | ✅ | ❌ BLE only | ✅ |
+| **Built-in AAC-ELD HD Mic + 100 Hz IMU Studio** | ✅ | ❌ | ⚠️ Mic only | ❌ | ⚠️ Mic only |
+| **100% Pure Rust + Native Direct2D (Zero Electron/Qt)** | ✅ | ❌ C#/UWP | ❌ C#/.NET | ❌ C++/Qt | ❌ C++ |
+| **1-Click Safe / Anti-Cheat Mode + 3-Strike Watchdog** | ✅ | ❌ | ⚠️ Basic | N/A | ❌ |
+| **100% Free & Open Source** | ✅ MIT | ❌ Paid parts | ✅ | ✅ | ✅ |
+
+---
+
+<a id="models"></a>
+## 🎧 Supported AirPods Models
+
+| Model | Product ID | Embedded Popup Artwork | Feature Support |
+| :--- | :---: | :---: | :--- |
+| **AirPods 5 (Wireless Case)** | `0x2030` | ✅ | **Full H2** *(hardware-verified)* |
+| **AirPods 5** | `0x2036` | ✅ | H2 *(no swipe volume / case speaker)* |
+| **AirPods 4 (ANC)** | `0x201B` | ✅ | H2 *(no swipe volume)* |
+| **AirPods 4** | `0x2019` | ✅ | H2 without ANC |
+| **AirPods Pro 3** | `0x2027` | ✅ | Full H2 *(excluding PPG heart-rate / hearing aid)* |
+| **AirPods Pro 2 (USB-C / Lightning)** | `0x2024` / `0x2014` | ✅ | Full H2 |
+| **AirPods Pro (1st gen)** | `0x200E` | ✅ | Battery, Ear Detection, ANC / Transparency |
+| **AirPods (1st / 2nd / 3rd gen)** | `0x2002` / `0x200F` / `0x2013` | ✅ | Battery, Ear Detection, Auto-Pause, Popup |
+| **AirPods Max (USB-C / Lightning)** | `0x201F` / `0x200A` | Vector glyph | Battery, Ear Detection, ANC / Transparency |
+
+---
+
+<a id="roadmap"></a>
+## 🗺️ Roadmap
+
+- [x] Tier 0 BLE Continuity `0x07` + PnP + CoreAudio Anti-HFP + SMTC Auto-Pause + Native Taskbar Widget
+- [x] Tier 1 Secure-Boot-safe AAP L2CAP `0x1001` (`WinUSB` + `usbip-win2` Windows SCM service with 3-Strike Watchdog)
+- [x] Full Apple H2 controls (ANC, Adaptive Noise Level, Conversation Awareness, Swipe, Stem Cycle `0x1A`, Speed `0x17`, Hold `0x18`, Tone Volume `0x1F`, Case Sounds `0x31`, Rename `0x001A`, Serials `0x1D`)
+- [x] Built-in 100% Rust AirPods Studio (AAC-ELD HD Mic `fdk-aac-rs`, 100 Hz RTBuddy IMU, OpenTrack UDP `:4242`, Spatial Stereo)
+- [x] Find My Earbud (`L`/`R`) WASAPI chime, Low-Battery Windows notifications, independent Mute-on-removal, Inno Setup installer & CI
+- [ ] Optional Custom Transparency / Ambient Noise Reduction DSP tuning (`Headphone Accommodations`)
+- [ ] Configurable custom global hotkeys in Settings
+- [ ] Dedicated AirPods Max PNG popup artwork
+
+---
+
+## 💡 Common Use Cases & FAQ
+
+<details>
+<summary><b>Click to expand common use cases, gaming safety & Bluetooth recovery</b></summary>
+
+- **Playing games with strict kernel anti-cheats (Vanguard, EAC, FACEIT, BattlEye):** Secure Boot stays ON and Test Mode is never enabled. For extra peace of mind, toggle **Safe / Game Mode** on the **H2** tab — it cleanly closes the AAP L2CAP channel (BLE-only) in 1 click without disconnecting your Bluetooth audio.
+- **Using an external desktop microphone to save AirPods battery:** keep **Anti-HFP Guard** ON and leave **Studio → HD Mic** OFF. AirPods stay in high-quality stereo A2DP while Discord/games use your desk mic.
+- **Xbox controllers, mice & keyboards on the same Bluetooth adapter:** `airpods-hci-service` intercepts only the paired AirPods ACL handle + private CID `0x7F01`; all other Classic and BLE devices pass through byte-for-byte untouched.
+- **Emergency manual Bluetooth driver restore:** stopping `AirPodsHci` restores your OEM Bluetooth driver automatically. To force-restore manually in an Administrator PowerShell:
+  ```powershell
+  & 'C:\Program Files\AirPodsWin\service.ps1' -Action Restore
+  # or from repo:
+  .\scripts\EMERGENCY-RESTORE-BLUETOOTH.ps1
+  ```
+- **For AI Agents & Crawlers:** see [llms.txt](llms.txt).
+
+</details>
+
+---
+
+<a id="how-it-works"></a>
+## ⚙️ How It Works
+
+AirPods Native separates hardware HCI multiplexing from the desktop UI into two isolated Rust binaries communicating over a strict interactive-user SDDL Named Pipe (`\\.\pipe\airpods-aap-v1`).
+
+```mermaid
+flowchart LR
+  BT["USB Bluetooth Adapter<br/>(inbox winusb.inf)"] <-->|"WinUSB + 3-Strike Watchdog"| SVC["airpods-hci-service<br/>(Windows SCM Service)"]
+  SVC <-->|"USB/IP 127.0.0.1:3240<br/>(Microsoft-signed usbip-win2)"| WIN["Windows BT Stack<br/>(A2DP, Xbox, Mice, BLE)"]
+  SVC <-->|"Multiplexed AAP L2CAP 0x1001<br/>Named Pipe IPC (SDDL)"| APP["airpods.exe<br/>(Win32 + Direct2D UI)"]
+  APP --> UI["Taskbar Widget · Flyout · iOS Popup"]
+  APP --> AUD["WASAPI · SMTC · Anti-HFP · Find My"]
+  APP --> STU["AirPods Studio<br/>(AAC-ELD Mic · RTBuddy 100 Hz · Spatial)"]
+```
+
+1. **Tier 0 (`BleOnly` — zero drivers):** Works standalone using WinRT BLE Continuity `0x07`, Windows PnP, CoreAudio, and SMTC.
+2. **Tier 1 (`UsbIpHci` — full AAP):** `airpods-hci-service` binds the USB BT radio to Microsoft's built-in `winusb.inf`, proxies all USB traffic locally over loopback `127.0.0.1:3240` to Microsoft-signed `usbip-win2`, and injects/extracts only the private AAP L2CAP channel (`PSM 0x1001`).
+3. **3-Strike Watchdog:** If the service exits cleanly or crashes 3 times within 10 minutes, it automatically restores the backed-up OEM Bluetooth driver (`oem*.inf` / `BTHUSB`).
+
+---
+
+<a id="security"></a>
+## 🛡️ Security & Safety Architecture
+
+> Full security policy & vulnerability reporting: **[SECURITY.md](SECURITY.md)** — every GitHub Release includes `SHA256SUMS.txt` on [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest).
+
+| Audit Criterion | Status | Details |
+| :--- | :--- | :--- |
+| **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 threats found** | Verified clean scan on `AirPods-Setup.exe` (`v0.4.0`) |
+| **Secure Boot & Kernel Integrity** | ✅ **Secure Boot ON** | Zero unsigned kernel drivers, zero Test Signing Mode |
+| **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Published** | Exact checksum in `SHA256SUMS.txt` on every [**Release**](https://github.com/Gumko/airpods-native-win/releases/latest) |
+| **Privacy & Telemetry** | ✅ **Zero Telemetry** | 100% offline; MAC addresses & serial numbers stay in RAM and are never written to logs |
+| **Named Pipe Access Control** | ✅ **Hardened SDDL** | Interactive console user + LocalSystem/Admin only (`IU`/`SY`/`BA`); rejects remote & non-interactive clients |
+| **Source Code & Tests** | ✅ **123/123 Passing** | 100% open Rust workspace, `cargo clippy -- -D warnings` (0 warnings) on Windows CI |
+
+*Note:* Because `AirPods-Setup.exe` is an open-source installer without an EV commercial code-signing certificate, Windows SmartScreen may show an unknown publisher prompt. You can verify `SHA256SUMS.txt` or build directly from source (`.\scripts\build-installer.ps1`).
+
+---
+
+## ⭐ Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=Gumko/airpods-native-win&type=Date)](https://www.star-history.com/#Gumko/airpods-native-win&Date)
+
+---
+
+## 🤝 Contributing
+
+Contributions, new AirPods model tests, and bug reports are welcome!
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md)
+- Open a [Bug Report](https://github.com/Gumko/airpods-native-win/issues/new?template=bug_report.yml) or [Feature Request](https://github.com/Gumko/airpods-native-win/issues/new?template=feature_request.yml)
+
+### 🐞 Found a Bug? Attach Logs
+1. Open `%LOCALAPPDATA%\AirPodsWin\airpods.log` (automatically rotated at 2 MB; strips serial numbers and Bluetooth MAC addresses).
+2. For service issues, also check `%ProgramData%\AirPodsWin\last-service-error.txt` and `airpods-hci-service --status`.
+3. Open a [Bug Report](https://github.com/Gumko/airpods-native-win/issues/new?template=bug_report.yml) with your AirPods model, Windows 11 build, and Bluetooth adapter model.
+
+> If **AirPods Native for Windows 11** made your AirPods feel native on Windows, consider giving the repository a ⭐ — it helps others discover the project!
+
+---
+
+## 🙏 Credits & Analyzed Open-Source Sources
+
+<details>
+<summary><b>Community projects, protocols & libraries behind AirPods Native</b></summary>
+
+- [kavishdevar/librepods](https://github.com/kavishdevar/librepods) · [FPNDev/wpods](https://github.com/FPNDev/wpods) · [SpriteOvO/AirPodsDesktop](https://github.com/SpriteOvO/AirPodsDesktop)
+- [steam3d/MagicPods-Windows](https://github.com/steam3d/MagicPods-Windows) · [arctumn/ntpods](https://github.com/arctumn/ntpods) · [renanleonel/windows-taskbar-battery](https://github.com/renanleonel/windows-taskbar-battery)
+- [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2) · [elementarystream/fdk-aac-rs](https://github.com/elementarystream/fdk-aac-rs)
+
+</details>
+
+---
+
+## ☕ Support the Project
+
+AirPods Native for Windows 11 is 100% free and open-source. If it made your AirPods work seamlessly on Windows, voluntary donations are greatly appreciated:
+
+| Coin / Network | Address |
+| :--- | :--- |
+| **USDT (TRC-20)** | `TATdZicvZd18KQ3L8MqtNuw2t9cLL4WmKu` |
+| **TON / GRAM** | `UQApB3sRWs_IygkQLdPznIDHQcECTC6AC2oW_wUp1YZPibsx` |
+| **Bitcoin (BTC)** | `bc1qa9p2t2fckj7u2ld22yk6xye5du0pg9r80c6n43` |
+| **Ethereum (ETH)** | `0xCF6d5504aBb02763bc150011015baDCcfd70FBbd` |
+
+---
+
+## 📄 License
+
+MIT — see [LICENSE](LICENSE). Third-party licenses (`fdk-aac-rs` Fraunhofer FDK AAC) and popup artwork attributions are documented in [`crates/airpods-app/assets/NOTICE.md`](crates/airpods-app/assets/NOTICE.md).
+
+*Apple and AirPods are trademarks of Apple Inc. This project is an independent open-source utility and is not affiliated with Apple Inc.*

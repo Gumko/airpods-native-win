@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a bug, audio glitch, or Bluetooth driver issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: AirPods Model
+      placeholder: e.g. AirPods 5 (Wireless Case, PID 0x2030), AirPods Pro 2 USB-C
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Windows 11 Build & Bluetooth Adapter
+      placeholder: e.g. Windows 11 26H2 (26300), Qualcomm FastConnect 7800 / Intel AX210
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (`%LOCALAPPDATA%\AirPodsWin\airpods.log`)
+      description: Paste relevant lines from `airpods.log` or `airpods-hci-service --status` (no serial numbers or MAC addresses).
+      render: text
