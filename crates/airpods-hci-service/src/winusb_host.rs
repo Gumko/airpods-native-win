@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::fmt;
 use std::mem::size_of;
@@ -13,9 +14,10 @@ use windows::Win32::Devices::Usb::{
     AUTO_SUSPEND, DEVICE_SPEED, USB_CONFIGURATION_DESCRIPTOR, USB_DEVICE_DESCRIPTOR,
     USB_INTERFACE_DESCRIPTOR, USBD_PIPE_TYPE, WINUSB_INTERFACE_HANDLE, WINUSB_PIPE_INFORMATION,
     WINUSB_SETUP_PACKET, WinUsb_AbortPipe, WinUsb_ControlTransfer, WinUsb_Free,
-    WinUsb_GetDescriptor, WinUsb_Initialize, WinUsb_QueryDeviceInformation,
-    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_ResetPipe,
-    WinUsb_SetCurrentAlternateSetting, WinUsb_SetPowerPolicy, WinUsb_WritePipe,
+    WinUsb_GetAssociatedInterface, WinUsb_GetDescriptor, WinUsb_Initialize,
+    WinUsb_QueryDeviceInformation, WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe,
+    WinUsb_ReadPipe, WinUsb_ResetPipe, WinUsb_SetCurrentAlternateSetting, WinUsb_SetPowerPolicy,
+    WinUsb_WritePipe,
 };
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
@@ -122,6 +124,8 @@ pub struct UsbDeviceMetadata {
 pub struct WinUsbHost {
     file_handle: HANDLE,
     winusb_handle: WINUSB_INTERFACE_HANDLE,
+    associated: Vec<WINUSB_INTERFACE_HANDLE>,
+    pipe_handles: HashMap<u8, WINUSB_INTERFACE_HANDLE>,
     pub meta: UsbDeviceMetadata,
     bulk_out_lock: Mutex<()>,
     control_lock: Mutex<()>,
@@ -183,24 +187,48 @@ impl WinUsbHost {
             )
         };
 
-        let meta = match read_device_metadata(winusb_handle) {
+        let associated = open_associated_interfaces(winusb_handle);
+        let meta = match read_device_metadata(winusb_handle, &associated) {
             Ok(m) => m,
             Err(err) => {
                 unsafe {
+                    for handle in &associated {
+                        let _ = WinUsb_Free(*handle);
+                    }
                     let _ = WinUsb_Free(winusb_handle);
                     let _ = CloseHandle(file_handle);
                 }
                 return Err(err);
             }
         };
+        let pipe_handles = collect_pipe_handles(winusb_handle, &associated);
 
         Ok(Self {
             file_handle,
             winusb_handle,
+            associated,
+            pipe_handles,
             meta,
             bulk_out_lock: Mutex::new(()),
             control_lock: Mutex::new(()),
         })
+    }
+
+    fn interface_handle(&self, interface_index: u16) -> Option<WINUSB_INTERFACE_HANDLE> {
+        if interface_index == 0 {
+            Some(self.winusb_handle)
+        } else {
+            self.associated
+                .get((interface_index - 1) as usize)
+                .copied()
+        }
+    }
+
+    fn pipe_handle(&self, pipe_id: u8) -> WINUSB_INTERFACE_HANDLE {
+        self.pipe_handles
+            .get(&pipe_id)
+            .copied()
+            .unwrap_or(self.winusb_handle)
     }
 
     pub fn control_transfer(
@@ -228,9 +256,15 @@ impl WinUsbHost {
         // STALL non-zero alternate settings on secondary interfaces (SCO Isochronous voice).
         if pkt.RequestType == 0x01 && pkt.Request == 0x0B {
             if validate_set_interface(pkt.Index, pkt.Value)? {
-                let _ = unsafe {
-                    WinUsb_SetCurrentAlternateSetting(self.winusb_handle, pkt.Value as u8)
-                };
+                if let Some(handle) = self.interface_handle(pkt.Index) {
+                    let _ = unsafe {
+                        WinUsb_SetCurrentAlternateSetting(handle, pkt.Value as u8)
+                    };
+                }
+            } else if let Some(handle) = self.interface_handle(pkt.Index) {
+                // Alternate setting 0 on a secondary interface still has to be
+                // selected on the matching WinUSB handle for composite radios.
+                let _ = unsafe { WinUsb_SetCurrentAlternateSetting(handle, 0) };
             }
             return Ok(0);
         }
@@ -240,7 +274,8 @@ impl WinUsbHost {
         if pkt.RequestType == 0x02 && pkt.Request == 0x01 && pkt.Value == 0 {
             let pipe_id = pkt.Index as u8;
             if pipe_id != 0 {
-                let _ = unsafe { WinUsb_ResetPipe(self.winusb_handle, pipe_id) };
+                let handle = self.pipe_handle(pipe_id);
+                let _ = unsafe { WinUsb_ResetPipe(handle, pipe_id) };
             }
             return Ok(0);
         }
@@ -306,7 +341,7 @@ impl WinUsbHost {
         let mut transferred = 0u32;
         unsafe {
             WinUsb_ReadPipe(
-                self.winusb_handle,
+                self.pipe_handle(pipe_id),
                 pipe_id,
                 Some(buf),
                 Some(&mut transferred),
@@ -330,7 +365,7 @@ impl WinUsbHost {
         let mut transferred = 0u32;
         unsafe {
             WinUsb_WritePipe(
-                self.winusb_handle,
+                self.pipe_handle(pipe_id),
                 pipe_id,
                 data,
                 Some(&mut transferred),
@@ -348,18 +383,24 @@ impl WinUsbHost {
 
     pub fn reset_pipe(&self, pipe_id: u8) {
         unsafe {
-            let _ = WinUsb_ResetPipe(self.winusb_handle, pipe_id);
+            let _ = WinUsb_ResetPipe(self.pipe_handle(pipe_id), pipe_id);
         }
     }
 
     pub fn abort_all_pipes(&self) {
         unsafe {
-            let _ = WinUsb_AbortPipe(self.winusb_handle, self.meta.interrupt_in_ep);
-            let _ = WinUsb_AbortPipe(self.winusb_handle, self.meta.bulk_in_ep);
-            let _ = WinUsb_AbortPipe(self.winusb_handle, self.meta.bulk_out_ep);
-            let _ = WinUsb_ResetPipe(self.winusb_handle, self.meta.interrupt_in_ep);
-            let _ = WinUsb_ResetPipe(self.winusb_handle, self.meta.bulk_in_ep);
-            let _ = WinUsb_ResetPipe(self.winusb_handle, self.meta.bulk_out_ep);
+            for (pipe_id, handle) in &self.pipe_handles {
+                let _ = WinUsb_AbortPipe(*handle, *pipe_id);
+                let _ = WinUsb_ResetPipe(*handle, *pipe_id);
+            }
+            if self.pipe_handles.is_empty() {
+                let _ = WinUsb_AbortPipe(self.winusb_handle, self.meta.interrupt_in_ep);
+                let _ = WinUsb_AbortPipe(self.winusb_handle, self.meta.bulk_in_ep);
+                let _ = WinUsb_AbortPipe(self.winusb_handle, self.meta.bulk_out_ep);
+                let _ = WinUsb_ResetPipe(self.winusb_handle, self.meta.interrupt_in_ep);
+                let _ = WinUsb_ResetPipe(self.winusb_handle, self.meta.bulk_in_ep);
+                let _ = WinUsb_ResetPipe(self.winusb_handle, self.meta.bulk_out_ep);
+            }
         }
     }
 }
@@ -368,10 +409,45 @@ impl Drop for WinUsbHost {
     fn drop(&mut self) {
         self.abort_all_pipes();
         unsafe {
+            for handle in &self.associated {
+                let _ = WinUsb_Free(*handle);
+            }
             let _ = WinUsb_Free(self.winusb_handle);
             let _ = CloseHandle(self.file_handle);
         }
     }
+}
+
+fn open_associated_interfaces(primary: WINUSB_INTERFACE_HANDLE) -> Vec<WINUSB_INTERFACE_HANDLE> {
+    let mut associated = Vec::new();
+    for index in 0..8u8 {
+        let mut handle = WINUSB_INTERFACE_HANDLE::default();
+        if unsafe { WinUsb_GetAssociatedInterface(primary, index, &mut handle) }.is_err() {
+            break;
+        }
+        associated.push(handle);
+    }
+    associated
+}
+
+fn collect_pipe_handles(
+    primary: WINUSB_INTERFACE_HANDLE,
+    associated: &[WINUSB_INTERFACE_HANDLE],
+) -> HashMap<u8, WINUSB_INTERFACE_HANDLE> {
+    let mut pipes = HashMap::new();
+    for handle in std::iter::once(primary).chain(associated.iter().copied()) {
+        let mut iface = USB_INTERFACE_DESCRIPTOR::default();
+        if unsafe { WinUsb_QueryInterfaceSettings(handle, 0, &mut iface) }.is_err() {
+            continue;
+        }
+        for pipe_idx in 0..iface.bNumEndpoints {
+            let mut pipe = WINUSB_PIPE_INFORMATION::default();
+            if unsafe { WinUsb_QueryPipe(handle, 0, pipe_idx, &mut pipe) }.is_ok() {
+                pipes.insert(pipe.PipeId, handle);
+            }
+        }
+    }
+    pipes
 }
 
 fn wide_z_to_string(buf: &[u16]) -> String {
@@ -553,7 +629,10 @@ fn find_device_interface_path(target_instance_id: &str, interface_guid: &GUID) -
     }
 }
 
-fn read_device_metadata(handle: WINUSB_INTERFACE_HANDLE) -> Result<UsbDeviceMetadata, String> {
+fn read_device_metadata(
+    handle: WINUSB_INTERFACE_HANDLE,
+    associated: &[WINUSB_INTERFACE_HANDLE],
+) -> Result<UsbDeviceMetadata, String> {
     let mut dev_desc = USB_DEVICE_DESCRIPTOR::default();
     let mut transferred = 0u32;
     let dev_bytes = unsafe {
@@ -672,15 +751,21 @@ fn read_device_metadata(handle: WINUSB_INTERFACE_HANDLE) -> Result<UsbDeviceMeta
     let mut bulk_in_ep = 0x82u8;
     let mut bulk_out_ep = 0x02u8;
 
-    for pipe_idx in 0..iface_desc.bNumEndpoints {
-        let mut pipe = WINUSB_PIPE_INFORMATION::default();
-        if unsafe { WinUsb_QueryPipe(handle, 0, pipe_idx, &mut pipe) }.is_ok() {
-            let is_in = (pipe.PipeId & 0x80) != 0;
-            match pipe.PipeType {
-                USBD_PIPE_INTERRUPT if is_in => interrupt_in_ep = pipe.PipeId,
-                USBD_PIPE_BULK if is_in => bulk_in_ep = pipe.PipeId,
-                USBD_PIPE_BULK => bulk_out_ep = pipe.PipeId,
-                _ => {}
+    for iface_handle in std::iter::once(handle).chain(associated.iter().copied()) {
+        let mut current = USB_INTERFACE_DESCRIPTOR::default();
+        if unsafe { WinUsb_QueryInterfaceSettings(iface_handle, 0, &mut current) }.is_err() {
+            continue;
+        }
+        for pipe_idx in 0..current.bNumEndpoints {
+            let mut pipe = WINUSB_PIPE_INFORMATION::default();
+            if unsafe { WinUsb_QueryPipe(iface_handle, 0, pipe_idx, &mut pipe) }.is_ok() {
+                let is_in = (pipe.PipeId & 0x80) != 0;
+                match pipe.PipeType {
+                    USBD_PIPE_INTERRUPT if is_in => interrupt_in_ep = pipe.PipeId,
+                    USBD_PIPE_BULK if is_in => bulk_in_ep = pipe.PipeId,
+                    USBD_PIPE_BULK => bulk_out_ep = pipe.PipeId,
+                    _ => {}
+                }
             }
         }
     }

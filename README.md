@@ -51,7 +51,7 @@ Or download manually from [**Releases**](https://github.com/Gumko/airpods-native
 
 **Compatibility.** Setup keeps the native driver for MediaTek `13D3:3563` and uses BLE battery mode. Full Tier 1 remains unavailable on this adapter. See [issue #1](https://github.com/Gumko/airpods-native-win/issues/1). Without usbip-win2 the widget also uses BLE mode. On compatible hardware, rerun setup after installing usbip-win2.
 
-**Updates.** At launch the widget checks the latest stable release through the GitHub API. A moving outline around ⓘ signals an update. Open that panel to see the version and visit the download page. Installation is manual. The widget continues working offline.
+**Updates.** At launch the widget checks the latest stable release through the GitHub API. A moving outline around ⓘ signals an update. Open that panel and use **Check for updates** to recheck without restarting. If a newer version is available, the button changes to **Download** and opens the latest release page. Installation is manual. The widget continues working offline.
 
 <details>
 <summary><b>Option 2: Build from Source or Preview Demo UI (Rust Edition 2024)</b></summary>

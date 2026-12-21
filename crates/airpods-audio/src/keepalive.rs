@@ -113,8 +113,38 @@ struct SilentStream {
     frames: u32,
 }
 
+fn mix_format_ready(mix: *const WAVEFORMATEX) -> bool {
+    if mix.is_null() {
+        return false;
+    }
+    let format = unsafe { std::ptr::read_unaligned(mix) };
+    let channels = format.nChannels;
+    let rate = format.nSamplesPerSec;
+    channels > 0 && rate > 0
+}
+
 impl SilentStream {
     fn start(endpoint_id: &str) -> windows::core::Result<Self> {
+        let mut last_err = None;
+        for attempt in 0..8 {
+            match Self::try_start(endpoint_id) {
+                Ok(stream) => return Ok(stream),
+                Err(err)
+                    if err.code() == AUDCLNT_E_UNSUPPORTED_FORMAT
+                        || err.code() == AUDCLNT_E_DEVICE_INVALIDATED =>
+                {
+                    last_err = Some(err);
+                    if attempt + 1 < 8 {
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AUDCLNT_E_UNSUPPORTED_FORMAT.into()))
+    }
+
+    fn try_start(endpoint_id: &str) -> windows::core::Result<Self> {
         let wide: Vec<u16> = endpoint_id.encode_utf16().chain([0]).collect();
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -124,14 +154,20 @@ impl SilentStream {
             }
             let mut client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let mix = client.GetMixFormat()?;
-            let result = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 5_000_000, 0, mix, None);
+            let mix_ready = mix_format_ready(mix);
+            let result = if mix_ready {
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 5_000_000, 0, mix, None)
+            } else {
+                Err(AUDCLNT_E_UNSUPPORTED_FORMAT.into())
+            };
             CoTaskMemFree(Some(mix.cast()));
             if result
                 .as_ref()
                 .is_err_and(|e| e.code() == AUDCLNT_E_UNSUPPORTED_FORMAT)
             {
-                // A re-enumerated endpoint can reject its own advertised mix.
-                // Retry a fresh shared client without changing Windows audio settings.
+                // A freshly enumerated Bluetooth endpoint can advertise a mix
+                // the engine is not ready to open yet. Retry PCM shared mode
+                // with the Windows converter before giving up on this attempt.
                 client = device.Activate(CLSCTX_ALL, None)?;
                 let pcm = WAVEFORMATEX {
                     wFormatTag: 1,
@@ -264,6 +300,31 @@ mod tests {
             RenderFailure::from(windows::core::Error::from(AUDCLNT_E_UNSUPPORTED_FORMAT))
                 .reconnectable
         );
+    }
+
+    #[test]
+    fn empty_mix_format_is_not_ready() {
+        assert!(!mix_format_ready(std::ptr::null()));
+        let empty = WAVEFORMATEX {
+            wFormatTag: 1,
+            nChannels: 0,
+            nSamplesPerSec: 0,
+            nAvgBytesPerSec: 0,
+            nBlockAlign: 0,
+            wBitsPerSample: 0,
+            cbSize: 0,
+        };
+        assert!(!mix_format_ready(&empty));
+        let ready = WAVEFORMATEX {
+            wFormatTag: 1,
+            nChannels: 2,
+            nSamplesPerSec: 48_000,
+            nAvgBytesPerSec: 192_000,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        assert!(mix_format_ready(&ready));
     }
 
     #[test]

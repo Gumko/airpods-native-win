@@ -20,7 +20,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
     RegQueryValueExW,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
@@ -209,6 +209,31 @@ fn read_hkcu_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
 pub fn window_dpi(hwnd: HWND) -> u32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 { 96 } else { dpi }
+}
+
+/// Hidden windows can keep a stale `GetDpiForWindow` value after a live scale
+/// change. The destination monitor DPI is the source of truth for flyout size.
+pub fn monitor_dpi_for_anchor(anchor: Option<RECT>, hwnd: HWND) -> u32 {
+    let monitor = unsafe {
+        if let Some(tr) = anchor {
+            let pt = POINT {
+                x: (tr.left + tr.right) / 2,
+                y: (tr.top + tr.bottom) / 2,
+            };
+            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        }
+    };
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+        && dpi_x != 0
+    {
+        dpi_x
+    } else {
+        window_dpi(hwnd)
+    }
 }
 
 pub fn compute_flyout_rect(

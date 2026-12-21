@@ -17,7 +17,8 @@ use crate::ui::{
     IDM_CONNECT_TOGGLE, IDM_EXIT, IDM_OPEN, IDM_SET_DEFAULT_AUDIO, IDM_SHOW_TRAY, IDM_STUDIO,
     IDM_STYLE_COMPACT, IDM_STYLE_DETAILED, IDM_STYLE_MINIMAL, IDM_TASKBAR_WIDGET, WM_AIRPODS_EVENT,
     WM_CONNECT_DONE, WM_STUDIO_UPDATED, WM_TELEMETRY_UPDATED, WM_TRAY_ICON, WM_WIDGET_CLICK,
-    WM_WIDGET_MCLICK, WM_WIDGET_RCLICK, Win11Theme, compute_flyout_rect, window_dpi,
+    WM_WIDGET_MCLICK, WM_WIDGET_RCLICK, Win11Theme, compute_flyout_rect, monitor_dpi_for_anchor,
+    window_dpi,
 };
 use airpods_audio::coreaudio::enforce_anti_hfp_for;
 use airpods_audio::keepalive::{RenderFailure, probe_render};
@@ -224,17 +225,16 @@ impl AppHost {
         self.sync_audio();
         self.apply_dwm();
 
-        let dpi = window_dpi(self.hwnd);
-        let scale = dpi as f32 / 96.0;
-        let width_px = (FLYOUT_WIDTH_DIP * scale).round() as i32;
-        let height_px = (FLYOUT_HEIGHT_DIP * scale).round() as i32;
-        let margin_px = (12.0 * scale).round() as i32;
-
         let anchor = if self.config.taskbar_widget {
             self.widget.rect().or_else(|| self.tray.icon_rect())
         } else {
             self.tray.icon_rect()
         };
+        let dpi = monitor_dpi_for_anchor(anchor, self.hwnd);
+        let scale = dpi as f32 / 96.0;
+        let width_px = (FLYOUT_WIDTH_DIP * scale).round() as i32;
+        let height_px = (FLYOUT_HEIGHT_DIP * scale).round() as i32;
+        let margin_px = (12.0 * scale).round() as i32;
         let (x, y) = compute_flyout_rect(anchor, self.hwnd, width_px, height_px, margin_px);
 
         unsafe {
@@ -1178,6 +1178,17 @@ impl AppHost {
                 };
                 self.ui.hovered_index = None;
             }
+            UiAction::CheckUpdates => {
+                if matches!(
+                    crate::updates::result(),
+                    Some(crate::updates::Check::Available(_))
+                ) {
+                    open_url_in_browser(self.hwnd, crate::ui::renderer::RELEASES_URL);
+                } else {
+                    crate::updates::recheck();
+                    self.ui.update_ready = false;
+                }
+            }
             UiAction::OpenUrl(url) => {
                 open_url_in_browser(self.hwnd, url);
             }
@@ -1718,6 +1729,24 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         }
         WM_DPICHANGED => {
             host.renderer.invalidate_target();
+            if lparam.0 != 0 {
+                let suggested = unsafe { &*(lparam.0 as *const windows::Win32::Foundation::RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                    );
+                }
+            }
+            if host.is_visible() {
+                host.show_flyout();
+            }
             host.sync_taskbar_and_tray();
             host.repaint();
             return LRESULT(0);

@@ -154,7 +154,9 @@ impl AudioRecovery {
             self.invalidate();
             if let Some(id) = endpoint {
                 self.endpoint = Some(id.to_owned());
-                self.probe_at = Some(now + Duration::from_millis(300));
+                // Bluetooth render endpoints can become ACTIVE before the
+                // audio engine accepts the advertised mix format.
+                self.probe_at = Some(now + Duration::from_millis(700));
             }
         }
     }

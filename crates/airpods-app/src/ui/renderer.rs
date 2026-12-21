@@ -98,6 +98,7 @@ pub enum UiAction {
     ToggleLanguage,
     RenameDevice,
     ToggleAbout,
+    CheckUpdates,
     OpenUrl(&'static str),
     CopyWallet(usize),
 }
@@ -1892,23 +1893,23 @@ impl FlyoutRenderer {
         let pad = 16.0;
         let s = tr(cfg.language);
 
-        use crate::updates::{Check, result};
+        use crate::updates::{Check, is_checking, result};
         let ru = cfg.language == Language::Ru;
         let available = matches!(result(), Some(Check::Available(_)));
-        let message = match result() {
-            Some(Check::Available(tag)) => if ru {
-                format!("Доступна новая версия {tag}")
-            } else {
-                format!("Update available   {tag}")
-            },
-            Some(Check::Current) => s.about_desc.to_owned(),
-            Some(Check::Unavailable) => if ru { "Не удалось проверить обновления" } else { "Could not check for updates" }.to_owned(),
-            None => if ru { "Проверяем обновления…" } else { "Checking for updates…" }.to_owned(),
+        let message = if is_checking() || result().is_none() {
+            s.about_checking.to_owned()
+        } else {
+            match result() {
+                Some(Check::Available(tag)) => if ru {
+                    format!("Доступна новая версия {tag}")
+                } else {
+                    format!("Update available   {tag}")
+                },
+                Some(Check::Current) => s.about_current.to_owned(),
+                Some(Check::Unavailable) => s.about_unavailable.to_owned(),
+                None => s.about_checking.to_owned(),
+            }
         };
-        let download = if available {
-            if ru { "Скачать обновление ↗" } else { "Download update ↗" }
-        } else { s.about_releases };
-
         // 1. About Header Card (100..194)
         let head_card = D2D_RECT_F {
             left: pad,
@@ -1964,41 +1965,79 @@ impl FlyoutRenderer {
             );
         }
 
-        // GitHub + Releases buttons (162..186)
+        // GitHub + update check buttons (162..186)
         let btn_w = (head_card.right - head_card.left - 24.0 - 8.0) / 2.0;
-        for (i, (label, url)) in [
-            (s.about_github, GITHUB_URL),
-            (download, RELEASES_URL),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let x = head_card.left + 12.0 + i as f32 * (btn_w + 8.0);
-            let rc = D2D_RECT_F {
-                left: x,
-                top: 162.0,
-                right: x + btn_w,
-                bottom: 186.0,
-            };
-            let idx = push_hit(ui, rc, UiAction::OpenUrl(url));
-            let highlight = available && i == 1;
-            let hovered = prev_hover == Some(idx);
-            unsafe {
-                draw_rounded_card(
-                    rt,
-                    rc,
-                    6.0,
-                    if highlight {
-                        with_alpha(theme.accent, if hovered { 0.44 } else { 0.26 })
-                    } else if hovered {
-                        theme.card_bg_hover
-                    } else {
-                        theme.pill_bg
-                    },
-                    if highlight { theme.accent } else { theme.card_border },
-                );
-                draw_str(rt, &self.fmt_small_center, label, rc, theme.text_primary);
-            }
+        let github_rc = D2D_RECT_F {
+            left: head_card.left + 12.0,
+            top: 162.0,
+            right: head_card.left + 12.0 + btn_w,
+            bottom: 186.0,
+        };
+        let github_idx = push_hit(ui, github_rc, UiAction::OpenUrl(GITHUB_URL));
+        let github_hover = prev_hover == Some(github_idx);
+        unsafe {
+            draw_rounded_card(
+                rt,
+                github_rc,
+                6.0,
+                if github_hover {
+                    theme.card_bg_hover
+                } else {
+                    theme.pill_bg
+                },
+                theme.card_border,
+            );
+            draw_str(
+                rt,
+                &self.fmt_small_center,
+                s.about_github,
+                github_rc,
+                theme.text_primary,
+            );
+        }
+
+        let check_rc = D2D_RECT_F {
+            left: github_rc.right + 8.0,
+            top: 162.0,
+            right: github_rc.right + 8.0 + btn_w,
+            bottom: 186.0,
+        };
+        let check_action = if available {
+            UiAction::OpenUrl(RELEASES_URL)
+        } else {
+            UiAction::CheckUpdates
+        };
+        let check_idx = push_hit(ui, check_rc, check_action);
+        let check_hover = prev_hover == Some(check_idx);
+        unsafe {
+            draw_rounded_card(
+                rt,
+                check_rc,
+                6.0,
+                if available {
+                    with_alpha(theme.accent, if check_hover { 0.44 } else { 0.26 })
+                } else if check_hover {
+                    theme.card_bg_hover
+                } else {
+                    theme.pill_bg
+                },
+                if available {
+                    theme.accent
+                } else {
+                    theme.card_border
+                },
+            );
+            draw_str(
+                rt,
+                &self.fmt_small_center,
+                if available {
+                    s.about_download
+                } else {
+                    s.about_check_updates
+                },
+                check_rc,
+                theme.text_primary,
+            );
         }
 
         // 2. Support the Project / Donations Card (202..482)
@@ -2751,8 +2790,9 @@ fn action_tooltip(action: &UiAction, lang: Language, is_connected: bool) -> Opti
         UiAction::ToggleLanguage => Some(s.hint_language),
         UiAction::RenameDevice => Some(s.hint_rename),
         UiAction::ToggleAbout => Some(s.hint_about),
+        UiAction::CheckUpdates => Some(s.hint_check_updates),
         UiAction::OpenUrl(url) => Some(if *url == RELEASES_URL {
-            s.hint_open_releases
+            s.hint_open_update
         } else {
             s.hint_open_github
         }),

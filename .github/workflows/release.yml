@@ -145,5 +145,7 @@ jobs:
         run: |
           $tag = $env:REL_TAG
           $title = "AirPods Native for Windows $tag"
+          & gh release view $tag --json url,isDraft 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists" }
           & gh release create $tag target/installer/AirPods-Setup.exe target/installer/SHA256SUMS.txt --verify-tag --title $title --notes-file target/installer/release-body.md
           if ($LASTEXITCODE) { throw 'Release creation failed' }

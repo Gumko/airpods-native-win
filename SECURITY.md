@@ -8,7 +8,7 @@
 
 ## Security & Privacy Guarantees
 
-- **Update check.** At launch the widget sends one HTTPS GET to `api.github.com/repos/Gumko/airpods-native-win/releases/latest`. GitHub sees the network address and a generic application user agent. The request contains no audio, Bluetooth identifiers, serials, or usage statistics. Version comparison is local. Downloads require a click and open GitHub in the browser. The service uses loopback for USB/IP.
+- **Update check.** At launch, and again when you press **Check for updates**, the widget sends one HTTPS GET to `api.github.com/repos/Gumko/airpods-native-win/releases/latest`. GitHub sees the network address and a generic application user agent. The request contains no audio, Bluetooth identifiers, serials, or usage statistics. Version comparison is local. Downloads require a click and open GitHub in the browser. The service uses loopback for USB/IP.
 - **Secure Boot & No Test Mode:** Uses only Microsoft's built-in inbox `winusb.inf` and Microsoft-signed `usbip-win2`. Never disables Secure Boot, never enables Test Signing Mode, and never injects DLLs into `explorer.exe`.
 - **Hardened IPC:** Named pipe `\\.\pipe\airpods-aap-v1` enforces an explicit SDDL DACL (`LocalSystem`, `Administrators`, and the active interactive console user only) and verifies `WTSGetActiveConsoleSessionId` before granting exclusive Studio mic/IMU streams.
 - **No PII in Logs:** Device serial numbers (`0x1D`) and Bluetooth MAC addresses are kept strictly in RAM and excluded from `%LOCALAPPDATA%\AirPodsWin\airpods.log`.

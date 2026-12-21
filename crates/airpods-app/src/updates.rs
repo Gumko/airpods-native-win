@@ -1,28 +1,61 @@
-//! One public release lookup per launch. No Bluetooth identifiers or telemetry in the request.
-use std::{ffi::c_void, ptr, sync::OnceLock};
+//! Public release lookup. No Bluetooth identifiers or telemetry in the request.
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use windows::{
     Win32::Networking::WinHttp::*,
     core::{PCWSTR, w},
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Check {
     Current,
     Available(String),
     Unavailable,
 }
 
-static CHECK: OnceLock<Check> = OnceLock::new();
-pub fn result() -> Option<&'static Check> {
-    CHECK.get()
+static CHECK: Mutex<Option<Check>> = Mutex::new(None);
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+pub fn result() -> Option<Check> {
+    CHECK.lock().ok().and_then(|guard| guard.clone())
+}
+
+pub fn is_checking() -> bool {
+    CHECKING.load(Ordering::Relaxed)
 }
 
 pub fn start() {
+    begin_check(false);
+}
+
+pub fn recheck() {
+    begin_check(true);
+}
+
+fn begin_check(force: bool) {
     #[cfg(debug_assertions)]
     if std::env::args().any(|a| a == "--demo") && std::env::args().any(|a| a == "--preview-update")
     {
-        let _ = CHECK.set(Check::Available("v0.4.2".into()));
+        if let Ok(mut guard) = CHECK.lock() {
+            *guard = Some(Check::Available("v0.4.3".into()));
+        }
         return;
+    }
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if !force && result().is_some() {
+        CHECKING.store(false, Ordering::SeqCst);
+        return;
+    }
+    if force && let Ok(mut guard) = CHECK.lock() {
+        *guard = None;
     }
     if std::thread::Builder::new()
         .name("release-check".into())
@@ -35,11 +68,17 @@ pub fn start() {
                     Check::Unavailable
                 }
             };
-            let _ = CHECK.set(state);
+            if let Ok(mut guard) = CHECK.lock() {
+                *guard = Some(state);
+            }
+            CHECKING.store(false, Ordering::SeqCst);
         })
         .is_err()
     {
-        let _ = CHECK.set(Check::Unavailable);
+        if let Ok(mut guard) = CHECK.lock() {
+            *guard = Some(Check::Unavailable);
+        }
+        CHECKING.store(false, Ordering::SeqCst);
     }
 }
 
