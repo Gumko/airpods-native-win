@@ -912,6 +912,13 @@ impl TelemetryFusion {
         self.snapshot.aap_connected = connected;
         self.refresh_connection(&mut events);
         if !connected {
+            // After a local disconnect or handoff to game mode, the first BLE
+            // sample of already-worn buds is a baseline, not a reconnect gesture.
+            if self.stable_any_in_ear
+                && (self.snapshot.safe_mode || self.snapshot.last_disconnect_reason == Some(0x16))
+            {
+                self.wear_initialized = false;
+            }
             self.aap_session_announced = false;
             self.aap_left_live = false;
             self.aap_right_live = false;
@@ -1430,6 +1437,34 @@ mod tests {
             f.ingest_aap_event(&initial, t0 + Duration::from_secs(4)),
             [AirPodsEvent::CaseLidOpened { counter: 0 }]
         );
+    }
+
+    #[test]
+    fn local_disconnect_and_game_mode_do_not_replay_insertion() {
+        let now = Instant::now();
+        let worn = parse_proximity_pairing(&[1, 0x30, 0x20, 2, 0xf8, 0x8f, 0x11, 0]).unwrap();
+        let removed = parse_proximity_pairing(&[1, 0x30, 0x20, 0, 0xf7, 0x8f, 0x11, 0]).unwrap();
+        let ear = decode_aap_packet(&[4, 0, 4, 0, 6, 0, 0, 2]).unwrap();
+        for (safe, reason) in [(true, None), (false, Some(0x16))] {
+            let mut f = TelemetryFusion::new(FusionConfig::default());
+            f.set_ipc_status(true, true, true, false, None, now);
+            f.ingest_aap_event(&ear, now);
+            f.set_ipc_status(true, safe, false, safe, reason, now);
+            let mut changes = |pkt| {
+                f.ingest_ble(pkt, -62, now)
+                    .unwrap()
+                    .into_iter()
+                    .find_map(|e| match e {
+                        AirPodsEvent::WearStateChanged { now_any_in_ear, .. } => {
+                            Some(now_any_in_ear)
+                        }
+                        _ => None,
+                    })
+            };
+            assert_eq!(changes(&worn), None);
+            assert_eq!(changes(&removed), Some(false));
+            assert_eq!(changes(&worn), Some(true));
+        }
     }
 
     #[test]
