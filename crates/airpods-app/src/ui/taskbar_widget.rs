@@ -1265,6 +1265,17 @@ extern "system" fn widget_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+// Explorer creates TrayNotifyWnd before assigning its final bounds. During that
+// interval docking against its left edge would flash the widget at x = 4.
+fn tray_bounds_ready(bar: RECT, tray: RECT) -> bool {
+    tray.left > bar.left
+        && tray.left < bar.right
+        && tray.right > tray.left
+        && tray.bottom > tray.top
+        && tray.top < bar.bottom
+        && tray.bottom > bar.top
+}
+
 fn locate_taskbar() -> Option<(HWND, RECT, RECT, RECT)> {
     unsafe {
         let shell_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
@@ -1274,6 +1285,9 @@ fn locate_taskbar() -> Option<(HWND, RECT, RECT, RECT)> {
         let mut notify_rc = RECT::default();
         GetWindowRect(shell_tray, &mut tb_rc).ok()?;
         GetWindowRect(notify, &mut notify_rc).ok()?;
+        if !tray_bounds_ready(tb_rc, notify_rc) {
+            return None;
+        }
 
         let mon = MonitorFromWindow(shell_tray, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -1406,6 +1420,19 @@ fn is_above_window(target: HWND, below: HWND) -> bool {
 mod tests {
     use super::*;
     use airpods_protocol::PodBattery;
+
+    #[test]
+    fn explorer_restart_waits_for_notification_area_layout() {
+        let bar = RECT { left: 0, top: 1392, right: 2560, bottom: 1440 };
+        let tray = RECT { left: 2270, ..bar };
+        assert!(!tray_bounds_ready(bar, RECT::default()));
+        assert!(!tray_bounds_ready(bar, bar));
+        assert!(!tray_bounds_ready(bar, RECT { left: 2560, ..bar }));
+        assert!(!tray_bounds_ready(bar, RECT { top: 0, bottom: 48, ..tray }));
+        assert!(tray_bounds_ready(bar, tray));
+        let secondary = RECT { left: -2560, right: 0, ..bar };
+        assert!(tray_bounds_ready(secondary, RECT { left: -300, ..secondary }));
+    }
 
     fn linked_in_case_snap() -> AirPodsSnapshot {
         AirPodsSnapshot {
