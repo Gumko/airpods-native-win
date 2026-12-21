@@ -49,6 +49,10 @@ irm https://github.com/Gumko/airpods-native-win/releases/latest/download/AirPods
 > 2. Установи подписанный Microsoft [**usbip-win2**](https://github.com/vadimgrn/usbip-win2/releases) *(Secure Boot остаётся включённым, Test Mode не нужен)*.
 > 3. *(Опционально, только для Studio HD-микрофона / Spatial Stereo)*: установи [**VB-CABLE**](https://vb-audio.com/Cable/).
 
+**Совместимость.** Для MediaTek `13D3:3563` установщик оставляет родной драйвер и включает базовый режим BLE. Расширенные функции Tier 1 на этом адаптере пока недоступны. Подробности в [отчёте № 1](https://github.com/Gumko/airpods-native-win/issues/1). Без usbip-win2 виджет тоже работает в режиме BLE. После установки usbip-win2 на совместимом ПК запусти установщик повторно.
+
+**Обновления.** При запуске виджет один раз проверяет последний стабильный релиз через API GitHub. Если доступна новая версия, контур кнопки ⓘ переливается. Нажми её, чтобы узнать номер версии и перейти на страницу скачивания. Установка выполняется вручную. Без сети виджет продолжает работать.
+
 <details>
 <summary><b>Вариант 2: Сборка из исходников или демо-просмотр UI (Rust Edition 2024)</b></summary>
 
@@ -56,7 +60,7 @@ irm https://github.com/Gumko/airpods-native-win/releases/latest/download/AirPods
 git clone https://github.com/Gumko/airpods-native-win.git
 cd airpods-native-win
 
-# Прогон всех 123 юнит-тестов и строгого Clippy
+# Прогон всех юнит-тестов и строгого Clippy
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -202,9 +206,9 @@ flowchart LR
 | **Hybrid Analysis** | ✅ **[Отчёт песочницы (`v0.4.0`)](https://hybrid-analysis.com/sample/3abfd7e156ecf238d35bbb2c7db9cc40b41d1d7dc8ad5bee2807f1545b2f48c4)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
 | **Secure Boot и целостность ядра** | ✅ **Secure Boot ON** | Без самоподписных драйверов ядра и без Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Авто-проверка** | Точный хэш в `SHA256SUMS.txt` на странице каждого [**Релиза**](https://github.com/Gumko/airpods-native-win/releases/latest) |
-| **Приватность и телеметрия** | ✅ **0% телеметрии** | 100% локально; MAC-адреса и серийные номера живут только в RAM и никогда не пишутся в логи |
+| **Приватность** | Без телеметрии | При запуске виджет запрашивает версию на GitHub. Звук и идентификаторы устройств не отправляются. |
 | **Доступ к Named Pipe** | ✅ **Жёсткий SDDL** | Только активный интерактивный пользователь + LocalSystem/Admin (`IU`/`SY`/`BA`) |
-| **Исходный код и тесты** | ✅ **123/123 пройдены** | 100% открытый Rust workspace, `cargo clippy -- -D warnings` (0 предупреждений) на Windows CI |
+| **Исходный код и тесты** | ✅ **123/пройдены** | 100% открытый Rust workspace, `cargo clippy -- -D warnings` (0 предупреждений) на Windows CI |
 
 *Примечание:* поскольку open-source установщик `AirPods-Setup.exe` не подписан платным коммерческим EV-сертификатом, Windows SmartScreen может показать предупреждение о неизвестном издателе. Можно сверить `SHA256SUMS.txt` или собрать бинарники локально из исходников (`.\scripts\build-installer.ps1`).
 

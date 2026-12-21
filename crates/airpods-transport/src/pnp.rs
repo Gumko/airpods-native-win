@@ -16,6 +16,7 @@ use windows::Win32::Foundation::HANDLE;
 #[derive(Debug, Clone)]
 pub struct PairedAirPodsInfo {
     pub name: String,
+    pub container: Option<[u8; 16]>,
     pub bt_address: u64,
     pub product_id: Option<u16>,
     pub classic_connected: bool,
@@ -132,6 +133,7 @@ fn select_best_airpods(
         let name_match = dev.name.to_ascii_lowercase().contains("airpods");
         if let Some(agg) = by_addr.get(&dev.bt_address) {
             candidates.push(PairedAirPodsInfo {
+                container: None,
                 name: dev.name.clone(),
                 bt_address: dev.bt_address,
                 product_id: agg.product_id,
@@ -140,6 +142,7 @@ fn select_best_airpods(
             });
         } else if name_match {
             candidates.push(PairedAirPodsInfo {
+                container: None,
                 name: dev.name.clone(),
                 bt_address: dev.bt_address,
                 product_id: fallback_anon_pid,
@@ -156,6 +159,7 @@ fn select_best_airpods(
     let pnp_candidates = by_addr
         .into_iter()
         .map(|(addr, agg)| PairedAirPodsInfo {
+            container: None,
             name: "AirPods".to_string(),
             bt_address: addr,
             product_id: agg.product_id,
@@ -164,6 +168,7 @@ fn select_best_airpods(
         })
         .chain(anon_pnp.into_iter().filter_map(|e| {
             e.product_id.map(|pid| PairedAirPodsInfo {
+                container: None,
                 name: "AirPods".to_string(),
                 bt_address: 0,
                 product_id: Some(pid),
@@ -175,8 +180,12 @@ fn select_best_airpods(
     pnp_candidates.max_by_key(candidate_rank)
 }
 
+// The service owns one Bluetooth link for the lifetime of the proxy.
+pub static SERVICE_CONTAINER: std::sync::Mutex<Option<[u8; 16]>> = std::sync::Mutex::new(None);
+
 /// Discovers paired Apple AirPods via Windows PnP (`VID 0x004C`) and Classic Bluetooth device table.
 pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
+    let mut containers = BTreeMap::new();
     let mut pnp_entries = Vec::new();
 
     unsafe {
@@ -202,6 +211,27 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
                 }
                 let instance_id = wide_z_to_string(&id_buf);
                 if let Some(entry) = parse_apple_pnp_instance_id(&instance_id) {
+                    use windows::Win32::Devices::{
+                        DeviceAndDriverInstallation::SetupDiGetDevicePropertyW, Properties::*,
+                    };
+                    let mut kind = DEVPROPTYPE::default();
+                    let mut bytes = [0; 16];
+                    if let Some(addr) = entry.bt_address
+                        && SetupDiGetDevicePropertyW(
+                            dev_info,
+                            &dev_data,
+                            &DEVPKEY_Device_ContainerId,
+                            &mut kind,
+                            Some(&mut bytes),
+                            None,
+                            0,
+                        )
+                        .is_ok()
+                        && kind == DEVPROP_TYPE_GUID
+                        && bytes != [0; 16]
+                    {
+                        containers.insert(addr, bytes);
+                    }
                     pnp_entries.push(entry);
                 }
             }
@@ -246,7 +276,16 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
         }
     }
 
-    select_best_airpods(&pnp_entries, &bt_devices)
+    if let Some(target) = *SERVICE_CONTAINER.lock().ok()? {
+        pnp_entries.retain(|e| {
+            e.bt_address
+                .is_some_and(|a| containers.get(&a) == Some(&target))
+        });
+        bt_devices.retain(|b| containers.get(&b.bt_address) == Some(&target));
+    }
+    let mut info = select_best_airpods(&pnp_entries, &bt_devices)?;
+    info.container = containers.get(&info.bt_address).copied();
+    Some(info)
 }
 
 #[cfg(test)]

@@ -137,6 +137,7 @@ impl Session {
 
     fn new() -> Self {
         let status = ServiceToClient::Status {
+            container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
             ble_proximity: true,
             le_scan_enabled: None,
             last_disconnect_reason: None,

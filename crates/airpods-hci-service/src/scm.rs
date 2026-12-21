@@ -6,6 +6,21 @@ use std::time::{Duration, Instant};
 use windows::Win32::System::Services::*;
 use windows::core::{PWSTR, w};
 
+static HCI_READY: AtomicBool = AtomicBool::new(false);
+pub fn begin_epoch() { HCI_READY.store(false, Ordering::Release); }
+pub fn hci_ready() -> bool { HCI_READY.load(Ordering::Acquire) }
+
+fn successful_command(event: &[u8]) -> bool {
+    event.len() >= 6 && event[0] == 0x0e && event[1] >= 4
+        && event.len() >= usize::from(event[1]) + 2 && event[5] == 0
+}
+
+pub fn observe_event(event: &[u8]) {
+    if !hci_ready() && successful_command(event) {
+        HCI_READY.store(true, Ordering::Release);
+    }
+}
+
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 pub fn attached() {
     ATTACHED.store(true, Ordering::Release);
@@ -65,10 +80,13 @@ fn worker() -> Result<(), String> {
     if watchdog::load_backup().is_ok() {
         watchdog::restore_original_bluetooth_driver()?;
     }
+    if let Some(adapter) = watchdog::discover_usb_bt_adapter() {
+        watchdog::check_takeover(&adapter.instance_id)?;
+    }
     wait_for_pnp(
-        deadline,
+        Instant::now() + Duration::from_secs(30),
         || super::discover_paired_airpods().is_some(),
-        "paired AirPods",
+        "paired AirPods (pair them in Windows Bluetooth settings before starting the service)",
     )?;
     if !GLOBAL_RUNNING.load(Ordering::Acquire) {
         return Ok(());
@@ -112,7 +130,7 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
     let mut timeout = false;
     while !job.is_finished() {
         let ready = ATTACHED.load(Ordering::Acquire);
-        if !ready && start.elapsed() >= Duration::from_secs(60) {
+        if !ready && start.elapsed() >= Duration::from_secs(95) {
             timeout = true;
             GLOBAL_RUNNING.store(false, Ordering::SeqCst);
         }
@@ -137,7 +155,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
     let error_file = watchdog::backup_file_path().with_file_name("last-service-error.txt");
     if let Err(ref err) = result {
         let _ = std::fs::write(error_file, err);
-    } else if !timeout {
+    } else if timeout {
+        let _ = std::fs::write(error_file, "Service startup timed out before Bluetooth initialization");
+    } else {
         let _ = std::fs::remove_file(error_file);
     }
     let _ = report(status(SERVICE_STOPPED, 0, result.is_err() || timeout));
@@ -146,6 +166,14 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_complete_successful_hci_response_proves_readiness() {
+        assert!(!successful_command(&[0x0e,4,1,3,12]));
+        assert!(!successful_command(&[0x0e,4,1,3,12,1]));
+        assert!(!successful_command(&[0x3e,4,1,3,12,0]));
+        assert!(successful_command(&[0x0e,4,1,3,12,0]));
+    }
+
     #[test]
     fn late_pairing_is_retried_but_missing_device_times_out() {
         let mut calls = 0;

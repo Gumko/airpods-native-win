@@ -323,6 +323,15 @@ pub fn find_usbip_exe() -> Option<PathBuf> {
         .filter(|p| p.exists())
 }
 
+/// Issue #1: taking this composite MediaTek function away from the vendor
+/// stack can leave the physical radio in Code 43, even after rollback.
+pub fn check_takeover(instance_id: &str) -> Result<(), String> {
+    if adapter_usb_id(instance_id).as_deref() == Some("(13D3:3563)") {
+        return Err("MediaTek 13D3:3563 requires its native Bluetooth driver. Tier 1 disabled (GitHub #1). BLE battery monitoring remains available.".into());
+    }
+    Ok(())
+}
+
 fn adapter_usb_id(instance_id: &str) -> Option<String> {
     let id = instance_id.to_ascii_uppercase();
     let (vid, rest) = id.strip_prefix("USB\\VID_")?.split_once("&PID_")?;
@@ -692,6 +701,7 @@ pub fn probe_inbox_winusb_driver_nodes(
 /// 3. Builds `dev_data`'s OWN `SPDIT_CLASSDRIVER` list from `C:\Windows\INF\winusb.inf` and calls
 ///    `DiInstallDevice` on `USB\MS_COMP_VMREDIR` (rolling back to `BTHUSB` immediately on any error!).
 pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<String, String> {
+    check_takeover(&adapter.instance_id)?;
     if adapter.current_service.eq_ignore_ascii_case("WINUSB") {
         return Ok(format!(
             "Adapter {} is already bound to WinUSB",
@@ -954,6 +964,15 @@ pub fn disable_virtual_bt_selective_suspend(vid: u16, pid: u16, physical_instanc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affected_mediatek_radio_never_enters_takeover() {
+        for id in [r"USB\VID_13D3&PID_3563&MI_00\7&1D754FA2&0&0000", r"usb\vid_13d3&pid_3563&rev_0100&mi_00", r"USB\VID_13D3&PID_3563\radio"] {
+            assert!(check_takeover(id).is_err());
+        }
+        assert!(check_takeover(RADIO).is_ok());
+        assert!(check_takeover(r"USB\VID_13D3&PID_3564&MI_00\radio").is_ok());
+    }
 
     const RADIO: &str = r"USB\VID_2C7C&PID_0130\example";
     const RECORD: &str = "Port 08: device in use at Full Speed(12Mbps)\r\n\

@@ -93,6 +93,7 @@ unsafe extern "system" fn foreground_changed(
 const TIMER_TASKBAR_SYNC: usize = 1;
 const TIMER_AUDIO_SYNC: usize = 2;
 const TIMER_POPUP_ANIM: usize = 3;
+const TIMER_UPDATE_RING: usize = 4;
 const WM_RECHECK_ORDER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 9;
 const WM_FOREGROUND_SYNC: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 8;
 const RESUME_GRACE_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -254,6 +255,21 @@ impl AppHost {
         self.widget.render(&snap, &self.config, &self.theme, true);
     }
 
+    fn sync_update_ring(&mut self) {
+        let result = crate::updates::result();
+        if result.is_some() && !self.ui.update_ready {
+            self.ui.update_ready = true;
+            self.repaint();
+        }
+        let animate = self.is_visible() && matches!(result, Some(crate::updates::Check::Available(_)));
+        if animate && self.ui.update_animation.is_none() {
+            self.ui.update_animation = Some(Instant::now());
+            unsafe { let _ = SetTimer(self.hwnd, TIMER_UPDATE_RING, 33, None); }
+        } else if !animate && self.ui.update_animation.take().is_some() {
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_UPDATE_RING); }
+        }
+    }
+
     fn hide_flyout(&mut self) {
         if self.is_visible() {
             self.last_hide = Instant::now();
@@ -262,6 +278,7 @@ impl AppHost {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
+            self.sync_update_ring();
             let snap = self.snapshot();
             self.widget.render(&snap, &self.config, &self.theme, false);
         }
@@ -356,6 +373,7 @@ impl AppHost {
     }
 
     fn sync_taskbar_and_tray(&mut self) {
+        self.sync_update_ring();
         if self.reconcile_pending_mode() {
             self.repaint();
         }
@@ -402,14 +420,14 @@ impl AppHost {
         self.update_keepalive();
 
         // Safety auto-stop for Find My Earbud chime if that bud enters an ear or audio drops
-        if let Some(side) = self.chime.active_side() {
-            let bud_in_ear = match side {
-                ChimeSide::Left => snap.left.ear_state == EarState::InEar,
-                ChimeSide::Right => snap.right.ear_state == EarState::InEar,
-            };
-            if bud_in_ear || !snap.audio_endpoint_active {
-                self.chime.stop();
-            }
+        if let Some(side) = self.chime.active_side()
+            && !can_chime(&snap, side, Instant::now())
+        {
+            self.chime.stop();
+        }
+        if let Some(err) = self.chime.take_error() {
+            self.ui.status_toast = Some(err);
+            self.repaint();
         }
         let next_chime = self.chime.active_side();
         if self.ui.active_chime != next_chime {
@@ -454,7 +472,22 @@ impl AppHost {
         }
     }
 
+    fn save_config(&mut self) {
+        if let Err(e) = self.config.save() {
+            crate::log_line(&format!("config save failed: {e}"));
+            self.ui.status_toast = Some(
+                match self.config.language {
+                    crate::config::Language::Ru => "Не удалось сохранить настройки",
+                    crate::config::Language::En => "Could not save settings",
+                }
+                .to_string(),
+            );
+        }
+    }
+
     fn refresh_audio(&mut self) {
+        self.wear_mute.retry_restore();
+        airpods_audio::coreaudio::set_airpods_container(self.snapshot().container);
         let next = query_audio_status();
         let lost_render = self.recovery.ready() && next.airpods_render_id.is_none();
         if self.audio_status.airpods_render_id != next.airpods_render_id {
@@ -505,11 +538,13 @@ impl AppHost {
                     self.trigger_bt_connect(false, true);
                 }
                 Some(Action::Probe(id, generation)) => {
-                    self.start_audio_job(move || {
+                    if !self.start_audio_job(move || {
                         let result = probe_render(&id);
                         crate::log_line(&format!("WASAPI render probe: {result:?}"));
                         AudioResult::Probe(generation, result)
-                    });
+                    }) {
+                        self.recovery.probed(Instant::now(), generation, Err(false));
+                    }
                 }
                 None => {}
             }
@@ -539,7 +574,7 @@ impl AppHost {
         );
     }
 
-    fn start_audio_job(&mut self, work: impl FnOnce() -> AudioResult + Send + 'static) {
+    fn start_audio_job(&mut self, work: impl FnOnce() -> AudioResult + Send + 'static) -> bool {
         self.ui.connect_busy = true;
         let slot = Arc::clone(&self.connect_result);
         let hwnd = self.hwnd.0 as isize;
@@ -565,6 +600,7 @@ impl AppHost {
             crate::log_line(&format!("Audio thread failed: {e}"));
         }
         self.repaint();
+        self.ui.connect_busy
     }
 
     fn trigger_bt_connect(&mut self, target: bool, auto: bool) {
@@ -692,6 +728,13 @@ impl AppHost {
                     now_both_in_ear,
                 } => {
                     let snap = self.snapshot();
+                    if self
+                        .chime
+                        .active_side()
+                        .is_some_and(|side| !can_chime(&snap, side, Instant::now()))
+                    {
+                        self.chime.stop();
+                    }
                     if !prev_any_in_ear && now_any_in_ear {
                         self.recovery.wake(Instant::now(), true);
                         self.sync_audio();
@@ -872,7 +915,7 @@ impl AppHost {
                 } else {
                     self.pending_unified_mode = None;
                 }
-                self.config.save();
+                self.save_config();
             }
             UiAction::ToggleConversationAwareness => {
                 let next = !self.snapshot().conversation_awareness.unwrap_or(false);
@@ -934,44 +977,47 @@ impl AppHost {
                     AutoPauseMode::OneRemoved => AutoPauseMode::Off,
                     AutoPauseMode::Off => AutoPauseMode::AllRemoved,
                 };
-                self.config.save();
+                self.save_config();
             }
             UiAction::ToggleAntiHfp => {
                 self.config.anti_hfp_guard = !self.config.anti_hfp_guard;
-                self.config.save();
+                self.save_config();
                 if self.config.anti_hfp_guard {
                     self.sync_audio();
                 }
             }
             UiAction::ToggleCasePopup => {
                 self.config.case_popup = !self.config.case_popup;
-                self.config.save();
+                self.save_config();
             }
             UiAction::ToggleKeepAlive => {
                 self.config.keep_alive = !self.config.keep_alive;
                 self.keepalive.set_enabled(self.config.keep_alive);
-                self.config.save();
+                self.save_config();
             }
             UiAction::ToggleFindBud(side) => {
                 if self.chime.active_side() == Some(side) {
                     self.chime.stop();
                 } else {
                     let snap = self.snapshot();
-                    let bud_in_ear = match side {
-                        ChimeSide::Left => snap.left.ear_state == EarState::InEar,
-                        ChimeSide::Right => snap.right.ear_state == EarState::InEar,
-                    };
-                    if bud_in_ear {
+                    if !can_chime(&snap, side, Instant::now()) {
                         self.ui.status_toast = Some(
                             match self.config.language {
-                                Language::Ru => "Наушник в ухе — сигнал поиска заблокирован для безопасности",
-                                Language::En => "Earbud is in ear — chime blocked for hearing safety",
+                                Language::Ru => {
+                                    "Поиск доступен только для снятого наушника со свежими данными"
+                                }
+                                Language::En => {
+                                    "Search needs a recent out-of-ear reading and active audio"
+                                }
                             }
                             .to_string(),
                         );
                     } else if self.demo_mode {
                         self.ui.status_toast = Some("Demo mode: chime skipped".to_string());
-                    } else if let Err(err) = self.chime.start(side) {
+                    } else if let Err(err) = self.chime.start(
+                        side,
+                        snap.last_wear_signal_at.unwrap_or_else(Instant::now) + CHIME_FRESHNESS,
+                    ) {
                         self.ui.status_toast = Some(err);
                     }
                 }
@@ -1044,7 +1090,7 @@ impl AppHost {
             }
             UiAction::SetWidgetMode(mode) => {
                 self.config.widget_mode = mode;
-                self.config.save();
+                self.save_config();
                 self.sync_taskbar_and_tray();
             }
             UiAction::ToggleMuteOnRemove => {
@@ -1056,14 +1102,14 @@ impl AppHost {
                 if self.config.mute_on_remove == AutoPauseMode::Off {
                     self.wear_mute.restore();
                 }
-                self.config.save();
+                self.save_config();
             }
             UiAction::ToggleLowBatteryNotify => {
                 self.config.low_battery_notify = !self.config.low_battery_notify;
                 if !self.config.low_battery_notify {
                     self.low_battery.reset();
                 }
-                self.config.save();
+                self.save_config();
             }
             UiAction::RenameDevice => {
                 let snap = self.snapshot();
@@ -1110,7 +1156,7 @@ impl AppHost {
             }
             UiAction::ToggleTrayIcon => {
                 self.config.show_tray_icon = !self.config.show_tray_icon;
-                self.config.save();
+                self.save_config();
                 self.sync_taskbar_and_tray();
             }
             UiAction::ToggleAutostart => {
@@ -1121,7 +1167,7 @@ impl AppHost {
                     Language::Ru => Language::En,
                     Language::En => Language::Ru,
                 };
-                self.config.save();
+                self.save_config();
                 self.sync_taskbar_and_tray();
             }
             UiAction::ToggleAbout => {
@@ -1174,7 +1220,7 @@ impl AppHost {
                     self.config.studio_clean = !self.config.studio_clean;
                     let clean = self.config.studio_clean;
                     self.studio.update_desired(|d| d.clean = clean);
-                    self.config.save();
+                    self.save_config();
                 }
             }
             UiAction::StudioToggleMute => {
@@ -1218,7 +1264,7 @@ impl AppHost {
                     self.config.studio_spatial_width_pct = pct.clamp(50, 150);
                     self.studio
                         .set_spatial_width_pct(self.config.studio_spatial_width_pct);
-                    self.config.save();
+                    self.save_config();
                 }
             }
             UiAction::StudioRecenter => {
@@ -1249,7 +1295,7 @@ impl AppHost {
                 if !self.config.taskbar_widget {
                     self.config.show_tray_icon = true;
                 }
-                self.config.save();
+                self.save_config();
                 self.sync_taskbar_and_tray();
             }
             IDM_SHOW_TRAY => self.handle_action(UiAction::ToggleTrayIcon),
@@ -1276,6 +1322,7 @@ pub fn run(demo_mode: bool) -> windows::core::Result<()> {
     if std::env::args().any(|a| a == "--preview-popup") {
         return super::popup::preview();
     }
+    crate::updates::start();
     let hinstance = unsafe { GetModuleHandleW(None)? };
     let class_name = w!("AirPodsFlyoutHostClass");
     let wc = WNDCLASSEXW {
@@ -1437,6 +1484,8 @@ pub fn run(demo_mode: bool) -> windows::core::Result<()> {
         let _ = SetTimer(hwnd, TIMER_AUDIO_SYNC, 1500, None);
 
         if demo_mode {
+            #[cfg(debug_assertions)]
+            if std::env::args().any(|a| a == "--preview-update") { (*host).ui.tab = FlyoutTab::About; }
             (*host).show_flyout();
         }
     }
@@ -1543,6 +1592,7 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 TIMER_TASKBAR_SYNC => host.sync_taskbar_and_tray(),
                 TIMER_AUDIO_SYNC => host.sync_audio(),
                 TIMER_POPUP_ANIM => host.tick_popup_animation(),
+                TIMER_UPDATE_RING => host.repaint(),
                 _ => {}
             }
             return LRESULT(0);
@@ -1687,6 +1737,7 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         }
         WM_DESTROY => {
             unsafe {
+                let _ = KillTimer(hwnd, TIMER_UPDATE_RING);
                 let _ = KillTimer(hwnd, TIMER_TASKBAR_SYNC);
                 let _ = KillTimer(hwnd, TIMER_AUDIO_SYNC);
                 let _ = KillTimer(hwnd, TIMER_POPUP_ANIM);
@@ -1694,6 +1745,8 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_CONNECT);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_CYCLE_NOISE);
             }
+            host.chime.stop();
+            host.wear_mute.restore();
             host.tray.remove();
             host.ducker.set_speaking(false);
             host.studio.stop_blocking();
@@ -1710,6 +1763,21 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
     }
 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+const CHIME_FRESHNESS: Duration = Duration::from_secs(5);
+
+fn can_chime(s: &AirPodsSnapshot, side: ChimeSide, now: Instant) -> bool {
+    let bud = match side {
+        ChimeSide::Left => &s.left,
+        ChimeSide::Right => &s.right,
+    };
+    s.audio_endpoint_active
+        && s.is_actively_linked()
+        && bud.ear_state == EarState::OutOfEar
+        && !bud.charging
+        && s.last_wear_signal_at
+            .is_some_and(|at| now.saturating_duration_since(at) < CHIME_FRESHNESS)
 }
 
 fn update_last_both_in_case(
@@ -1807,7 +1875,39 @@ fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "Requires paired AirPods with an active stereo output"]
+    fn live_container_matches_render() {
+        let info = airpods_transport::pnp::discover_paired_airpods().unwrap();
+        assert!(info.container.is_some());
+        airpods_audio::coreaudio::set_airpods_container(info.container);
+        assert!(
+            airpods_audio::query_audio_status()
+                .airpods_render_id
+                .is_some()
+        );
+    }
+
     use super::*;
+
+    #[test]
+    fn chime_requires_recent_positive_removal() {
+        let t = Instant::now();
+        let mut s = AirPodsSnapshot {
+            aap_connected: true,
+            classic_connected: true,
+            audio_endpoint_active: true,
+            last_wear_signal_at: Some(t),
+            ..Default::default()
+        };
+        for state in [EarState::Unknown, EarState::InEar, EarState::InCase] {
+            s.left.ear_state = state;
+            assert!(!can_chime(&s, ChimeSide::Left, t));
+        }
+        s.left.ear_state = EarState::OutOfEar;
+        assert!(can_chime(&s, ChimeSide::Left, t));
+        assert!(!can_chime(&s, ChimeSide::Left, t + CHIME_FRESHNESS));
+    }
 
     #[test]
     fn last_both_in_case_handles_zero_percent_case_and_clears_on_out_of_ear() {

@@ -81,7 +81,7 @@ pub struct StudioController {
     desired: Arc<Mutex<StudioDesired>>,
     stop: Arc<AtomicBool>,
     recenter: Arc<AtomicBool>,
-    muted: Arc<AtomicBool>,
+    voice_ring: Arc<DriftRingBuffer>,
     spatial_params: Arc<SpatialParams>,
     on_update: Arc<dyn Fn() + Send + Sync>,
     worker: Option<JoinHandle<()>>,
@@ -94,7 +94,7 @@ impl StudioController {
             desired: Arc::new(Mutex::new(StudioDesired::default())),
             stop: Arc::new(AtomicBool::new(false)),
             recenter: Arc::new(AtomicBool::new(false)),
-            muted: Arc::new(AtomicBool::new(false)),
+            voice_ring: Arc::new(DriftRingBuffer::new(VOICE_CAPACITY, VOICE_TARGET_FILL)),
             spatial_params: Arc::new(SpatialParams::new()),
             on_update,
             worker: None,
@@ -150,13 +150,12 @@ impl StudioController {
     }
 
     pub fn toggle_mute(&self) {
-        if !self.is_running() {
-            return;
-        }
-        let now_muted = !self.muted.load(Ordering::Relaxed);
-        self.muted.store(now_muted, Ordering::Relaxed);
         if let Ok(mut s) = self.snapshot.lock() {
-            s.mic_muted = now_muted;
+            if s.phase != StudioPhase::Running || !s.active_mic {
+                return;
+            }
+            self.voice_ring.mute_output(!self.voice_ring.is_muted());
+            s.mic_muted = self.voice_ring.is_muted();
         }
         (self.on_update)();
     }
@@ -179,7 +178,7 @@ impl StudioController {
         }
         self.stop.store(false, Ordering::SeqCst);
         self.recenter.store(false, Ordering::SeqCst);
-        self.muted.store(false, Ordering::SeqCst);
+        self.voice_ring.mute_output(false);
         let width = spatial_width_pct.clamp(50, 150);
         self.spatial_params.set_width(width as f32 / 100.0);
 
@@ -207,7 +206,7 @@ impl StudioController {
         let desired = Arc::clone(&self.desired);
         let stop = Arc::clone(&self.stop);
         let recenter = Arc::clone(&self.recenter);
-        let muted = Arc::clone(&self.muted);
+        let voice_ring = Arc::clone(&self.voice_ring);
         let spatial_params = Arc::clone(&self.spatial_params);
         let on_update = Arc::clone(&self.on_update);
 
@@ -219,7 +218,7 @@ impl StudioController {
                     &desired,
                     &stop,
                     &recenter,
-                    &muted,
+                    &voice_ring,
                     &spatial_params,
                     &on_update,
                 );
@@ -237,6 +236,13 @@ impl StudioController {
                     };
                 }
                 (on_update)();
+            })
+            .map_err(|err| {
+                if let Ok(mut s) = self.snapshot.lock() {
+                    s.phase = StudioPhase::Idle;
+                    s.last_error = Some(err.to_string());
+                }
+                (self.on_update)();
             })
             .ok();
     }
@@ -339,47 +345,11 @@ impl Drop for PipeGuard {
     }
 }
 
-fn discover_motion_sensor(
-    pipe: &PipeGuard,
-    read_buf: &mut Vec<u8>,
-    active_mic: bool,
-    stop: &AtomicBool,
-) -> Result<u8, String> {
-    pipe.send_studio(active_mic, 255)?;
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    while !stop.load(Ordering::Relaxed) {
-        if Instant::now() > deadline {
-            let _ = pipe.send_studio(active_mic, 0);
-            return Err("Датчик devmotion6 не найден или канал занят".to_string());
-        }
-        let msgs = pipe.poll_lines(read_buf)?;
-        if msgs.is_empty() {
-            thread::sleep(Duration::from_millis(4));
-            continue;
-        }
-        for msg in msgs {
-            match msg {
-                ServiceToClient::Status {
-                    aap_connected,
-                    safe_mode,
-                    ..
-                } if !aap_connected || safe_mode => {
-                    return Err("Связь AAP потеряна".to_string());
-                }
-                ServiceToClient::AapFrame { hex } => {
-                    if let Some(raw) = decode_hex(&hex) {
-                        for rec in parse_rtbuddy_motion_records(&raw) {
-                            if let MotionRecord::CatalogService(s) = rec {
-                                return Ok(s);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(0)
+fn begin_audio_repair() -> Result<thread::JoinHandle<bool>, String> {
+    thread::Builder::new()
+        .name("studio-a2dp".into())
+        .spawn(reset_a2dp_after_mic)
+        .map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,11 +358,13 @@ fn run_studio_session(
     desired: &Arc<Mutex<StudioDesired>>,
     stop: &Arc<AtomicBool>,
     recenter: &Arc<AtomicBool>,
-    muted: &Arc<AtomicBool>,
+    voice_ring: &Arc<DriftRingBuffer>,
     spatial_params: &Arc<SpatialParams>,
     on_update: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), String> {
     let mut active_mic = false;
+    let mut discovery: Option<Instant> = None;
+    let mut repair: Option<thread::JoinHandle<bool>> = None;
 
     let session_result = (|| -> Result<(), String> {
         let pipe = PipeGuard::open()?;
@@ -432,7 +404,6 @@ fn run_studio_session(
         }
         (on_update)();
 
-        let voice_ring = Arc::new(DriftRingBuffer::new(VOICE_CAPACITY, VOICE_TARGET_FILL));
         let spatial_ring = Arc::new(DriftRingBuffer::new(SPATIAL_CAPACITY, SPATIAL_TARGET_FILL));
         let mut voice_worker: Option<WasapiRenderWorker> = None;
         let mut decoder: Option<AacEldDecoder> = None;
@@ -461,6 +432,7 @@ fn run_studio_session(
                              err: Option<String>| {
             if let Ok(mut s) = snap.lock() {
                 s.active_mic = active_mic;
+                s.mic_muted = voice_ring.is_muted();
                 s.active_clean = active_clean;
                 s.active_tracking = active_motion != 0;
                 s.active_spatial = active_spatial;
@@ -477,11 +449,27 @@ fn run_studio_session(
 
         while !stop.load(Ordering::Relaxed) {
             let want = desired.lock().map(|d| *d).unwrap_or_default();
-            voice_dsp.set_muted(muted.load(Ordering::Relaxed));
+            voice_dsp.set_muted(voice_ring.is_muted());
             voice_dsp.set_clean(want.clean);
 
             // Reconcile Spatial OFF first if turning Mic ON or Tracking OFF
-            let want_spatial = want.spatial && want.tracking && !want.mic;
+            if repair.as_ref().is_some_and(|job| job.is_finished())
+                && let Some(job) = repair.take()
+                && !job.join().unwrap_or(false)
+            {
+                publish_state(
+                    snap,
+                    active_mic,
+                    want.clean,
+                    active_motion,
+                    false,
+                    udp.is_some(),
+                    0.0,
+                    angles,
+                    Some("Не удалось восстановить A2DP".into()),
+                );
+            }
+            let want_spatial = repair.is_none() && want.spatial && want.tracking && !want.mic;
             if !want_spatial && (spatial_cap.is_some() || spatial_out.is_some()) {
                 drop(spatial_out.take());
                 drop(spatial_cap.take());
@@ -500,17 +488,15 @@ fn run_studio_session(
             }
 
             // Reconcile HD Mic ON / OFF
-            if want.mic != active_mic {
+            if want.mic != active_mic && repair.is_none() {
+                discovery = None;
                 if want.mic {
                     match (|| -> Result<(), String> {
                         let (cable_in_id, _) = find_wasapi_endpoint_id("CABLE Input (", false)?;
                         let dec = AacEldDecoder::new()?;
                         voice_ring.reset();
-                        let w = WasapiRenderWorker::start(
-                            cable_in_id,
-                            Arc::clone(&voice_ring),
-                            None,
-                        )?;
+                        let w =
+                            WasapiRenderWorker::start(cable_in_id, Arc::clone(voice_ring), None)?;
                         pipe.send_studio(true, active_motion)?;
                         decoder = Some(dec);
                         voice_worker = Some(w);
@@ -518,7 +504,7 @@ fn run_studio_session(
                     })() {
                         Ok(()) => {
                             active_mic = true;
-                            muted.store(false, Ordering::Relaxed);
+
                             last_sound = Instant::now();
                             publish_state(
                                 snap,
@@ -555,9 +541,9 @@ fn run_studio_session(
                     decoder = None;
                     voice_ring.reset();
                     active_mic = false;
-                    muted.store(false, Ordering::Relaxed);
+
                     // Restore secondary bud A2DP stereo right after 0x58 mic stops
-                    let _ = reset_a2dp_after_mic();
+                    repair = Some(begin_audio_repair()?);
                     publish_state(
                         snap,
                         false,
@@ -573,12 +559,23 @@ fn run_studio_session(
             }
 
             // Reconcile Head Tracking ON / OFF
+            if !want.tracking && discovery.take().is_some() {
+                pipe.send_studio(active_mic, 0)?;
+            }
+            if want.tracking && known_sensor_id == 0 && discovery.is_none() {
+                pipe.send_studio(active_mic, 255)?;
+                discovery = Some(Instant::now() + Duration::from_millis(2500));
+            }
             if want.tracking != (active_motion != 0) {
                 if want.tracking {
                     let sid_res = if known_sensor_id != 0 {
                         Ok(known_sensor_id)
+                    } else if discovery.is_some_and(|deadline| Instant::now() >= deadline) {
+                        discovery = None;
+                        pipe.send_studio(active_mic, 0)?;
+                        Err("Датчик devmotion6 не найден или канал занят".to_string())
                     } else {
-                        discover_motion_sensor(&pipe, &mut read_buf, active_mic, stop)
+                        Ok(0)
                     };
                     match sid_res.and_then(|sid| {
                         if sid == 0 {
@@ -787,15 +784,24 @@ fn run_studio_session(
                                 let before = dec.good_frames;
                                 for unit in units {
                                     dec.decode_unit(unit, &mut pcm_48k);
-                                    voice_dsp.process_into(&pcm_48k, &voice_ring);
+                                    voice_dsp.process_into(&pcm_48k, voice_ring);
                                 }
                                 if dec.good_frames > before {
                                     last_sound = Instant::now();
                                 }
                             }
-                            if active_motion != 0 {
+                            if active_motion != 0 || discovery.is_some() {
                                 for rec in parse_rtbuddy_motion_records(&raw) {
+                                    if discovery.is_some()
+                                        && let MotionRecord::CatalogService(id) = rec
+                                        && id != 0
+                                        && id != 255
+                                    {
+                                        known_sensor_id = id;
+                                        discovery = None;
+                                    }
                                     if let MotionRecord::Sample { service, xyz } = rec
+                                        && active_motion != 0
                                         && service == active_motion
                                         && let Some(a) = tracker.update(xyz)
                                     {
@@ -824,7 +830,7 @@ fn run_studio_session(
                 if let Ok(mut d) = desired.lock() {
                     d.mic = false;
                 }
-                let _ = reset_a2dp_after_mic();
+                repair = Some(begin_audio_repair()?);
                 publish_state(
                     snap,
                     false,
@@ -869,6 +875,7 @@ fn run_studio_session(
                 if let Ok(mut d) = desired.lock() {
                     d.mic = false;
                 }
+                repair = Some(begin_audio_repair()?);
                 publish_state(
                     snap,
                     false,
@@ -921,6 +928,9 @@ fn run_studio_session(
         Ok(())
     })();
 
+    if let Some(job) = repair {
+        let _ = job.join();
+    }
     if active_mic {
         let _ = reset_a2dp_after_mic();
     }

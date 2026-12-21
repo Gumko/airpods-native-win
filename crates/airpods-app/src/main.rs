@@ -6,6 +6,7 @@ mod i18n;
 mod low_battery;
 mod studio_runner;
 mod ui;
+mod updates;
 
 use std::fs::OpenOptions;
 use std::io::Write;

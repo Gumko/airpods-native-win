@@ -36,6 +36,7 @@ const AAC_ELD_ASC: [u8; 4] = [0xF8, 0xE6, 0x30, 0x00];
 
 /// Thread-safe stereo `f32` ring buffer with fractional-rate clock-drift compensation.
 pub struct DriftRingBuffer {
+    output_muted: AtomicBool,
     capacity: usize,
     target_fill: usize,
     inner: Mutex<RingInner>,
@@ -60,6 +61,7 @@ impl DriftRingBuffer {
         Self {
             capacity,
             target_fill,
+            output_muted: AtomicBool::new(false),
             inner: Mutex::new(RingInner {
                 buf: vec![[0.0; 2]; capacity],
                 read_idx: 0,
@@ -72,6 +74,21 @@ impl DriftRingBuffer {
                 underruns: 0,
                 last_rate: 1.0,
             }),
+        }
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.output_muted.load(Ordering::Acquire)
+    }
+
+    pub fn mute_output(&self, mute: bool) {
+        // Close before flushing, open only after all old PCM is discarded.
+        if mute {
+            self.output_muted.store(true, Ordering::Release);
+        }
+        self.reset();
+        if !mute {
+            self.output_muted.store(false, Ordering::Release);
         }
     }
 
@@ -136,6 +153,10 @@ impl DriftRingBuffer {
             out.fill([0.0; 2]);
             return;
         };
+        if self.is_muted() {
+            out.fill([0.; 2]);
+            return;
+        }
         if !s.primed {
             if s.avail < self.target_fill {
                 out.fill([0.0; 2]);
@@ -295,6 +316,11 @@ impl VoiceProcessor {
     }
 
     pub fn set_muted(&mut self, muted: bool) {
+        if muted && !self.muted {
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            self.peak = 0.0;
+        }
         self.muted = muted;
     }
 
@@ -307,6 +333,13 @@ impl VoiceProcessor {
     }
 
     pub fn process_into(&mut self, mono_in: &[f32], ring: &DriftRingBuffer) {
+        if self.muted {
+            self.peak = 0.;
+            if ring.stats().0 > 0 {
+                ring.reset();
+            }
+            return;
+        }
         if mono_in.is_empty() {
             return;
         }
@@ -360,10 +393,7 @@ impl VoiceProcessor {
             filtered.extend_from_slice(mono_in);
         }
 
-        if self.muted {
-            self.peak *= 0.85;
-            self.scratch.resize(filtered.len(), [0.0; 2]);
-        } else {
+        {
             let mut blk_peak = 0.0f32;
             for &s in &filtered {
                 let c = s.clamp(-1.0, 1.0);
@@ -507,6 +537,13 @@ fn friendly_name(device: &IMMDevice) -> Option<String> {
 pub fn find_wasapi_endpoint_id(needle: &str, capture: bool) -> Result<(String, String), String> {
     let _com = ComGuard::enter();
     let flow: EDataFlow = if capture { eCapture } else { eRender };
+    if !capture && needle == "AirPods" {
+        let status = query_audio_status();
+        return status
+            .airpods_render_id
+            .zip(status.airpods_render_name)
+            .ok_or_else(|| "Нет активного стереовыхода выбранных AirPods".to_string());
+    }
     let needle_low = needle.to_lowercase();
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -725,7 +762,11 @@ fn run_render_thread(
         };
         unsafe {
             let dst_f32 = std::slice::from_raw_parts_mut(ptr as *mut [f32; 2], avail);
-            dst_f32.copy_from_slice(src_slice);
+            if ring.is_muted() {
+                dst_f32.fill([0.; 2]);
+            } else {
+                dst_f32.copy_from_slice(src_slice);
+            }
             if render.ReleaseBuffer(avail as u32, 0).is_err() {
                 break;
             }
@@ -1001,7 +1042,6 @@ mod tests {
         assert!(v.peak() > quiet_peak * 10.0);
 
         v.set_muted(true);
-        ring.reset();
         for _ in 0..10 {
             v.process_into(&speech, &ring);
         }

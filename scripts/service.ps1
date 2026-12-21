@@ -27,9 +27,6 @@ function Restore-NativeBluetooth {
     if ($LASTEXITCODE) {throw 'Could not verify native Bluetooth. Recovery files have been retained.'}
 }
 if ($Action -notin @('Install','Verify')) {
-    if ($Action -eq 'Prepare' -and !(Test-Path "$env:ProgramFiles\USBip\usbip.exe" -PathType Leaf)) {
-        throw 'Install vadimgrn.usbip-win2 before starting setup.'
-    }
     if ($service -and $service.Status -ne 'Stopped') {
         $service.Stop()
         $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(60))
@@ -42,6 +39,15 @@ if ($Action -notin @('Install','Verify')) {
 
 Wait-ProxyExit
 if ($PSScriptRoot -ne $root -or !(Test-Path $exe -PathType Leaf)) {throw 'Unexpected application directory.'}
+# Keep native Bluetooth and the BLE widget usable when Tier 1 is unavailable.
+& $exe --check-adapter
+$check = $LASTEXITCODE
+if ($check -notin @(0,20,22)) { throw "Adapter preflight failed ($check)." }
+if ($check -ne 0 -or !(Test-Path "$env:ProgramFiles\USBip\usbip.exe" -PathType Leaf)) {
+    if ($service) { Invoke-ScChecked config $name start= demand }
+    if ($check -ne 0) { exit $check }
+    exit 21
+}
 # A privileged service must never write through a user-owned backup or junction.
 if (!(Test-Path -LiteralPath $state)) { New-Item -ItemType Directory -Path $state | Out-Null }
 foreach ($path in @($root,$state,"$state\bt_driver_backup.json","$state\last-service-error.txt")) {
@@ -76,8 +82,13 @@ try {
         Write-Output 'Verified SCM start, stop, native driver and restart'
     }
 } catch {
+    $failure = $_
     Invoke-ScChecked config $name start= demand
     Wait-ProxyExit
     Restore-NativeBluetooth
-    throw
+    $report = Join-Path $state 'last-service-error.txt'
+    if (Test-Path -LiteralPath $report -PathType Leaf) {
+        Write-Output (Get-Content -LiteralPath $report -First 1)
+    }
+    throw $failure
 }

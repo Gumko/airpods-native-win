@@ -49,6 +49,10 @@ Or download manually from [**Releases**](https://github.com/Gumko/airpods-native
 > 2. Install Microsoft-signed [**usbip-win2**](https://github.com/vadimgrn/usbip-win2/releases) *(keeps Secure Boot ON and needs no Test Mode)*.
 > 3. *(Optional, only for Studio HD Mic / Spatial Stereo)*: install [**VB-CABLE**](https://vb-audio.com/Cable/).
 
+**Compatibility.** Setup keeps the native driver for MediaTek `13D3:3563` and uses BLE battery mode. Full Tier 1 remains unavailable on this adapter. See [issue #1](https://github.com/Gumko/airpods-native-win/issues/1). Without usbip-win2 the widget also uses BLE mode. On compatible hardware, rerun setup after installing usbip-win2.
+
+**Updates.** At launch the widget checks the latest stable release through the GitHub API. A moving outline around ⓘ signals an update. Open that panel to see the version and visit the download page. Installation is manual. The widget continues working offline.
+
 <details>
 <summary><b>Option 2: Build from Source or Preview Demo UI (Rust Edition 2024)</b></summary>
 
@@ -56,7 +60,7 @@ Or download manually from [**Releases**](https://github.com/Gumko/airpods-native
 git clone https://github.com/Gumko/airpods-native-win.git
 cd airpods-native-win
 
-# Run all 123 unit tests & strict Clippy check
+# Run all unit tests & strict Clippy check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -202,9 +206,9 @@ flowchart LR
 | **Hybrid Analysis** | ✅ **[View Sandbox Report (`v0.4.0`)](https://hybrid-analysis.com/sample/3abfd7e156ecf238d35bbb2c7db9cc40b41d1d7dc8ad5bee2807f1545b2f48c4)** | Automated Falcon Sandbox submission attached to each Release |
 | **Secure Boot & Kernel Integrity** | ✅ **Secure Boot ON** | Zero unsigned kernel drivers, zero Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Auto-Verified** | Exact checksum in `SHA256SUMS.txt` on every [**Release**](https://github.com/Gumko/airpods-native-win/releases/latest) |
-| **Privacy & Telemetry** | ✅ **Zero Telemetry** | 100% offline; MAC addresses & serial numbers stay in RAM and are never written to logs |
+| **Privacy** | No telemetry | The widget checks GitHub for updates at launch. No audio or device identifiers are sent. |
 | **Named Pipe Access Control** | ✅ **Hardened SDDL** | Interactive console user + LocalSystem/Admin only (`IU`/`SY`/`BA`); rejects remote & non-interactive clients |
-| **Source Code & Tests** | ✅ **123/123 Passing** | 100% open Rust workspace, `cargo clippy -- -D warnings` (0 warnings) on Windows CI |
+| **Source Code & Tests** | ✅ **123/Passing** | 100% open Rust workspace, `cargo clippy -- -D warnings` (0 warnings) on Windows CI |
 
 *Note:* Because `AirPods-Setup.exe` is an open-source installer without an EV commercial code-signing certificate, Windows SmartScreen may show an unknown publisher prompt. You can verify `SHA256SUMS.txt` or build directly from source (`.\scripts\build-installer.ps1`).
 

@@ -9,7 +9,6 @@ on:
       tag:
         description: 'Release tag (e.g. v0.4.0)'
         required: true
-        default: 'v0.4.0'
 
 permissions:
   contents: write
@@ -21,6 +20,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+      - name: Verify release tag
+        shell: pwsh
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if ($env:REL_TAG -cnotmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid release tag' }
+          $tagCommit = git rev-parse --verify "refs/tags/$env:REL_TAG^{commit}"
+          if ($LASTEXITCODE -or !$tagCommit) { throw 'Missing release tag' }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -or $head -ne $tagCommit) { throw 'Release commit mismatch' }
+          if ('${{ github.event_name }}' -eq 'push' -and $head -ne $env:GITHUB_SHA) { throw 'Tag moved after push' }
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?m)^version = "([^"]+)"' -or "v$($Matches[1])" -ne $env:REL_TAG) { throw 'Version mismatch' }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -30,12 +45,20 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests & Clippy
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run isolated regressions
+        run: python -X utf8 scripts/audit-regressions.py
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check PowerShell proxy helpers
         shell: pwsh
         run: |
-          cargo test --workspace --locked
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          ./scripts/aap-proxy-common.Tests.ps1
+          $result = Invoke-Pester -Path ./scripts/aap-proxy-common.Tests.ps1 -PassThru
+          if (!$result -or $result.FailedCount -or $result.PassedCount -lt 2 -or $result.Result -eq 'Failed') { throw 'Proxy tests failed' }
 
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
@@ -114,7 +137,7 @@ jobs:
           )
           ($lines -join "`n") | Out-File -FilePath "target\installer\release-body.md" -Encoding utf8
 
-      - name: Create / Update GitHub Release
+      - name: Create GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -122,12 +145,5 @@ jobs:
         run: |
           $tag = $env:REL_TAG
           $title = "AirPods Native for Windows $tag"
-          $exists = $false
-          & gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) { $exists = $true }
-          if ($exists) {
-            & gh release edit $tag --title $title --notes-file target/installer/release-body.md
-            & gh release upload $tag target/installer/AirPods-Setup.exe target/installer/SHA256SUMS.txt --clobber
-          } else {
-            & gh release create $tag target/installer/AirPods-Setup.exe target/installer/SHA256SUMS.txt --title $title --notes-file target/installer/release-body.md
-          }
+          & gh release create $tag target/installer/AirPods-Setup.exe target/installer/SHA256SUMS.txt --verify-tag --title $title --notes-file target/installer/release-body.md
+          if ($LASTEXITCODE) { throw 'Release creation failed' }

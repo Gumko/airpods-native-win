@@ -515,6 +515,7 @@ fn run_ble_loop(
     if let Some(info) = discover_paired_airpods()
         && let Ok(mut f) = fusion.lock()
     {
+        f.select_device(info.bt_address, info.container);
         let events = f.update_pnp(
             Some(info.name),
             info.product_id,
@@ -579,6 +580,7 @@ fn run_ble_loop(
             if let Some(info) = discover_paired_airpods()
                 && let Ok(mut f) = fusion.lock()
             {
+                f.select_device(info.bt_address, info.container);
                 let events = f.update_pnp(
                     Some(info.name),
                     info.product_id,

@@ -38,7 +38,7 @@ impl ChimeSide {
 pub struct FindBudChime {
     cancel: Arc<AtomicBool>,
     active: Arc<AtomicU8>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Result<(), String>>>,
 }
 
 impl Default for FindBudChime {
@@ -64,7 +64,19 @@ impl FindBudChime {
         self.active_side().is_some()
     }
 
-    pub fn start(&mut self, side: ChimeSide) -> Result<(), String> {
+    pub fn take_error(&mut self) -> Option<String> {
+        if self.worker.as_ref().is_some_and(|h| h.is_finished()) {
+            return self
+                .worker
+                .take()?
+                .join()
+                .unwrap_or_else(|_| Err("Chime worker failed".into()))
+                .err();
+        }
+        None
+    }
+
+    pub fn start(&mut self, side: ChimeSide, valid_until: Instant) -> Result<(), String> {
         self.stop();
 
         let status = query_audio_status();
@@ -80,10 +92,14 @@ impl FindBudChime {
         let worker = thread::Builder::new()
             .name("airpods-find-chime".to_string())
             .spawn(move || {
-                let _ = run_chime_session(&endpoint_id, side, &cancel);
+                let result = run_chime_session(&endpoint_id, side, &cancel, valid_until);
                 active.store(0, Ordering::Release);
+                result.map_err(|e| format!("WASAPI: {e}"))
             })
-            .map_err(|e| format!("Failed to spawn chime thread: {e}"))?;
+            .map_err(|e| {
+                self.active.store(0, Ordering::Release);
+                format!("Failed to spawn chime thread: {e}")
+            })?;
         self.worker = Some(worker);
         Ok(())
     }
@@ -107,6 +123,7 @@ fn run_chime_session(
     endpoint_id: &str,
     side: ChimeSide,
     cancel: &AtomicBool,
+    valid_until: Instant,
 ) -> windows::core::Result<()> {
     let _com = ComGuard::enter();
     let wide: Vec<u16> = endpoint_id.encode_utf16().chain([0]).collect();
@@ -150,9 +167,15 @@ fn run_chime_session(
         render_chime_frames(dst, side, &mut sample_cursor);
         render.ReleaseBuffer(buffer_frames, 0)?;
 
+        if cancel.load(Ordering::Acquire) || Instant::now() >= valid_until {
+            return Ok(());
+        }
         client.Start()?;
 
-        while !cancel.load(Ordering::Relaxed) && started_at.elapsed() < MAX_CHIME_DURATION {
+        while !cancel.load(Ordering::Acquire)
+            && Instant::now() < valid_until
+            && started_at.elapsed() < MAX_CHIME_DURATION
+        {
             thread::sleep(Duration::from_millis(25));
             if device.GetState().ok() != Some(DEVICE_STATE_ACTIVE) {
                 break;

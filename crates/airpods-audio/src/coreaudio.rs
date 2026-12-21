@@ -129,6 +129,38 @@ impl Drop for ComGuard {
     }
 }
 
+static TARGET: std::sync::Mutex<Option<GUID>> = std::sync::Mutex::new(None);
+
+pub fn set_airpods_container(container: Option<[u8; 16]>) {
+    if let Ok(mut target) = TARGET.lock() {
+        *target = container.map(|bytes| {
+            GUID::from_values(
+                u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+                u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+                bytes[8..].try_into().unwrap(),
+            )
+        });
+    }
+}
+
+fn matches_target(dev: &IMMDevice, lower: &str) -> bool {
+    use windows::Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_ContainerId,
+        System::Com::StructuredStorage::PropVariantToGUID,
+    };
+    let Some(target) = *TARGET.lock().unwrap() else {
+        return is_airpods_name(lower);
+    };
+    unsafe {
+        dev.OpenPropertyStore(STGM_READ)
+            .and_then(|store| store.GetValue(&PKEY_Device_ContainerId))
+            .and_then(|prop| PropVariantToGUID(&prop))
+            .ok()
+            == Some(target)
+    }
+}
+
 fn is_airpods_name(name_lower: &str) -> bool {
     name_lower.contains("airpods")
 }
@@ -197,7 +229,7 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                     continue;
                 };
                 let lower = name.to_lowercase();
-                if !is_airpods_name(&lower) {
+                if !matches_target(&dev, &lower) {
                     continue;
                 }
                 let is_def = def_render_media
@@ -238,11 +270,12 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                 let is_def = def_capture_console.as_deref() == Some(id.as_str())
                     || def_capture_comms.as_deref() == Some(id.as_str());
 
-                if is_airpods_name(&lower) && is_hfp_name(&lower) {
+                if matches_target(&dev, &lower) && is_hfp_name(&lower) {
                     if is_def {
                         out.airpods_hfp_capture_default = true;
                     }
-                } else if !is_airpods_name(&lower) && (out.fallback_mic_id.is_none() || is_def) {
+                } else if !matches_target(&dev, &lower) && (out.fallback_mic_id.is_none() || is_def)
+                {
                     out.fallback_mic_id = Some(id);
                     out.fallback_mic_name = Some(name);
                 }
@@ -278,7 +311,7 @@ pub fn connect_or_disconnect_airpods_audio(connect: bool) -> Result<(), String> 
                 continue;
             };
             let lower = name.to_lowercase();
-            if is_airpods_name(&lower) && !is_hfp_name(&lower) {
+            if matches_target(&dev, &lower) && !is_hfp_name(&lower) {
                 let active = dev.GetState().ok() == Some(DEVICE_STATE_ACTIVE);
                 if active || target_dev.is_none() {
                     target_dev = Some(dev);
@@ -456,6 +489,7 @@ fn set_mute_for(target_id: &str, muted: bool) -> Result<(), String> {
 #[derive(Debug, Default)]
 pub struct WearMuteGuard {
     muted_endpoint: Option<String>,
+    pending_restore: bool,
 }
 
 impl WearMuteGuard {
@@ -468,6 +502,7 @@ impl WearMuteGuard {
     }
 
     pub fn on_removed(&mut self) {
+        self.pending_restore = false;
         if self.muted_endpoint.is_some() {
             return;
         }
@@ -485,9 +520,24 @@ impl WearMuteGuard {
     }
 
     pub fn restore(&mut self) {
-        if let Some(id) = self.muted_endpoint.take() {
-            let _ = set_mute_for(&id, false);
+        self.pending_restore = true;
+        self.retry_restore();
+    }
+
+    pub fn retry_restore(&mut self) {
+        if self.pending_restore
+            && let Some(id) = &self.muted_endpoint
+            && set_mute_for(id, false).is_ok()
+        {
+            self.muted_endpoint = None;
+            self.pending_restore = false;
         }
+    }
+}
+
+impl Drop for WearMuteGuard {
+    fn drop(&mut self) {
+        self.restore();
     }
 }
 

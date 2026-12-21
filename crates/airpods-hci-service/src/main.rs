@@ -62,6 +62,9 @@ fn print_status() {
     println!("=== AirPods Tier 1 AAP Service Status ===");
     match discover_usb_bt_adapter() {
         Some(a) => {
+            if let Err(reason) = watchdog::check_takeover(&a.instance_id) {
+                println!("  Tier 1 disabled: {reason}");
+            }
             println!("  USB BT Adapter : {}", a.friendly_name);
             println!("  InstanceId     : {}", a.instance_id);
             println!("  HardwareId     : {}", a.hardware_id);
@@ -212,8 +215,10 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
 
     let mut adapter = discover_usb_bt_adapter()
         .ok_or_else(|| "No USB Bluetooth adapter found (USB\\VID_...&PID_...)".to_string())?;
+    watchdog::check_takeover(&adapter.instance_id)?;
     let airpods = discover_paired_airpods()
         .ok_or_else(|| "No paired Apple AirPods found in Windows Bluetooth".to_string())?;
+    *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap() = airpods.container;
     let usbip_exe = find_usbip_exe().ok_or_else(|| {
         "usbip-win2 is not installed. Run: winget install --id vadimgrn.usbip-win2".to_string()
     })?;
@@ -296,6 +301,9 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                             Ok(()) => queued = true,
                             Err(err) => {
                                 ipc_cmd.broadcast_status(ServiceToClient::Status {
+                                    container: *airpods_transport::pnp::SERVICE_CONTAINER
+                                        .lock()
+                                        .unwrap(),
                                     ble_proximity: true,
                                     le_scan_enabled: m.le_scan_enabled(),
                                     last_disconnect_reason: m.last_disconnect_reason(),
@@ -318,6 +326,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                     if let Ok(mut m) = mitm_cmd.lock() {
                         m.set_safe_mode(enabled);
                         ipc_cmd.broadcast_status(ServiceToClient::Status {
+                            container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
                             ble_proximity: true,
                             le_scan_enabled: m.le_scan_enabled(),
                             last_disconnect_reason: m.last_disconnect_reason(),
@@ -414,7 +423,10 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                 break;
             }
         };
+        scm::begin_epoch();
         let epoch_abort = Arc::new(AtomicBool::new(false));
+        let init_timed_out = Arc::new(AtomicBool::new(false));
+        let init_timeout = Arc::clone(&init_timed_out);
         let abort_attach = Arc::clone(&epoch_abort);
         let usbip_attach = usbip_exe.clone();
         let run_attach = Arc::clone(&running);
@@ -438,9 +450,20 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                 ]), Duration::from_secs(12));
             match out {
                 Ok(o) if o.status.success() => {
-                    println!("usbip attach succeeded.");
-                    scm::attached();
-                    Ok(())
+                    println!("usbip attach succeeded. Waiting for Bluetooth command completion.");
+                    for _ in 0..120 {
+                        if !run_attach.load(Ordering::Acquire) || abort_attach.load(Ordering::Acquire) {
+                            return Err("USB/IP session ended before Bluetooth initialization".into());
+                        }
+                        if scm::hci_ready() {
+                            scm::attached();
+                            return Ok(());
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    init_timeout.store(true, Ordering::Release);
+                    run_attach.store(false, Ordering::Release);
+                    Err("USB/IP attached but the virtual controller did not complete an HCI command within 12 s. Check the Bluetooth driver and usbip-win2.".into())
                 }
                 Ok(o) => {
                     abort_attach.store(true, Ordering::SeqCst);
@@ -471,6 +494,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
         // A reconnect queued on an unserviced listener can deadlock
         // usbip detach. Close the backlog before waiting on any CLI.
         drop(listener);
+        epoch_abort.store(true, Ordering::Release);
         let attach_res = attach
             .join()
             .unwrap_or_else(|_| Err("USB/IP attach worker panicked".into()));
@@ -478,6 +502,10 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
         drop(usb);
         first_epoch = false;
 
+        if init_timed_out.load(Ordering::Acquire) {
+            fatal_err = attach_res.err();
+            break;
+        }
         match evaluate_epoch_outcome(
             running.load(Ordering::Relaxed),
             outcome,
@@ -561,6 +589,16 @@ fn main() {
     };
     match first.as_str() {
         "--status" => print_status(),
+        "--check-adapter" => {
+            let Some(adapter) = discover_usb_bt_adapter() else {
+                eprintln!("No supported USB Bluetooth adapter detected.");
+                std::process::exit(22);
+            };
+            if let Err(reason) = watchdog::check_takeover(&adapter.instance_id) {
+                eprintln!("{reason}");
+                std::process::exit(20);
+            }
+        }
         "--service" => {
             if let Err(err) = scm::dispatch() {
                 eprintln!("Windows SCM dispatch failed: {err}");

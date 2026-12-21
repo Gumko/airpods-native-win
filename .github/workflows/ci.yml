@@ -22,12 +22,17 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Run isolated regressions
+        run: python -X utf8 scripts/audit-regressions.py
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Check PowerShell proxy helpers
         shell: pwsh
-        run: ./scripts/aap-proxy-common.Tests.ps1
+        run: |
+          $result = Invoke-Pester -Path ./scripts/aap-proxy-common.Tests.ps1 -PassThru
+          if (!$result -or $result.FailedCount -or $result.PassedCount -lt 2 -or $result.Result -eq 'Failed') { throw 'Proxy tests failed' }
 
       - name: Build release binaries
         run: cargo build --release --locked -p airpods-app -p airpods-hci-service

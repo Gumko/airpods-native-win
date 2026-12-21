@@ -52,6 +52,16 @@ const POPUP_COOLDOWN: Duration = Duration::from_secs(2);
 const EMPTY_CASE_GRACE: Duration = Duration::from_secs(4);
 const CLOSED_CASE_GRACE: Duration = Duration::from_secs(3);
 
+// A2DP can reconnect after Studio stops while the last known lid bit is still open.
+// A fresh case report or an explicit lid event may still show the empty case.
+fn stale_audio_reconnect(reason: PopupReason, snap: &AirPodsSnapshot, now: Instant) -> bool {
+    reason == PopupReason::Connected
+        && snap.both_in_ear()
+        && snap
+            .last_case_signal_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= EMPTY_CASE_GRACE)
+}
+
 // This only dismisses the card. It must not produce a physical lid event.
 fn empty_case_timeout(since: &mut Option<Instant>, snap: &AirPodsSnapshot, now: Instant) -> bool {
     if !snap.both_in_ear() {
@@ -244,7 +254,7 @@ fn grouped(snap: &AirPodsSnapshot) -> bool {
     use airpods_protocol::EarState::*;
     let seated = |state, charging| state == InCase || (state == Unknown && charging);
     seated(snap.left.ear_state, snap.left.charging)
-        == seated(snap.right.ear_state, snap.right.charging)
+        && seated(snap.right.ear_state, snap.right.charging)
 }
 fn pair_level(snap: &AirPodsSnapshot) -> Option<u8> {
     [snap.left.level.as_percent(), snap.right.level.as_percent()]
@@ -590,6 +600,10 @@ impl CaseOpenPopup {
         theme: &Win11Theme,
     ) {
         self.sync_click_dismiss();
+
+        if stale_audio_reconnect(reason, snap, Instant::now()) {
+            return;
+        }
 
         if self.visible {
             let prev_reason = self.reason;
@@ -1413,7 +1427,7 @@ mod tests {
         }
     }
     #[test]
-    fn matching_seating_states_share_a_ring() {
+    fn only_two_seated_buds_share_a_ring() {
         use airpods_protocol::EarState::*;
         let mut s = AirPodsSnapshot::default();
         s.left.ear_state = InCase;
@@ -1426,7 +1440,7 @@ mod tests {
             s.right.ear_state = state;
             assert!(!grouped(&s));
             s.left.ear_state = state;
-            assert!(grouped(&s));
+            assert!(!grouped(&s));
             s.right.ear_state = InCase;
             assert!(!grouped(&s));
             s.left.ear_state = InCase;
@@ -1472,8 +1486,8 @@ mod tests {
             (InCase, InCase, true, true, true),
             (InCase, OutOfEar, false, true, false),
             (InCase, InEar, false, true, false),
-            (OutOfEar, InEar, true, false, false),
-            (InEar, InEar, true, false, false),
+            (OutOfEar, InEar, false, false, false),
+            (InEar, InEar, false, false, false),
             (InEar, InCase, false, false, true),
             (InCase, InCase, true, true, true),
             (InCase, OutOfEar, false, true, false),
@@ -1485,6 +1499,26 @@ mod tests {
                 (pair, l, r)
             );
         }
+    }
+
+    #[test]
+    fn audio_repair_cannot_reopen_stale_empty_case() {
+        use airpods_protocol::EarState;
+        let t = Instant::now();
+        let mut s = AirPodsSnapshot {
+            lid_open: true,
+            ..Default::default()
+        };
+        s.left.ear_state = EarState::InEar;
+        s.right.ear_state = EarState::InEar;
+        assert!(stale_audio_reconnect(PopupReason::Connected, &s, t));
+        s.last_case_signal_at = Some(t);
+        assert!(!stale_audio_reconnect(PopupReason::Connected, &s, t));
+        let later = t + EMPTY_CASE_GRACE;
+        assert!(stale_audio_reconnect(PopupReason::Connected, &s, later));
+        assert!(!stale_audio_reconnect(PopupReason::CaseOpened, &s, later));
+        s.right.ear_state = EarState::InCase;
+        assert!(!stale_audio_reconnect(PopupReason::Connected, &s, later));
     }
 
     #[test]

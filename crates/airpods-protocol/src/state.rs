@@ -102,6 +102,7 @@ impl Default for PodBattery {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AirPodsSnapshot {
+    pub container: Option<[u8; 16]>,
     pub device_name: String,
     pub model: AirPodsModel,
     pub left: PodBattery,
@@ -111,6 +112,7 @@ pub struct AirPodsSnapshot {
     pub last_exact_case: Option<(u8, std::time::SystemTime)>,
     /// Arrival of actual case telemetry, independent of worn-bud traffic and history.
     pub last_case_signal_at: Option<Instant>,
+    pub last_wear_signal_at: Option<Instant>,
     pub case_charging: bool,
     pub case_level_cached: bool,
     pub lid_open: bool,
@@ -150,12 +152,14 @@ pub struct AirPodsSnapshot {
 impl Default for AirPodsSnapshot {
     fn default() -> Self {
         Self {
+            container: None,
             device_name: "AirPods".to_string(),
             model: AirPodsModel::Unknown(0),
             left: PodBattery::default(),
             right: PodBattery::default(),
             case_level: BatteryLevel::Unknown,
             last_exact_case: None,
+            last_wear_signal_at: None,
             last_case_signal_at: None,
             case_charging: false,
             case_level_cached: false,
@@ -227,7 +231,8 @@ impl AirPodsSnapshot {
     /// Compares all UI-relevant semantic fields while ignoring high-frequency BLE radio counters
     /// (`ble_packet_count`, `rssi_dbm`, `last_ble_age_secs`) to prevent 20-40 Hz repaint storms.
     pub fn semantic_eq(&self, other: &Self) -> bool {
-        self.device_name == other.device_name
+        self.container == other.container
+            && self.device_name == other.device_name
             && self.model == other.model
             && self.left == other.left
             && self.right == other.right
@@ -351,6 +356,7 @@ impl Default for FusionConfig {
 #[derive(Debug, Clone)]
 pub struct TelemetryFusion {
     cfg: FusionConfig,
+    target_address: u64,
     target_pid: Option<u16>,
     aap_device_name: Option<String>,
     snapshot: AirPodsSnapshot,
@@ -388,6 +394,7 @@ impl TelemetryFusion {
     pub fn new(cfg: FusionConfig) -> Self {
         Self {
             cfg,
+            target_address: 0,
             target_pid: None,
             aap_device_name: None,
             snapshot: AirPodsSnapshot::default(),
@@ -568,6 +575,22 @@ impl TelemetryFusion {
         seen_recently
     }
 
+    pub fn select_device(&mut self, address: u64, container: Option<[u8; 16]>) {
+        if (address != 0 && self.target_address != 0 && address != self.target_address)
+            || self
+                .snapshot
+                .container
+                .zip(container)
+                .is_some_and(|(a, b)| a != b)
+        {
+            *self = Self::new(self.cfg.clone());
+        }
+        if address != 0 {
+            self.target_address = address;
+        }
+        self.snapshot.container = container.or(self.snapshot.container);
+    }
+
     pub fn update_pnp(
         &mut self,
         device_name: Option<String>,
@@ -576,6 +599,15 @@ impl TelemetryFusion {
         aap_service_present: bool,
     ) -> Vec<AirPodsEvent> {
         let mut events = Vec::new();
+        if self
+            .target_pid
+            .zip(pid)
+            .is_some_and(|(a, b)| b != 0 && a != b)
+        {
+            let identity = (self.target_address, self.snapshot.container);
+            *self = Self::new(self.cfg.clone());
+            self.select_device(identity.0, identity.1);
+        }
         if let Some(name) = device_name
             && !name.is_empty()
             && self.aap_device_name.is_none()
@@ -781,6 +813,7 @@ impl TelemetryFusion {
         }
 
         if !self.aap_wear_seen {
+            self.snapshot.last_wear_signal_at = Some(now);
             self.snapshot.left.ear_state = ble_ear_state(
                 pkt.left_battery,
                 pkt.left_charging,
@@ -883,6 +916,7 @@ impl TelemetryFusion {
             self.aap_left_live = false;
             self.aap_right_live = false;
             self.aap_case_live = false;
+            self.snapshot.last_wear_signal_at = None;
             self.aap_wear_seen = false;
             self.aap_primary_is_left = false;
             self.last_aap_ear_raw = None;
@@ -1032,6 +1066,7 @@ impl TelemetryFusion {
                 }
             }
             AapEvent::EarDetection { primary, secondary } => {
+                self.snapshot.last_wear_signal_at = Some(now);
                 self.aap_wear_seen = true;
                 self.last_aap_ear_raw = Some((*primary, *secondary));
                 let (left_ear, right_ear) = if self.aap_primary_is_left {
@@ -1120,6 +1155,7 @@ impl TelemetryFusion {
                 // [0] device name, model number (`A3439`), `Apple Inc.`, Case serial (10-12 chars),
                 // firmware version (`91.3431...` or `7B21`), and L/R bud serials (14-20 chars).
                 // Serials are kept in RAM only and never written to disk or logs.
+                let mut fields = strings.as_slice();
                 if let Some(first) = strings.first()
                     && !first.is_empty()
                     && !first.eq_ignore_ascii_case("Apple Inc.")
@@ -1127,14 +1163,14 @@ impl TelemetryFusion {
                         && first.starts_with('A')
                         && first[1..].chars().all(|c| c.is_ascii_digit()))
                 {
+                    fields = &fields[1..];
                     self.aap_device_name = Some(first.clone());
                     self.snapshot.device_name = first.clone();
                 }
 
+                let strings = fields;
                 if let Some(model_num) = strings.iter().find(|s| {
-                    s.len() == 5
-                        && s.starts_with('A')
-                        && s[1..].chars().all(|c| c.is_ascii_digit())
+                    s.len() == 5 && s.starts_with('A') && s[1..].chars().all(|c| c.is_ascii_digit())
                 }) {
                     self.snapshot.model_number = Some(model_num.clone());
                 }
@@ -1171,13 +1207,11 @@ impl TelemetryFusion {
                     })
                     .or_else(|| {
                         strings.iter().find(|s| {
-                            (4..=10).contains(&s.len())
-                                && !s.starts_with("com.")
-                                && !(s.len() == 5
-                                    && s.starts_with('A')
-                                    && s[1..].chars().all(|c| c.is_ascii_digit()))
-                                && s.chars().any(|c| c.is_ascii_digit())
-                                && s.chars().any(|c| c.is_ascii_alphabetic())
+                            let b = s.as_bytes();
+                            (4..=9).contains(&b.len())
+                                && b[0].is_ascii_digit()
+                                && b[1].is_ascii_uppercase()
+                                && b[2..].iter().all(u8::is_ascii_digit)
                         })
                     })
                 {
@@ -2061,6 +2095,25 @@ mod tests {
             .unwrap();
         assert!(evs.contains(&AirPodsEvent::CaseLidOpened { counter: 2 }));
         assert!(f.snapshot(t0 + Duration::from_millis(4000)).lid_open);
+    }
+
+    #[test]
+    fn switching_between_identical_models_discards_previous_telemetry() {
+        let mut f = TelemetryFusion::new(FusionConfig::default());
+        f.select_device(1, Some([1; 16]));
+        f.update_pnp(None, Some(0x2030), true, true);
+        f.ingest_aap_event(
+            &AapEvent::Metadata {
+                strings: vec!["Old".into(), "A3439".into(), "7B21".into()],
+            },
+            Instant::now(),
+        );
+        f.snapshot.case_level = BatteryLevel::Percent(37);
+        f.select_device(2, Some([2; 16]));
+        f.update_pnp(Some("New".into()), Some(0x2030), true, true);
+        assert_eq!(f.snapshot.device_name, "New");
+        assert_eq!(f.snapshot.case_level, BatteryLevel::Unknown);
+        assert!(f.snapshot.firmware_version.is_none());
     }
 
     #[test]

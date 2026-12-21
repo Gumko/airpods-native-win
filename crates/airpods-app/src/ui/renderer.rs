@@ -33,7 +33,7 @@ use windows::core::{Interface, w};
 
 pub const FLYOUT_WIDTH_DIP: f32 = 384.0;
 pub const FLYOUT_HEIGHT_DIP: f32 = 556.0;
-pub const APP_VERSION: &str = "v0.4.0";
+pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub const GITHUB_URL: &str = "https://github.com/Gumko/airpods-native-win";
 pub const RELEASES_URL: &str = "https://github.com/Gumko/airpods-native-win/releases/latest";
 
@@ -117,6 +117,8 @@ pub struct UiState {
     pub connect_busy: bool,
     pub active_chime: Option<ChimeSide>,
     pub status_toast: Option<String>,
+    pub update_ready: bool,
+    pub update_animation: Option<std::time::Instant>,
     pub copied_wallet: Option<(usize, std::time::Instant)>,
 }
 
@@ -398,6 +400,9 @@ impl FlyoutRenderer {
                     theme.card_border
                 },
             );
+            if let Some(start) = ui.update_animation {
+                draw_update_ring(rt, about_rect, start.elapsed().as_secs_f32());
+            }
             draw_str(
                 rt,
                 &self.fmt_body_center,
@@ -1887,6 +1892,23 @@ impl FlyoutRenderer {
         let pad = 16.0;
         let s = tr(cfg.language);
 
+        use crate::updates::{Check, result};
+        let ru = cfg.language == Language::Ru;
+        let available = matches!(result(), Some(Check::Available(_)));
+        let message = match result() {
+            Some(Check::Available(tag)) => if ru {
+                format!("Доступна новая версия {tag}")
+            } else {
+                format!("Update available   {tag}")
+            },
+            Some(Check::Current) => s.about_desc.to_owned(),
+            Some(Check::Unavailable) => if ru { "Не удалось проверить обновления" } else { "Could not check for updates" }.to_owned(),
+            None => if ru { "Проверяем обновления…" } else { "Checking for updates…" }.to_owned(),
+        };
+        let download = if available {
+            if ru { "Скачать обновление ↗" } else { "Download update ↗" }
+        } else { s.about_releases };
+
         // 1. About Header Card (100..194)
         let head_card = D2D_RECT_F {
             left: pad,
@@ -1930,15 +1952,15 @@ impl FlyoutRenderer {
             );
             draw_str(
                 rt,
-                &self.fmt_hint_wrap,
-                s.about_desc,
+                if available { &self.fmt_section } else { &self.fmt_hint_wrap },
+                &message,
                 D2D_RECT_F {
                     left: pad + 12.0,
                     top: 130.0,
                     right: head_card.right - 12.0,
                     bottom: 160.0,
                 },
-                theme.text_secondary,
+                if available { theme.text_primary } else { theme.text_secondary },
             );
         }
 
@@ -1946,7 +1968,7 @@ impl FlyoutRenderer {
         let btn_w = (head_card.right - head_card.left - 24.0 - 8.0) / 2.0;
         for (i, (label, url)) in [
             (s.about_github, GITHUB_URL),
-            (s.about_releases, RELEASES_URL),
+            (download, RELEASES_URL),
         ]
         .iter()
         .enumerate()
@@ -1959,18 +1981,21 @@ impl FlyoutRenderer {
                 bottom: 186.0,
             };
             let idx = push_hit(ui, rc, UiAction::OpenUrl(url));
+            let highlight = available && i == 1;
             let hovered = prev_hover == Some(idx);
             unsafe {
                 draw_rounded_card(
                     rt,
                     rc,
                     6.0,
-                    if hovered {
+                    if highlight {
+                        with_alpha(theme.accent, if hovered { 0.44 } else { 0.26 })
+                    } else if hovered {
                         theme.card_bg_hover
                     } else {
                         theme.pill_bg
                     },
-                    theme.card_border,
+                    if highlight { theme.accent } else { theme.card_border },
                 );
                 draw_str(rt, &self.fmt_small_center, label, rc, theme.text_primary);
             }
@@ -2739,6 +2764,33 @@ fn push_hit(ui: &mut UiState, rect: D2D_RECT_F, action: UiAction) -> usize {
     let idx = ui.hit_regions.len();
     ui.hit_regions.push(HitRegion { rect, action });
     idx
+}
+
+unsafe fn draw_update_ring(rt: &ID2D1HwndRenderTarget, rect: D2D_RECT_F, elapsed: f32) {
+    use windows::Win32::Graphics::Direct2D::{
+        Common::{D2D1_GRADIENT_STOP, D2D_POINT_2F}, D2D1_EXTEND_MODE_CLAMP,
+        D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    };
+    let (dy, dx) = (elapsed * 2.1).sin_cos();
+    let point = |k: f32| D2D_POINT_2F {
+        x: (rect.left + rect.right) * 0.5 + k * dx,
+        y: (rect.top + rect.bottom) * 0.5 + k * dy,
+    };
+    let stop = |position, r, g, b| D2D1_GRADIENT_STOP {
+        position, color: D2D1_COLOR_F { r, g, b, a: 1.0 },
+    };
+    let colors = [stop(0.0, 0.57, 0.31, 0.99), stop(0.44, 0.10, 0.53, 1.0),
+        stop(0.79, 0.14, 0.93, 0.88), stop(1.0, 0.86, 0.98, 1.0)];
+    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: point(-16.0), endPoint: point(16.0),
+    };
+    unsafe {
+        if let Ok(stops) = rt.CreateGradientStopCollection(&colors, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            && let Ok(brush) = rt.CreateLinearGradientBrush(&props, None, &stops)
+        {
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 7.0, radiusY: 7.0 }, &brush, 2.0, None);
+        }
+    }
 }
 
 unsafe fn draw_rounded_card(

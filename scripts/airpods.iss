@@ -1,7 +1,7 @@
 [Setup]
 AppId=AirPodsNativeWin
 AppName=AirPods
-AppVersion=0.4.0
+AppVersion={#AppBuildVersion}
 DefaultDirName={autopf}\AirPodsWin
 UsePreviousAppDir=no
 DisableDirPage=yes
@@ -46,6 +46,7 @@ Filename: "{app}\airpods.exe"; Flags: nowait runasoriginaluser
 [Code]
 var
   ServiceFailed: Boolean;
+  ServiceDetail: String;
 
 function GetCustomSetupExitCode(): Integer;
 begin
@@ -65,11 +66,26 @@ var
   Output: TExecOutput;
   I: Integer;
 begin
+  ServiceDetail := '';
+  Code := -1;
   Result := ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '" -Action ' + Action,
     ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code, Output) and (Code=0);
   for I := 0 to GetArrayLength(Output.StdOut)-1 do Log(Output.StdOut[I]);
   for I := 0 to GetArrayLength(Output.StdErr)-1 do Log(Output.StdErr[I]);
+  if not Result then begin
+    if GetArrayLength(Output.StdErr)>0 then ServiceDetail := Output.StdErr[0];
+    if (Action='Install') and ((Code=20) or (Code=21) or (Code=22)) then begin
+      if Code=22 then
+        ServiceDetail := 'No supported USB Bluetooth adapter detected. Enable Bluetooth and run setup again for Tier 1.'
+      else if Code=20 then
+        ServiceDetail := 'MediaTek 13D3:3563 is not supported by Tier 1 (GitHub #1). The native Bluetooth driver was retained.'
+      else
+        ServiceDetail := 'usbip-win2 was not found. For Tier 1 install vadimgrn.usbip-win2 and run setup again.';
+      SuppressibleMsgBox('AirPods installed in BLE battery mode.' + #13#10 + ServiceDetail, mbInformation, MB_OK, IDOK);
+      Result := True;
+    end;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -77,7 +93,7 @@ begin
   ExtractTemporaryFile('service.ps1');
   Result := '';
   if not ServiceAction(ExpandConstant('{tmp}\service.ps1'),'Prepare') then
-    Result := 'Stop the console proxy with Ctrl+C and check usbip-win2. See setup log.';
+    Result := 'Bluetooth preparation failed. See setup log.' + #13#10 + ServiceDetail;
 end;
 
 procedure CurStepChanged(Step: TSetupStep);
@@ -88,7 +104,7 @@ begin
     if ExpandConstant('{param:VERIFY|0}')='1' then Action := 'Verify';
     ServiceFailed := not ServiceAction(ExpandConstant('{app}\service.ps1'),Action);
     if ServiceFailed then
-      SuppressibleMsgBox('Bluetooth service startup failed. See setup log and ProgramData\AirPodsWin\last-service-error.txt.',mbError,MB_OK,IDOK);
+      SuppressibleMsgBox('Bluetooth service startup failed. See setup log and ProgramData\AirPodsWin\last-service-error.txt.' + #13#10 + ServiceDetail,mbError,MB_OK,IDOK);
   end;
 end;
 

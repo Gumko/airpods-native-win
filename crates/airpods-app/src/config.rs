@@ -105,15 +105,72 @@ impl AppConfig {
         Self::default()
     }
 
-    pub fn save(&self) {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
-        }
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&Self::config_path())
     }
+
+    fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp = path.with_extension(format!("{unique}.tmp"));
+        let json = serde_json::to_vec_pretty(self)?;
+        let mut file = fs::File::create_new(&tmp)?;
+        let result = (|| {
+            file.write_all(&json)?;
+            file.sync_all()?;
+            drop(file);
+            match fs::read(path) {
+                Ok(old) if serde_json::from_slice::<Self>(&old).is_err() => {
+                    let mut backup =
+                        fs::File::create_new(path.with_extension(format!("{unique}.corrupt")))?;
+                    backup.write_all(&old)?;
+                    backup.sync_all()?;
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+}
+
+#[test]
+fn config_replaces_valid_json_preserves_corruption_and_reports_write_failure() {
+    let dir = std::env::temp_dir().join(format!("airpods-save-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.json");
+    fs::write(&path, b"{bad").unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.save_to(&path).unwrap();
+    cfg.low_battery_notify = !cfg.low_battery_notify;
+    cfg.save_to(&path).unwrap();
+    let loaded: AppConfig = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(loaded.low_battery_notify, cfg.low_battery_notify);
+    assert!(cfg.save_to(&path.join("bad")).is_err());
+    let backup = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "corrupt"))
+        .unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), b"{bad");
+    fs::remove_file(backup).unwrap();
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
 
 pub fn is_autostart_enabled() -> bool {

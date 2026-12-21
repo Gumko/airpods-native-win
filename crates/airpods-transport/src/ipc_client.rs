@@ -267,6 +267,7 @@ fn ipc_client_loop(
                     }
                     match serde_json::from_str::<ServiceToClient>(trimmed) {
                         Ok(ServiceToClient::Status {
+                            container,
                             ble_proximity,
                             le_scan_enabled,
                             last_disconnect_reason,
@@ -276,6 +277,9 @@ fn ipc_client_loop(
                             last_error,
                             ..
                         }) => {
+                            if let Ok(mut target) = crate::pnp::SERVICE_CONTAINER.lock() {
+                                *target = container;
+                            }
                             let prev = aap_connected.swap(conn, Ordering::Relaxed);
                             if prev != conn {
                                 log(format!(

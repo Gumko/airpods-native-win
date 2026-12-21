@@ -42,7 +42,7 @@ impl AudioRecovery {
 
     pub fn fast_poll(&self) -> bool {
         !self.manual_disconnect
-            && (self.probe_at.is_some()
+            && ((self.probe_at.is_some() && self.failures < 3)
                 || self.waiting_for_unplug
                 || self.attempts.as_ref().is_some_and(|p| !p.background))
     }
@@ -209,9 +209,9 @@ impl AudioRecovery {
             return false;
         }
         if let Err(reconnectable) = result {
-            self.failures += 1;
+            self.failures = self.failures.saturating_add(1);
             self.repairable = if reconnectable {
-                self.repairable + 1
+                self.repairable.saturating_add(1)
             } else {
                 0
             };
@@ -219,6 +219,7 @@ impl AudioRecovery {
                 self.probe_at = Some(now + Duration::from_millis(900));
             } else {
                 self.attempts = None;
+                self.probe_at = Some(now + Duration::from_secs(30));
             }
             return false;
         }

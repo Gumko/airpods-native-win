@@ -30,9 +30,9 @@ const ID_OK: usize = IDOK.0 as usize;
 const ID_CANCEL: usize = IDCANCEL.0 as usize;
 
 struct DialogState {
+    lang: Language,
     edit_hwnd: HWND,
     done: bool,
-    accepted: bool,
     result_text: Option<String>,
 }
 
@@ -243,9 +243,9 @@ pub fn show_rename_dialog(
     }
 
     let mut state = Box::new(DialogState {
+        lang,
         edit_hwnd,
         done: false,
-        accepted: false,
         result_text: None,
     });
     let state_ptr: *mut DialogState = &mut *state;
@@ -273,21 +273,7 @@ pub fn show_rename_dialog(
         }
     }
 
-    if state.accepted {
-        state.result_text.take().and_then(|s| {
-            let trimmed = s.trim();
-            if !trimmed.is_empty()
-                && trimmed.len() <= 60
-                && !trimmed.chars().any(char::is_control)
-            {
-                Some(trimmed.to_string())
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    }
+    state.result_text
 }
 
 extern "system" fn rename_wnd_proc(
@@ -308,18 +294,39 @@ extern "system" fn rename_wnd_proc(
             if id == ID_OK {
                 unsafe {
                     let len = GetWindowTextLengthW(state.edit_hwnd);
-                    if len > 0 {
-                        let mut buf = vec![0u16; (len + 1) as usize];
-                        let got = GetWindowTextW(state.edit_hwnd, &mut buf);
-                        state.result_text =
-                            Some(String::from_utf16_lossy(&buf[..got as usize]));
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = GetWindowTextW(state.edit_hwnd, &mut buf);
+                    let text = String::from_utf16_lossy(&buf[..got as usize]);
+                    let name = text.trim();
+                    if name.is_empty() || name.len() > 60 || name.chars().any(char::is_control) {
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            MB_ICONWARNING, MessageBoxW,
+                        };
+                        let message = match state.lang {
+                            Language::Ru => format!(
+                                "Введите имя без управляющих символов. Допустимо от 1 до 60 байт UTF-8. Сейчас {}.",
+                                name.len()
+                            ),
+                            Language::En => format!(
+                                "Enter a name without control characters. Use 1 to 60 UTF-8 bytes. Current length is {}.",
+                                name.len()
+                            ),
+                        };
+                        let edit = state.edit_hwnd;
+                        let _ = MessageBoxW(
+                            hwnd,
+                            &windows::core::HSTRING::from(message),
+                            w!("AirPods"),
+                            MB_ICONWARNING,
+                        );
+                        let _ = SetFocus(edit);
+                        return LRESULT(0);
                     }
+                    state.result_text = Some(name.to_string());
                 }
-                state.accepted = true;
                 state.done = true;
                 return LRESULT(0);
             } else if id == ID_CANCEL {
-                state.accepted = false;
                 state.done = true;
                 return LRESULT(0);
             }

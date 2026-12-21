@@ -8,6 +8,8 @@ pub const AAP_IPC_PIPE_NAME: &str = r"\\.\pipe\airpods-aap-v1";
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServiceToClient {
     Status {
+        #[serde(default)]
+        container: Option<[u8; 16]>,
         /// Older proxies forward AAP only. Do not start active discovery for them.
         #[serde(default)]
         ble_proximity: bool,

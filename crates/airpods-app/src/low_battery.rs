@@ -19,6 +19,7 @@ enum AlertStage {
 /// and never spams until the component is charged or recovers above the hysteresis threshold.
 #[derive(Debug, Default)]
 pub struct LowBatteryNotifier {
+    container: Option<[u8; 16]>,
     left: AlertStage,
     right: AlertStage,
     case: AlertStage,
@@ -38,6 +39,10 @@ impl LowBatteryNotifier {
     /// Evaluates the latest snapshot and returns `Some((title, body))` when one or more
     /// live, non-charging components cross a new low-battery threshold.
     pub fn evaluate(&mut self, snap: &AirPodsSnapshot, lang: Language) -> Option<(String, String)> {
+        if self.container != snap.container {
+            self.reset();
+            self.container = snap.container;
+        }
         if !snap.is_actively_linked() {
             return None;
         }
@@ -50,6 +55,9 @@ impl LowBatteryNotifier {
                          cached: bool,
                          charging: bool,
                          label: &str| {
+            if cached {
+                return;
+            }
             let Some(pct) = level.as_percent() else {
                 return;
             };
@@ -59,9 +67,6 @@ impl LowBatteryNotifier {
             }
             if pct >= CRIT_RESET_THRESHOLD && *stage == AlertStage::Crit10 {
                 *stage = AlertStage::Warn20;
-            }
-            if cached {
-                return;
             }
             if pct <= CRIT_THRESHOLD && *stage != AlertStage::Crit10 {
                 *stage = AlertStage::Crit10;

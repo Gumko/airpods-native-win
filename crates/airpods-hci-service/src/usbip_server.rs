@@ -1045,6 +1045,7 @@ fn run_in_pipe_reader(
             }
             // Observe advertisements already requested by Windows. Never consume or
             // synthesize controller events, or take ownership of Windows' scan state.
+            crate::scm::observe_event(slice);
             trace_hci_event(slice);
             crate::ble_reports::visit_proximity(slice, |rssi, tlv| {
                 static LAST_BLE_LOG_MS: AtomicU64 = AtomicU64::new(0);
@@ -1248,6 +1249,7 @@ fn publish_mitm_status_throttled(mitm: &Arc<Mutex<L2capMitm>>, ipc: &IpcServer, 
 
     if let Ok(m) = mitm.lock() {
         ipc.broadcast_status(ServiceToClient::Status {
+            container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
             ble_proximity: true,
             le_scan_enabled: m.le_scan_enabled(),
             last_disconnect_reason: m.last_disconnect_reason(),

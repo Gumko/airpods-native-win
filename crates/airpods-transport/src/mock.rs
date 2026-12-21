@@ -12,6 +12,7 @@ pub struct MockTransport {
 impl MockTransport {
     pub fn demo_airpods_5() -> Self {
         let snap = AirPodsSnapshot {
+            container: None,
             device_name: "AirPods 5 (Demo)".to_string(),
             model: AirPodsModel::AirPods5Wireless,
             left: PodBattery {
@@ -28,6 +29,7 @@ impl MockTransport {
             },
             case_level: BatteryLevel::Percent(64),
             last_exact_case: None,
+            last_wear_signal_at: None,
             last_case_signal_at: None,
             case_charging: true,
             case_level_cached: false,
