@@ -66,7 +66,8 @@ if (!$service) {
 }
 $service = Get-Service -Name $name
 try {
-    Invoke-ScChecked config $name start= delayed-auto
+    # Delayed start leaves the widget in BLE mode and interrupts audio after login.
+    Invoke-ScChecked config $name start= auto
     Invoke-ScChecked failure $name reset= 600 actions= restart/4000/restart/12000/run/4000 command= ('\"' + $exe + '\" --restore-bluetooth')
     Invoke-ScChecked failureflag $name 0
     Start-Service -Name $name -ErrorAction Stop

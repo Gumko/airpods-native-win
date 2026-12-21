@@ -4,6 +4,7 @@
 The widget checks GitHub Releases once at launch. When a newer stable version is available, a moving outline highlights the information button. Open it to see the version and follow the download link. Installation stays manual. The widget still works offline.
 
 ### Audio and Studio
+- The Bluetooth service now starts automatically at boot to avoid a long BLE-only period and a late audio interruption after sign-in.
 - Mute now clears queued voice samples and stays in sync when HD Mic is switched off and back on.
 - Motion sensor discovery no longer consumes microphone packets. Stereo recovery runs outside the tracking loop.
 - Temporary audio failures trigger a later retry. The app uses the Windows device container to match renamed AirPods when available.
