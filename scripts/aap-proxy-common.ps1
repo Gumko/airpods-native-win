@@ -1,8 +1,48 @@
 # Older service builds have no process guard and detach unrelated USB/IP devices.
-function Assert-AirPodsProxyStopped {
-    if (Get-Process -Name 'airpods-hci-service' -ErrorAction SilentlyContinue) {
-        throw 'AirPods proxy is already running. Stop it with Ctrl+C in its own console first.'
+function Get-AirPodsHciProcessKind([string]$CommandLine) {
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return 'unknown' }
+    if ($CommandLine -match '(^|[\s"])--run-console([\s"]|$)') { return 'console' }
+    if ($CommandLine -match '(^|[\s"])--service([\s"]|$)') { return 'service' }
+    return 'unknown'
+}
+
+function Get-AirPodsHciProcesses {
+    @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'airpods-hci-service.exe'" -ErrorAction SilentlyContinue)
+}
+
+function Get-AirPodsHciServicePid {
+    $svc = Get-CimInstance -ClassName Win32_Service -Filter "Name = 'AirPodsHci'" -ErrorAction SilentlyContinue
+    if ($svc -and $svc.ProcessId) { return [int]$svc.ProcessId }
+    return 0
+}
+
+function Get-AirPodsHciStopHint {
+    $procs = @(Get-AirPodsHciProcesses)
+    if ($procs.Count -eq 0) {
+        if (Get-Process -Name 'airpods-hci-service' -ErrorAction SilentlyContinue) {
+            return 'airpods-hci-service.exe is still running. Close it, then retry.'
+        }
+        return $null
     }
+    $servicePid = Get-AirPodsHciServicePid
+    $kinds = @(
+        $procs | ForEach-Object {
+            if ($servicePid -and $_.ProcessId -eq $servicePid) { 'service' }
+            else { Get-AirPodsHciProcessKind $_.CommandLine }
+        } | Select-Object -Unique
+    )
+    if ($kinds -contains 'console') {
+        return 'The AirPods console proxy is still running. Press Ctrl+C in that console, then retry.'
+    }
+    if ($kinds -contains 'service') {
+        return 'The AirPods Bluetooth service is still running. Stop the AirPodsHci service, then retry.'
+    }
+    return 'airpods-hci-service.exe is still running. Close it, then retry.'
+}
+
+function Assert-AirPodsProxyStopped {
+    $hint = Get-AirPodsHciStopHint
+    if ($hint) { throw $hint }
 }
 
 function Find-AirPodsProxyBinary {

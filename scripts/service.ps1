@@ -15,12 +15,16 @@ function Invoke-ScChecked {
     & $sc @args
     if ($LASTEXITCODE) {throw "sc.exe $args failed ($LASTEXITCODE)"}
 }
+$common = Join-Path $PSScriptRoot 'aap-proxy-common.ps1'
+if (!(Test-Path -LiteralPath $common -PathType Leaf)) { throw 'Missing aap-proxy-common.ps1 next to service.ps1.' }
+. $common
 function Wait-ProxyExit {
-    for ($i=0; $i -lt 30; $i++) {
-        if (!(Get-Process -Name airpods-hci-service -ErrorAction SilentlyContinue)) { return }
+    for ($i=0; $i -lt 150; $i++) {
+        if (!(Get-AirPodsHciStopHint)) { return }
         Start-Sleep -Milliseconds 100
     }
-    throw 'Console proxy still active. Press Ctrl+C in the proxy console, then retry.'
+    $hint = Get-AirPodsHciStopHint
+    if ($hint) { throw $hint }
 }
 function Restore-NativeBluetooth {
     & $exe --restore-bluetooth

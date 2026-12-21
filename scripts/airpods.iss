@@ -29,6 +29,7 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Source: "..\target\next\release\airpods.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\next\release\airpods-hci-service.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "service.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "aap-proxy-common.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\crates\airpods-app\assets\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -91,6 +92,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   ExtractTemporaryFile('service.ps1');
+  ExtractTemporaryFile('aap-proxy-common.ps1');
   Result := '';
   if not ServiceAction(ExpandConstant('{tmp}\service.ps1'),'Prepare') then
     Result := 'Bluetooth preparation failed. See setup log.' + #13#10 + ServiceDetail;
