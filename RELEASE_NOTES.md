@@ -1,9 +1,8 @@
-# AirPods Native for Windows v0.4.3
+# AirPods Native for Windows v0.4.4
 
-### Installation
-- Setup no longer treats every Bluetooth preparation failure as a running console proxy.
-- If `airpods-hci-service.exe` is still active, setup now distinguishes the `AirPodsHci` Windows service from a `--run-console` proxy and shows that specific reason.
-- Preparation failures keep the actual PowerShell error in the setup dialog and log.
+### Taskbar
+- The taskbar widget now sizes itself to the visible Windows 11 taskbar frame. On a tablet-optimized taskbar this keeps the widget fully visible when the bar collapses, even if `Shell_TrayWnd` still reports the expanded height.
+- Collapsed tablet taskbars use a smaller vertical inset so the two-line battery label stays inside the bar.
 
 ### Bluetooth
 - On MediaTek USB 13D3:3563, setup still keeps the native driver and uses BLE battery mode due to [issue #1](https://github.com/Gumko/airpods-native-win/issues/1). Full Tier 1 support on this radio remains unresolved. Do not force WinUSB manually.

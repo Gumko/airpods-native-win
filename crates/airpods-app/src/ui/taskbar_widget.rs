@@ -34,7 +34,11 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     ReleaseDC, SelectObject,
 };
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -47,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, PCWSTR, VARIANT, w};
 
 const WIDGET_GAP_DIP: f32 = 4.0;
 const WIDGET_DETAILED_WIDTH_DIP: f32 = 136.0;
@@ -302,7 +306,7 @@ impl TaskbarWidget {
 
         // Explorer moves its taskbar into a higher window band while Start is
         // open. A top-level overlay cannot follow it, even with HWND_TOPMOST.
-        let attempted_tray = locate_taskbar().map(|(tray, ..)| tray);
+        let attempted_tray = locate_taskbar().map(|bar| bar.hwnd);
         let mut parent = attempted_tray;
         let create_window = |parent: Option<HWND>| unsafe {
             let child = parent.is_some();
@@ -389,8 +393,8 @@ impl TaskbarWidget {
         own_windows: &[HWND],
     ) -> (bool, bool) {
         let located = locate_taskbar();
-        let fs_active = if let Some((.., mon_rc)) = located {
-            is_fullscreen_active(own_windows, mon_rc)
+        let fs_active = if let Some(bar) = located.as_ref() {
+            is_fullscreen_active(own_windows, bar.monitor)
         } else {
             false
         };
@@ -402,12 +406,17 @@ impl TaskbarWidget {
             return (was_vis, fs_active);
         }
 
-        let Some((shell_tray, notify_rc, tb_rc, mon_rc)) = located else {
+        let Some(bar) = located else {
             let was_vis = self.visible;
             self.docked = false;
             self.hide();
             return (was_vis, fs_active);
         };
+        let shell_tray = bar.hwnd;
+        let notify_rc = bar.notify;
+        let window_rc = bar.window;
+        let tb_rc = bar.visible;
+        let mon_rc = bar.monitor;
 
         // Recreate once for each new Explorer instance, including login
         // when the app can start before Shell_TrayWnd exists.
@@ -434,9 +443,15 @@ impl TaskbarWidget {
         let dpi = window_dpi(shell_tray);
         let scale = dpi as f32 / 96.0;
         let w_px = (self.desired_width_dip * scale).round() as i32;
-        let tb_h = (tb_rc.bottom - tb_rc.top).max(24);
-        let pad_v = (8.0 * scale).round() as i32;
-        let h_px = (tb_h - pad_v).clamp(24, tb_h);
+        let tb_h = (tb_rc.bottom - tb_rc.top).max(16);
+        // Collapsed tablet taskbars are about half the desktop height, so the
+        // usual 8 DIP inset would leave too little room for the two-line label.
+        let pad_v = if tb_h <= (36.0 * scale).round() as i32 {
+            (2.0 * scale).round() as i32
+        } else {
+            (8.0 * scale).round() as i32
+        };
+        let h_px = (tb_h - pad_v).clamp(16, tb_h);
         let gap_px = (WIDGET_GAP_DIP * scale).round() as i32;
         let manual_offset_px = (slot_offset_dip as f32 * scale).round() as i32;
 
@@ -474,12 +489,12 @@ impl TaskbarWidget {
                         insertion_point(self.hwnd, shell_tray)
                     },
                     if self.parent.is_some() {
-                        x - tb_rc.left
+                        x - window_rc.left
                     } else {
                         x
                     },
                     if self.parent.is_some() {
-                        y - tb_rc.top
+                        y - window_rc.top
                     } else {
                         y
                     },
@@ -1276,16 +1291,25 @@ fn tray_bounds_ready(bar: RECT, tray: RECT) -> bool {
         && tray.bottom > bar.top
 }
 
-fn locate_taskbar() -> Option<(HWND, RECT, RECT, RECT)> {
+#[derive(Clone, Copy)]
+struct TaskbarLocation {
+    hwnd: HWND,
+    notify: RECT,
+    window: RECT,
+    visible: RECT,
+    monitor: RECT,
+}
+
+fn locate_taskbar() -> Option<TaskbarLocation> {
     unsafe {
         let shell_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
         let notify = FindWindowExW(shell_tray, None, w!("TrayNotifyWnd"), PCWSTR::null()).ok()?;
 
-        let mut tb_rc = RECT::default();
+        let mut window_rc = RECT::default();
         let mut notify_rc = RECT::default();
-        GetWindowRect(shell_tray, &mut tb_rc).ok()?;
+        GetWindowRect(shell_tray, &mut window_rc).ok()?;
         GetWindowRect(notify, &mut notify_rc).ok()?;
-        if !tray_bounds_ready(tb_rc, notify_rc) {
+        if !tray_bounds_ready(window_rc, notify_rc) {
             return None;
         }
 
@@ -1298,7 +1322,52 @@ fn locate_taskbar() -> Option<(HWND, RECT, RECT, RECT)> {
             return None;
         }
 
-        Some((shell_tray, notify_rc, tb_rc, mi.rcMonitor))
+        Some(TaskbarLocation {
+            hwnd: shell_tray,
+            notify: notify_rc,
+            window: window_rc,
+            visible: visible_taskbar_rect(shell_tray, window_rc, mi.rcMonitor),
+            monitor: mi.rcMonitor,
+        })
+    }
+}
+
+/// Tablet-optimized taskbars can collapse without shrinking `Shell_TrayWnd`.
+/// `TaskbarFrame` is the XAML surface that actually changes height.
+fn visible_taskbar_rect(shell_tray: HWND, window_rc: RECT, mon_rc: RECT) -> RECT {
+    let Some(frame) = taskbar_frame_rect(shell_tray) else {
+        return window_rc;
+    };
+    clip_visible_taskbar_rect(window_rc, frame, mon_rc).unwrap_or(window_rc)
+}
+
+fn clip_visible_taskbar_rect(window_rc: RECT, frame: RECT, mon_rc: RECT) -> Option<RECT> {
+    let clipped = RECT {
+        left: frame.left.max(window_rc.left).max(mon_rc.left),
+        top: frame.top.max(window_rc.top).max(mon_rc.top),
+        right: frame.right.min(window_rc.right).min(mon_rc.right),
+        bottom: frame.bottom.min(window_rc.bottom).min(mon_rc.bottom),
+    };
+    let width = clipped.right - clipped.left;
+    let height = clipped.bottom - clipped.top;
+    if width >= 80 && height >= 16 {
+        Some(clipped)
+    } else {
+        None
+    }
+}
+
+fn taskbar_frame_rect(shell_tray: HWND) -> Option<RECT> {
+    unsafe {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let root = automation.ElementFromHandle(shell_tray).ok()?;
+        let condition = automation
+            .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("TaskbarFrame"))
+            .ok()?;
+        let frame = root.FindFirst(TreeScope_Descendants, &condition).ok()?;
+        let rc = frame.CurrentBoundingRectangle().ok()?;
+        (rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
     }
 }
 
@@ -1432,6 +1501,33 @@ mod tests {
         assert!(tray_bounds_ready(bar, tray));
         let secondary = RECT { left: -2560, right: 0, ..bar };
         assert!(tray_bounds_ready(secondary, RECT { left: -300, ..secondary }));
+    }
+
+    #[test]
+    fn collapsed_tablet_taskbar_uses_visible_frame_inside_stale_window() {
+        let window = RECT {
+            left: 0,
+            top: 1344,
+            right: 2560,
+            bottom: 1440,
+        };
+        let frame = RECT {
+            left: 0,
+            top: 1400,
+            right: 2560,
+            bottom: 1440,
+        };
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let visible = clip_visible_taskbar_rect(window, frame, monitor).expect("visible frame");
+        assert_eq!(visible.top, 1400);
+        assert_eq!(visible.bottom, 1440);
+        assert_eq!(visible.bottom - visible.top, 40);
+        assert!(clip_visible_taskbar_rect(window, RECT::default(), monitor).is_none());
     }
 
     fn linked_in_case_snap() -> AirPodsSnapshot {

@@ -43,7 +43,7 @@ fn begin_check(force: bool) {
     if std::env::args().any(|a| a == "--demo") && std::env::args().any(|a| a == "--preview-update")
     {
         if let Ok(mut guard) = CHECK.lock() {
-            *guard = Some(Check::Available("v0.4.4".into()));
+            *guard = Some(Check::Available("v0.4.5".into()));
         }
         return;
     }
