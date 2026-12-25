@@ -444,6 +444,12 @@ impl L2capMitm {
                     if psm == AVDTP_PSM && self.avdtp_sig_remote.is_none() {
                         self.avdtp_pending_sig = Some((id, scid));
                     }
+                } else if code == L2CAP_DISCONN_REQ && clen >= 4 {
+                    let dcid = u16::from_le_bytes([pdu[off + 4], pdu[off + 5]]);
+                    if self.avdtp_sig_remote == Some(dcid) {
+                        self.avdtp_sig_remote = None;
+                        self.avdtp_pending_sig = None;
+                    }
                 }
                 off += 4 + clen;
             }
@@ -930,6 +936,10 @@ impl L2capMitm {
                 let dcid = u16::from_le_bytes([data[0], data[1]]);
                 let scid = u16::from_le_bytes([data[2], data[3]]);
                 if dcid != LOCAL_AAP_CID {
+                    if self.avdtp_sig_remote == Some(dcid) || self.avdtp_sig_remote == Some(scid) {
+                        self.avdtp_sig_remote = None;
+                        self.avdtp_pending_sig = None;
+                    }
                     return false;
                 }
                 let mut rsp = Vec::with_capacity(8);
@@ -946,10 +956,18 @@ impl L2capMitm {
                 true
             }
             L2CAP_DISCONN_RSP if data.len() >= 4 => {
+                let dcid = u16::from_le_bytes([data[0], data[1]]);
                 let scid = u16::from_le_bytes([data[2], data[3]]);
                 // disconnect_aap_cleanly already moved to Idle. A delayed
                 // response must not close a new session on the same ACL.
-                scid == LOCAL_AAP_CID
+                if scid != LOCAL_AAP_CID {
+                    if self.avdtp_sig_remote == Some(dcid) || self.avdtp_sig_remote == Some(scid) {
+                        self.avdtp_sig_remote = None;
+                        self.avdtp_pending_sig = None;
+                    }
+                    return false;
+                }
+                true
             }
             _ => false,
         }
@@ -1776,6 +1794,16 @@ mod tests {
         let aac_cfg = make_acl_rx(0x0002, 0x0055, &[0x10, 0x03, 0x04, 0x04, 0x07, 0x08, 0x00, 0x02, 0x80, 0x01, 0x8C, 0x83, 0xE8, 0x00]);
         m.begin_windows_tx(&aac_cfg);
 
+        // Disconnect first AVDTP signaling channel and open a new one after A2DP reset.
+        let disc = make_acl_rx(0x0002, L2CAP_SIGNALING_CID, &[0x06, 0x12, 0x04, 0x00, 0x55, 0x00, 0x41, 0x00]);
+        m.begin_windows_tx(&disc);
+        let sig_req2 = make_acl_rx(0x0002, L2CAP_SIGNALING_CID, &[0x02, 0x13, 0x04, 0x00, 0x19, 0x00, 0x42, 0x00]);
+        m.begin_windows_tx(&sig_req2);
+        let sig_rsp2 = make_acl_rx(0x0002, L2CAP_SIGNALING_CID, &[0x03, 0x13, 0x08, 0x00, 0x66, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(m.on_acl_rx(&sig_rsp2), MitmAclRxAction::Forward);
+        let sbc_cfg2 = make_acl_rx(0x0002, 0x0066, &[0x20, 0x03, 0x04, 0x04, 0x07, 0x06, 0x00, 0x00, 0x21, 0x15, 0x02, 0x35]);
+        m.begin_windows_tx(&sbc_cfg2);
+
         // HCI Synchronous Connection Complete (0x2C) for target BD_ADDR
         let sco = [
             HCI_EVT_SYNC_CONN_COMPLETE, 17, 0x00, 0x09, 0x00,
@@ -1790,6 +1818,7 @@ mod tests {
             vec![
                 "A2DP AVDTP SET_CONFIGURATION: SBC bitpool=2..35",
                 "A2DP AVDTP SET_CONFIGURATION: AAC bitrate=256000 vbr=true",
+                "A2DP AVDTP SET_CONFIGURATION: SBC bitpool=2..53",
                 "HCI SCO 0x2C status=0x00 link_type=2 air_mode=3",
             ]
         );

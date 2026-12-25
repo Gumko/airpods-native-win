@@ -11,12 +11,13 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DI_QUIETINSTALL, DIGCF_ALLCLASSES, DIGCF_PRESENT,
     DIIDFLAG_INSTALLNULLDRIVER, DIINSTALLDEVICE_FLAGS, DiInstallDevice, SP_DEVINFO_DATA,
     SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W, SPDIT_CLASSDRIVER,
-    SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SPDRP_SERVICE,
-    SetupDiBuildDriverInfoList, SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList,
-    SetupDiDestroyDriverInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDriverInfoW,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW, SetupDiGetDeviceInstanceIdW,
-    SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW, SetupDiGetDriverInfoDetailW,
-    SetupDiOpenDeviceInfoW, SetupDiSetDeviceInstallParamsW,
+    SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SPDRP_SECURITY, SPDRP_SECURITY_SDS,
+    SPDRP_SERVICE, SetupDiBuildDriverInfoList, SetupDiCreateDeviceInfoList,
+    SetupDiDestroyDeviceInfoList, SetupDiDestroyDriverInfoList, SetupDiEnumDeviceInfo,
+    SetupDiEnumDriverInfoW, SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW,
+    SetupDiGetDriverInfoDetailW, SetupDiOpenDeviceInfoW, SetupDiSetDeviceInstallParamsW,
+    SetupDiSetDeviceRegistryPropertyW,
 };
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_DriverProvider, DEVPKEY_Device_Parent, DEVPROPTYPE,
@@ -449,12 +450,77 @@ fn finish_driver_install(instance_id: &str, need_reboot: bool) -> Result<bool, S
         return Ok(false);
     }
     // Restart the adapter ourselves so Windows does not keep a reboot prompt
-    // after every boot-time WinUSB / USB hub driver switch.
-    checked_output(
-        Path::new("pnputil.exe"),
-        &["/restart-device", instance_id],
-    )?;
+    // after every boot-time WinUSB / USB hub driver switch. On Windows 11 26H2
+    // `pnputil /restart-device` can return exit code 50 (ERROR_NOT_SUPPORTED),
+    // so fall back to disable + enable.
+    let pnputil = Path::new("pnputil.exe");
+    if let Err(err) = checked_output(pnputil, &["/restart-device", instance_id]) {
+        eprintln!("[watchdog] pnputil /restart-device failed ({err}), trying disable/enable");
+        checked_output(pnputil, &["/disable-device", instance_id])?;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        checked_output(pnputil, &["/enable-device", instance_id])?;
+    }
     Ok(true)
+}
+
+/// Removes any restrictive `Security` DACL left behind by inbox `winusb.inf`'s
+/// `[VMREDIR.HW.AddReg]` (`D:P(A;;GA;;;BA)(A;;GA;;;SY)`), which otherwise locks
+/// non-admin users out of Bluetooth (`ERROR_ACCESS_DENIED` / `Radio.State=Disabled`
+/// / `0x8007006E`) even after switching back to `BTHUSB`.
+fn clear_device_security_property(instance_id: &str) -> bool {
+    unsafe {
+        let Ok(dev_info) = SetupDiCreateDeviceInfoList(None, None) else {
+            return false;
+        };
+        let cleared = (|| -> bool {
+            let inst_w: Vec<u16> = instance_id
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut dev_data = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiOpenDeviceInfoW(
+                dev_info,
+                PCWSTR(inst_w.as_ptr()),
+                None,
+                0,
+                Some(&mut dev_data),
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let mut had_security = false;
+            for prop in [SPDRP_SECURITY, SPDRP_SECURITY_SDS] {
+                let mut reg_type = 0u32;
+                let mut required = 0u32;
+                let _ = SetupDiGetDeviceRegistryPropertyW(
+                    dev_info,
+                    &dev_data,
+                    prop,
+                    Some(&mut reg_type),
+                    None,
+                    Some(&mut required),
+                );
+                if required > 0 {
+                    had_security = true;
+                    if let Err(e) =
+                        SetupDiSetDeviceRegistryPropertyW(dev_info, &mut dev_data, prop, None)
+                    {
+                        eprintln!(
+                            "[watchdog] Failed to clear device security property {:?}: {e}",
+                            prop.0
+                        );
+                    }
+                }
+            }
+            had_security
+        })();
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+        cleared
+    }
 }
 
 /// Turns the Bluetooth radio back on after a failed takeover or driver restore.
@@ -714,7 +780,19 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
     }
     if current.current_service.eq_ignore_ascii_case("BTHUSB") {
         clear_watchdog_strikes();
-        let _ = ensure_bluetooth_radio_on();
+        if clear_device_security_property(&current.instance_id) {
+            eprintln!(
+                "[watchdog] Cleared lingering VMREDIR Security DACL on {}; recreating devnode",
+                current.instance_id
+            );
+            let pnputil = Path::new("pnputil.exe");
+            let _ = checked_output(pnputil, &["/remove-device", &current.instance_id]);
+            let _ = checked_output(pnputil, &["/scan-devices"]);
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
+        if let Err(e) = ensure_bluetooth_radio_on() {
+            eprintln!("[watchdog] Radio restore warning: {e}");
+        }
         return Ok(format!(
             "Bluetooth adapter is already on native driver ({} / {}); no PnP change needed",
             current.friendly_name, current.current_inf
@@ -723,20 +801,29 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
 
     detach_usbip_all();
     let instance_id = &backup.instance_id;
+    let cleared_dacl = clear_device_security_property(instance_id);
     if !current.current_service.is_empty() {
         if let Err(e) = set_null_driver(instance_id) {
             eprintln!("[watchdog] Failed to clear WinUSB class: {e}");
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    let cleared_dacl = clear_device_security_property(instance_id) || cleared_dacl;
 
-    match install_best_pnp_driver(instance_id) {
-        Ok(_) => {}
-        Err(e) => {
-            eprintln!("[watchdog] {e}, trying PnPUtil.");
-            let pnputil = Path::new("pnputil.exe");
-            checked_output(pnputil, &["/remove-device", instance_id])?;
-            checked_output(pnputil, &["/scan-devices"])?;
+    if cleared_dacl {
+        // Recreate the live kernel DEVICE_OBJECT so it drops VMREDIR's BA/SY-only DACL.
+        let pnputil = Path::new("pnputil.exe");
+        let _ = checked_output(pnputil, &["/remove-device", instance_id]);
+        let _ = checked_output(pnputil, &["/scan-devices"]);
+    } else {
+        match install_best_pnp_driver(instance_id) {
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[watchdog] {e}, trying PnPUtil.");
+                let pnputil = Path::new("pnputil.exe");
+                checked_output(pnputil, &["/remove-device", instance_id])?;
+                checked_output(pnputil, &["/scan-devices"])?;
+            }
         }
     }
 
@@ -746,7 +833,9 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
             && adapter.current_service.eq_ignore_ascii_case("BTHUSB")
         {
             clear_watchdog_strikes();
-            let _ = ensure_bluetooth_radio_on();
+            if let Err(e) = ensure_bluetooth_radio_on() {
+                eprintln!("[watchdog] Radio restore warning: {e}");
+            }
             return Ok(format!(
                 "Restored native Bluetooth driver for {} ({})",
                 adapter.friendly_name, adapter.current_inf
@@ -877,6 +966,20 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
         ));
     }
 
+    // 0. Preflight BEFORE clearing the Bluetooth class so we never touch a working adapter
+    //    when inbox `winusb.inf` does not expose `USB\MS_COMP_VMREDIR` / `WINUSB`.
+    let nodes = probe_inbox_winusb_driver_nodes(adapter)?;
+    let has_target = nodes.iter().any(|entry| {
+        let up = entry.to_ascii_uppercase();
+        up.starts_with("USB\\MS_COMP_VMREDIR ") || up.starts_with("USB\\MS_COMP_WINUSB ")
+    });
+    if !has_target {
+        return Err(
+            "Inbox C:\\Windows\\INF\\winusb.inf did not expose USB\\MS_COMP_VMREDIR or WINUSB"
+                .into(),
+        );
+    }
+
     // 1. Gracefully disconnect AirPods A2DP audio so AudioSrv / Keep-Alive release BTHENUM handles
     //    before switching BTHUSB -> WinUSB (prevents PNP_VetoOutstandingOpen / reboot prompt!).
     let _ = airpods_audio::connect_or_disconnect_airpods_audio(false);
@@ -892,8 +995,9 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
     }
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    // 4. Now that the devnode has no Setup Class, build `dev_data`'s OWN SPDIT_CLASSDRIVER list
-    //    from Microsoft's inbox `C:\Windows\INF\winusb.inf` and install `USB\MS_COMP_VMREDIR`.
+    // 4. Enumerate Microsoft's inbox `C:\Windows\INF\winusb.inf` at the device-info-set level
+    //    (`None`, matching `probe_inbox_winusb_driver_nodes`) so Class_E0 adapters without an
+    //    MS OS compatible ID still expose `USB\MS_COMP_VMREDIR`, then install onto `&dev_data`.
     let install_result = unsafe {
         let dev_info = SetupDiCreateDeviceInfoList(None, None)
             .map_err(|e| format!("SetupDiCreateDeviceInfoList(None) failed: {e}"))?;
@@ -924,20 +1028,23 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
 
             let mut params = SP_DEVINSTALL_PARAMS_W {
                 cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
-                Flags: DI_ENUMSINGLEINF | DI_QUIETINSTALL,
-                FlagsEx: DI_FLAGSEX_ALLOWEXCLUDEDDRVS,
                 ..Default::default()
             };
+            SetupDiGetDeviceInstallParamsW(dev_info, None, &mut params)
+                .map_err(|e| format!("SetupDiGetDeviceInstallParamsW(set) failed: {e}"))?;
+            params.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
+            params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
             let inf_path = r"C:\Windows\INF\winusb.inf";
             let inf_w: Vec<u16> = inf_path.encode_utf16().collect();
+            params.DriverPath.fill(0);
             let copy_len = inf_w.len().min(params.DriverPath.len() - 1);
             params.DriverPath[..copy_len].copy_from_slice(&inf_w[..copy_len]);
 
-            SetupDiSetDeviceInstallParamsW(dev_info, Some(&dev_data), &params)
-                .map_err(|e| format!("SetupDiSetDeviceInstallParamsW(dev) failed: {e}"))?;
+            SetupDiSetDeviceInstallParamsW(dev_info, None, &params)
+                .map_err(|e| format!("SetupDiSetDeviceInstallParamsW(set) failed: {e}"))?;
 
-            SetupDiBuildDriverInfoList(dev_info, Some(&mut dev_data), SPDIT_CLASSDRIVER)
-                .map_err(|e| format!("SetupDiBuildDriverInfoList(dev, winusb.inf) failed: {e}"))?;
+            SetupDiBuildDriverInfoList(dev_info, None, SPDIT_CLASSDRIVER)
+                .map_err(|e| format!("SetupDiBuildDriverInfoList(set, winusb.inf) failed: {e}"))?;
 
             let mut selected: Option<SP_DRVINFO_DATA_V2_W> = None;
             let mut fallback: Option<SP_DRVINFO_DATA_V2_W> = None;
@@ -950,7 +1057,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
                 };
                 if SetupDiEnumDriverInfoW(
                     dev_info,
-                    Some(&dev_data),
+                    None,
                     SPDIT_CLASSDRIVER,
                     drv_idx,
                     &mut drv_data,
@@ -967,7 +1074,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
                 let mut req = 0u32;
                 let _ = SetupDiGetDriverInfoDetailW(
                     dev_info,
-                    Some(&dev_data),
+                    None,
                     &drv_data,
                     Some(detail),
                     detail_buf.len() as u32,
@@ -992,7 +1099,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
             }
 
             let chosen = selected.or(fallback).ok_or_else(|| {
-                "Inbox C:\\Windows\\INF\\winusb.inf did not expose USB\\MS_COMP_VMREDIR or WINUSB on devnode"
+                "Inbox C:\\Windows\\INF\\winusb.inf did not expose USB\\MS_COMP_VMREDIR or WINUSB"
                     .to_string()
             })?;
 
@@ -1005,7 +1112,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
                 DIINSTALLDEVICE_FLAGS(0),
                 Some(&mut need_reboot),
             );
-            let _ = SetupDiDestroyDriverInfoList(dev_info, Some(&dev_data), SPDIT_CLASSDRIVER);
+            let _ = SetupDiDestroyDriverInfoList(dev_info, None, SPDIT_CLASSDRIVER);
 
             install_res.map_err(|e| {
                 format!("DiInstallDevice(inbox winusb.inf) failed (run as Administrator): {e}")
@@ -1028,7 +1135,8 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
     };
 
     if install_result.is_err() {
-        // Immediate fail-safe: never leave the adapter on NULL driver!
+        // Immediate fail-safe: clear any VMREDIR Security DACL and never leave the adapter on NULL driver!
+        let _ = clear_device_security_property(&adapter.instance_id);
         let _ = install_best_pnp_driver(&adapter.instance_id);
     }
     install_result

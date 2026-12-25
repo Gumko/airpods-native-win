@@ -107,6 +107,12 @@ fn state_dir_path() -> PathBuf {
 
 struct ScHandleGuard(SC_HANDLE);
 
+impl ScHandleGuard {
+    fn as_raw(&self) -> SC_HANDLE {
+        self.0
+    }
+}
+
 impl Drop for ScHandleGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
@@ -172,20 +178,21 @@ fn query_service_state(svc: SC_HANDLE) -> Result<u32, String> {
     Ok(st.dwCurrentState.0)
 }
 
-fn stop_service_and_wait(svc: SC_HANDLE) -> Result<(), String> {
-    let state = query_service_state(svc)?;
+fn stop_service_and_wait(svc: &ScHandleGuard) -> Result<(), String> {
+    let raw = svc.as_raw();
+    let state = query_service_state(raw)?;
     if state == SERVICE_STOPPED.0 {
         return Ok(());
     }
     let mut status = SERVICE_STATUS::default();
-    if let Err(err) = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) }
+    if let Err(err) = unsafe { ControlService(raw, SERVICE_CONTROL_STOP, &mut status) }
         && err.code().0 != ERROR_SERVICE_NOT_ACTIVE.to_hresult().0
     {
         return Err(format!("ControlService(STOP) failed: {err}"));
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
-        if query_service_state(svc)? == SERVICE_STOPPED.0 {
+        if query_service_state(raw)? == SERVICE_STOPPED.0 {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(200));
@@ -317,10 +324,10 @@ fn apply_state_dir_acl(state_dir: &Path) -> Result<(), String> {
     result
 }
 
-fn set_service_start_type(svc: SC_HANDLE, start_type: SERVICE_START_TYPE) -> Result<(), String> {
+fn set_service_start_type(svc: &ScHandleGuard, start_type: SERVICE_START_TYPE) -> Result<(), String> {
     unsafe {
         ChangeServiceConfigW(
-            svc,
+            svc.as_raw(),
             ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
             start_type,
             SERVICE_ERROR(SERVICE_NO_CHANGE),
@@ -336,7 +343,8 @@ fn set_service_start_type(svc: SC_HANDLE, start_type: SERVICE_START_TYPE) -> Res
     }
 }
 
-fn configure_failure_actions(svc: SC_HANDLE, exe_path: &Path) -> Result<(), String> {
+fn configure_failure_actions(svc: &ScHandleGuard, exe_path: &Path) -> Result<(), String> {
+    let raw = svc.as_raw();
     let mut cmd_w = to_wide_z(&format!("\"{}\" --restore-bluetooth", exe_path.display()));
     let mut actions = [
         SC_ACTION {
@@ -361,7 +369,7 @@ fn configure_failure_actions(svc: SC_HANDLE, exe_path: &Path) -> Result<(), Stri
     };
     unsafe {
         ChangeServiceConfig2W(
-            svc,
+            raw,
             SERVICE_CONFIG_FAILURE_ACTIONS,
             Some(&fa as *const _ as *const _),
         )
@@ -371,7 +379,7 @@ fn configure_failure_actions(svc: SC_HANDLE, exe_path: &Path) -> Result<(), Stri
             fFailureActionsOnNonCrashFailures: BOOL(0),
         };
         ChangeServiceConfig2W(
-            svc,
+            raw,
             SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
             Some(&flag as *const _ as *const _),
         )
@@ -403,8 +411,9 @@ fn create_service(scm: SC_HANDLE, exe_path: &Path) -> Result<ScHandleGuard, Stri
     Ok(ScHandleGuard(h))
 }
 
-fn start_service_and_wait(svc: SC_HANDLE) -> Result<(), String> {
-    if let Err(err) = unsafe { StartServiceW(svc, None) }
+fn start_service_and_wait(svc: &ScHandleGuard) -> Result<(), String> {
+    let raw = svc.as_raw();
+    if let Err(err) = unsafe { StartServiceW(raw, None) }
         && err.code().0 != ERROR_SERVICE_ALREADY_RUNNING.to_hresult().0
     {
         return Err(format!("StartServiceW({SERVICE_NAME}) failed: {err}"));
@@ -412,7 +421,7 @@ fn start_service_and_wait(svc: SC_HANDLE) -> Result<(), String> {
     thread::sleep(Duration::from_secs(2));
     let deadline = Instant::now() + Duration::from_secs(95);
     loop {
-        let state = query_service_state(svc)?;
+        let state = query_service_state(raw)?;
         if state == SERVICE_RUNNING.0 {
             return Ok(());
         }
@@ -432,7 +441,8 @@ fn print_last_service_error(state_dir: &Path) {
         && let Some(first) = content.lines().next()
         && !first.trim().is_empty()
     {
-        println!("{first}");
+        // Emit to stderr as well so Inno Setup's `Output.StdErr[0]` shows the real reason.
+        eprintln!("{first}");
     }
 }
 
@@ -459,7 +469,7 @@ fn run_non_install(action: SetupAction) -> Result<(), String> {
     let existed = svc.is_some();
 
     if let Some(ref handle) = svc {
-        stop_service_and_wait(handle.0)?;
+        stop_service_and_wait(handle)?;
     }
     wait_for_proxy_exit()?;
     if existed || action == SetupAction::Restore {
@@ -519,22 +529,28 @@ fn run_install_or_verify(action: SetupAction) -> Result<(), i32> {
     };
 
     let Some(adapter) = watchdog::discover_usb_bt_adapter() else {
-        if let Some(ref handle) = svc {
-            let _ = set_service_start_type(handle.0, SERVICE_DEMAND_START);
+        if let Some(ref handle) = svc
+            && let Err(e) = set_service_start_type(handle, SERVICE_DEMAND_START)
+        {
+            eprintln!("Warning: failed to set {SERVICE_NAME} to manual start: {e}");
         }
         eprintln!("No supported USB Bluetooth adapter detected.");
         return Err(22);
     };
     if let Err(reason) = watchdog::check_takeover(&adapter.instance_id) {
-        if let Some(ref handle) = svc {
-            let _ = set_service_start_type(handle.0, SERVICE_DEMAND_START);
+        if let Some(ref handle) = svc
+            && let Err(e) = set_service_start_type(handle, SERVICE_DEMAND_START)
+        {
+            eprintln!("Warning: failed to set {SERVICE_NAME} to manual start: {e}");
         }
         eprintln!("{reason}");
         return Err(20);
     }
     if watchdog::find_usbip_exe().is_none() {
-        if let Some(ref handle) = svc {
-            let _ = set_service_start_type(handle.0, SERVICE_DEMAND_START);
+        if let Some(ref handle) = svc
+            && let Err(e) = set_service_start_type(handle, SERVICE_DEMAND_START)
+        {
+            eprintln!("Warning: failed to set {SERVICE_NAME} to manual start: {e}");
         }
         eprintln!("usbip-win2 was not found.");
         return Err(21);
@@ -569,26 +585,34 @@ fn run_install_or_verify(action: SetupAction) -> Result<(), i32> {
             }
         };
     }
-    let handle = svc.expect("service created above").0;
+    // Clear any stale error report from an earlier failed attempt before starting.
+    let _ = fs::remove_file(state_dir.join("last-service-error.txt"));
+
+    // Keep the ScHandleGuard alive across every SCM call (never `.expect(...).0` which drops it!).
+    let svc = svc.expect("service created above");
 
     let outcome = (|| -> Result<(), String> {
-        set_service_start_type(handle, SERVICE_AUTO_START)?;
-        configure_failure_actions(handle, &expected_exe)?;
-        start_service_and_wait(handle)?;
+        set_service_start_type(&svc, SERVICE_AUTO_START)?;
+        configure_failure_actions(&svc, &expected_exe)?;
+        start_service_and_wait(&svc)?;
         if action == SetupAction::Verify {
-            stop_service_and_wait(handle)?;
+            stop_service_and_wait(&svc)?;
             wait_for_proxy_exit()?;
             restore_native_bluetooth()?;
-            start_service_and_wait(handle)?;
+            start_service_and_wait(&svc)?;
             println!("Verified SCM start, stop, native driver and restart");
         }
         Ok(())
     })();
 
     if let Err(e) = outcome {
-        let _ = set_service_start_type(handle, SERVICE_DEMAND_START);
+        if let Err(re) = set_service_start_type(&svc, SERVICE_DEMAND_START) {
+            eprintln!("Warning: failed to revert {SERVICE_NAME} to manual start: {re}");
+        }
         let _ = wait_for_proxy_exit();
-        let _ = restore_native_bluetooth();
+        if let Err(re) = restore_native_bluetooth() {
+            eprintln!("Warning: failed to restore native Bluetooth: {re}");
+        }
         print_last_service_error(&state_dir);
         eprintln!("{e}");
         return Err(1);
@@ -646,5 +670,25 @@ mod tests {
             expected_service_command(p),
             r#""C:\Program Files\AirPodsWin\airpods-hci-service.exe" --service"#
         );
+    }
+
+    #[test]
+    fn borrowed_guard_stays_alive_until_scope_exit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct MockGuard<'a>(&'a AtomicUsize);
+        impl Drop for MockGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = AtomicUsize::new(0);
+        {
+            let opt = std::hint::black_box(Some(MockGuard(&drops)));
+            let g = opt.expect("created");
+            let use_borrowed = |m: &MockGuard<'_>| m.0.load(Ordering::SeqCst);
+            assert_eq!(use_borrowed(&g), 0);
+            assert_eq!(use_borrowed(&g), 0);
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

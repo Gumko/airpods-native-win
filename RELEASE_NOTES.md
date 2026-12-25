@@ -1,14 +1,13 @@
-# AirPods Native for Windows v0.4.14
+# AirPods Native for Windows v0.4.15
 
-### Taskbar Widgets Protocol & CPU Fix
-- Fixed ~94% single-core CPU spin in the `taskbar-widgets-v1` thread when running alongside Barograph (`OpenProcess` now requests `PROCESS_SYNCHRONIZE` for waitable handles, falls back without waiting when access is denied, and sleeps on `WAIT_FAILED`) ([issue #5](https://github.com/Gumko/airpods-native-win/issues/5)).
-- Reopens `HKCU\Software\TaskbarWidgets\v1` handles and re-publishes `Started`, `Pid`, and last monitor widths if the registry key is deleted while running.
-
-### WinGet Unattended Installer Fix
-- Guarded post-install BLE-mode/error and uninstall dialogs with `WizardSilent()` / `UninstallSilent()` so `/SILENT` installs (such as WinGet `silentWithProgress` on Bluetooth-less sandboxes) never hang on a modal box.
+### Full Tier 1 Installer & Intel Bluetooth Recovery (Issue #4)
+- **Fixed `ChangeServiceConfigW failed (0x80070006)`:** `run_install_or_verify` now borrows `&ScHandleGuard` across all SCM calls instead of dropping the guard on `.expect(...).0`, clears stale `last-service-error.txt` before startup, and logs rollback errors to stderr instead of swallowing them ([issue #4](https://github.com/Gumko/airpods-native-win/issues/4)).
+- **Fixed inbox `winusb.inf` enumeration on Intel `8087:0029`:** `bind_adapter_to_inbox_winusb` now runs a read-only preflight before clearing the Bluetooth class and enumerates `winusb.inf` at the device-info-set level (`None`, matching `--probe-winusb-inf`) so `Class_E0` adapters without MS OS compatible IDs expose `USB\MS_COMP_VMREDIR`.
+- **Cleared `VMREDIR` admin-only `Security` DACL on restore:** `restore_original_bluetooth_driver` now removes lingering `SPDRP_SECURITY` / `SPDRP_SECURITY_SDS` properties left by `winusb.inf` (`D:P(A;;GA;;;BA)(A;;GA;;;SY)`), recreates the devnode when needed so standard users regain Bluetooth access, and logs `ensure_bluetooth_radio_on()` failures instead of ignoring them.
+- **Win11 26H2 adapter restart fallback:** `finish_driver_install` falls back to `pnputil /disable-device` + `/enable-device` when `/restart-device` returns exit code `50` (`ERROR_NOT_SUPPORTED`).
 
 ### Audio Diagnostics (Issue #3)
-- Added non-PII `HCI diag:` logging in `airpods.log` for negotiated A2DP codecs (`AVDTP SET_CONFIGURATION`: AAC bitrate/VBR or SBC bitpool) and `HCI SCO 0x2C` events to diagnose persistent low-bitrate playback reports on AirPods 4 ANC ([issue #3](https://github.com/Gumko/airpods-native-win/issues/3)).
+- Track AVDTP signaling channel disconnects (`L2CAP_DISCONN_REQ` / `L2CAP_DISCONN_RSP`) so post-reset `AVDTP SET_CONFIGURATION` codec re-negotiations are logged under `HCI diag:` as well ([issue #3](https://github.com/Gumko/airpods-native-win/issues/3)).
 
 ### Installation and limitations
 - Without usbip-win2 (or when BLE-only is selected in setup), AirPods Native runs in BLE mode without touching the Bluetooth driver.
