@@ -1,9 +1,8 @@
-# AirPods Native for Windows v0.4.10
+# AirPods Native for Windows v0.4.11
 
-### Audio & HD Mic routing
-- Fixed HD Mic capture routing when Windows `Console`, `Multimedia`, and `Communications` capture roles disagree (e.g., `CABLE Output` on one role while the AirPods mic remains active on another).
-- Capture is now switched away from AirPods Hands-Free before touching stereo playback or Bluetooth reconnect.
-- Stopped repeated `SetDefaultEndpoint` calls on a unified Windows 11 HFP endpoint and added non-PII audio mix/role diagnostics (`HD Mic route` / `Anti-HFP route`, `Studio HD Mic started/stopped`) to `airpods.log`.
+### AirPods Studio HD Mic & A2DP stereo
+- Added an automatic A2DP transport reset ~800 ms after `0x58` HD Mic start (matching `librepods` PR #655) so AirPods H2 models such as AirPods 4 ANC stay in stereo A2DP while streaming the AAC-ELD microphone, instead of dropping into degraded playback until the mic stops.
+- The start reset cancels cleanly if HD Mic is turned off early, never overlaps the stop reset, and pauses the 3 s mic stall watchdog while A2DP renegotiates.
 
 ### Installation and limitations
 - Without usbip-win2 (or when BLE-only is selected in setup), AirPods Native runs in BLE mode without touching the Bluetooth driver.

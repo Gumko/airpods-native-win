@@ -359,6 +359,45 @@ fn begin_audio_repair() -> Result<thread::JoinHandle<bool>, String> {
         .map_err(|e| e.to_string())
 }
 
+const A2DP_START_RESET_WAIT: Duration = Duration::from_millis(450);
+
+type StartRepair = (Arc<AtomicBool>, thread::JoinHandle<bool>);
+
+fn begin_start_audio_repair(cancel: Arc<AtomicBool>) -> Result<thread::JoinHandle<bool>, String> {
+    thread::Builder::new()
+        .name("studio-a2dp-start".into())
+        .spawn(move || {
+            let deadline = Instant::now() + A2DP_START_RESET_WAIT;
+            while Instant::now() < deadline {
+                if cancel.load(Ordering::Relaxed) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return true;
+            }
+            let ok = reset_a2dp_after_mic();
+            crate::log_line(&format!("Studio HD Mic: A2DP reset after 0x58 start -> {ok}"));
+            ok
+        })
+        .map_err(|e| e.to_string())
+}
+
+fn begin_audio_repair_after(prev: Option<StartRepair>) -> Result<thread::JoinHandle<bool>, String> {
+    let Some((cancel, handle)) = prev else {
+        return begin_audio_repair();
+    };
+    cancel.store(true, Ordering::SeqCst);
+    thread::Builder::new()
+        .name("studio-a2dp".into())
+        .spawn(move || {
+            let _ = handle.join();
+            reset_a2dp_after_mic()
+        })
+        .map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_studio_session(
     snap: &Arc<Mutex<StudioSnapshot>>,
@@ -371,6 +410,7 @@ fn run_studio_session(
 ) -> Result<(), String> {
     let mut active_mic = false;
     let mut discovery: Option<Instant> = None;
+    let mut start_repair: Option<StartRepair> = None;
     let mut repair: Option<thread::JoinHandle<bool>> = None;
 
     let session_result = (|| -> Result<(), String> {
@@ -459,6 +499,15 @@ fn run_studio_session(
             voice_dsp.set_muted(voice_ring.is_muted());
             voice_dsp.set_clean(want.clean);
 
+            // Reap finished post-start A2DP reset cleanly
+            if start_repair
+                .as_ref()
+                .is_some_and(|(_, job)| job.is_finished())
+                && let Some((_, job)) = start_repair.take()
+            {
+                let _ = job.join();
+            }
+
             // Reconcile Spatial OFF first if turning Mic ON or Tracking OFF
             if repair.as_ref().is_some_and(|job| job.is_finished())
                 && let Some(job) = repair.take()
@@ -514,6 +563,11 @@ fn run_studio_session(
                             crate::log_line("Studio HD Mic started (0x58 sent, CABLE Input open)");
                             let _ = enforce_hd_mic_route(&query_audio_status());
 
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            start_repair = Some((
+                                Arc::clone(&cancel),
+                                begin_start_audio_repair(cancel)?,
+                            ));
                             last_sound = Instant::now();
                             publish_state(
                                 snap,
@@ -553,7 +607,7 @@ fn run_studio_session(
                     crate::log_line("Studio HD Mic stopped");
 
                     // Restore secondary bud A2DP stereo right after 0x58 mic stops
-                    repair = Some(begin_audio_repair()?);
+                    repair = Some(begin_audio_repair_after(start_repair.take())?);
                     publish_state(
                         snap,
                         false,
@@ -832,6 +886,10 @@ fn run_studio_session(
             }
 
             let now = Instant::now();
+            if active_mic && start_repair.is_some() {
+                // Pause the 3 s stall timeout while post-start A2DP renegotiates.
+                last_sound = now;
+            }
             if active_mic && now.duration_since(last_sound) > Duration::from_secs(3) {
                 let _ = pipe.send_studio(false, active_motion);
                 drop(voice_worker.take());
@@ -840,7 +898,7 @@ fn run_studio_session(
                 if let Ok(mut d) = desired.lock() {
                     d.mic = false;
                 }
-                repair = Some(begin_audio_repair()?);
+                repair = Some(begin_audio_repair_after(start_repair.take())?);
                 publish_state(
                     snap,
                     false,
@@ -885,7 +943,7 @@ fn run_studio_session(
                 if let Ok(mut d) = desired.lock() {
                     d.mic = false;
                 }
-                repair = Some(begin_audio_repair()?);
+                repair = Some(begin_audio_repair_after(start_repair.take())?);
                 publish_state(
                     snap,
                     false,
@@ -938,6 +996,10 @@ fn run_studio_session(
         Ok(())
     })();
 
+    if let Some((cancel, job)) = start_repair.take() {
+        cancel.store(true, Ordering::SeqCst);
+        let _ = job.join();
+    }
     if let Some(job) = repair {
         let _ = job.join();
     }
@@ -946,4 +1008,24 @@ fn run_studio_session(
     }
 
     session_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_audio_repair_cancels_promptly_before_reset() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        let job = begin_start_audio_repair(Arc::clone(&cancel)).expect("spawn start repair");
+        thread::sleep(Duration::from_millis(30));
+        cancel.store(true, Ordering::SeqCst);
+        assert!(job.join().expect("join start repair"));
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "start repair did not cancel promptly: {:?}",
+            t0.elapsed()
+        );
+    }
 }
