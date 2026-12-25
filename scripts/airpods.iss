@@ -1,6 +1,7 @@
 [Setup]
 AppId=AirPodsNativeWin
 AppName=AirPods
+UninstallDisplayName=AirPods Native for Windows
 AppVersion={#AppBuildVersion}
 AppPublisher=Gumko (Open Source)
 AppPublisherURL=https://github.com/Gumko/airpods-native-win
@@ -65,7 +66,7 @@ Type: files; Name: "{app}\airpods-rollback.bak"
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AirPodsNativeWin"; ValueData: """{app}\airpods.exe"""; Flags: uninsdeletevalue; Check: EnableStartup
 
 [Run]
-Filename: "{app}\airpods.exe"; Flags: nowait runasoriginaluser
+Filename: "{app}\airpods.exe"; Flags: nowait runasoriginaluser skipifsilent
 
 [Code]
 var
@@ -166,10 +167,10 @@ function InitializeUninstall(): Boolean;
 begin
   Result := not CheckForMutexes('Local\AirPodsNativeWinMutex');
   if not Result then begin
-    MsgBox('Exit AirPods from the system tray first.',mbError,MB_OK);
+    SuppressibleMsgBox('Exit AirPods from the system tray first.',mbError,MB_OK,IDOK);
     exit;
   end;
   Result := RunServiceSetup(ExpandConstant('{app}\airpods-hci-service.exe'), 'remove');
   if not Result then
-    MsgBox('Failed to restore native Bluetooth. The recovery tools were kept.',mbError,MB_OK);
+    SuppressibleMsgBox('Failed to restore native Bluetooth. The recovery tools were kept.',mbError,MB_OK,IDOK);
 end;

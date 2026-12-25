@@ -1,8 +1,12 @@
-# AirPods Native for Windows v0.4.11
+# AirPods Native for Windows v0.4.12
 
-### AirPods Studio HD Mic & A2DP stereo
-- Added an automatic A2DP transport reset ~800 ms after `0x58` HD Mic start (matching `librepods` PR #655) so AirPods H2 models such as AirPods 4 ANC stay in stereo A2DP while streaming the AAC-ELD microphone, instead of dropping into degraded playback until the mic stops.
-- The start reset cancels cleanly if HD Mic is turned off early, never overlaps the stop reset, and pauses the 3 s mic stall watchdog while A2DP renegotiates.
+### WinGet & Silent Installer Compatibility
+- Added `skipifsilent` to the post-install `airpods.exe` launch so unattended silent installs (`/VERYSILENT`) do not start a tray process in sandboxed package-manager pipelines.
+- Set a locale-independent `UninstallDisplayName=AirPods Native for Windows` so Add/Remove Programs entries stay consistent across Windows display languages and WinGet validation.
+- Replaced modal `MsgBox` dialogs in `InitializeUninstall()` with `SuppressibleMsgBox` so unattended silent uninstalls never hang waiting for interactive input.
+
+### Security & Code Signing
+- Added a formal SignPath Foundation **Code Signing Policy** section to [`SECURITY.md`](SECURITY.md) covering GitHub-hosted build provenance, first-party signing scope, maintainer approval roles, and privacy guarantees.
 
 ### Installation and limitations
 - Without usbip-win2 (or when BLE-only is selected in setup), AirPods Native runs in BLE mode without touching the Bluetooth driver.

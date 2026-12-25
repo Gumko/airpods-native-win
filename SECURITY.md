@@ -15,6 +15,14 @@
 - **3-Strike Watchdog:** Automatic fallback to the original OEM Bluetooth driver (`oem*.inf` / `BTHUSB`) on clean stop or repeated crashes, plus manual recovery via `airpods-hci-service.exe --setup restore` or `scripts/EMERGENCY-RESTORE-BLUETOOTH.ps1`.
 - **Release Integrity:** Every GitHub Release built via `.github/workflows/release.yml` automatically publishes `SHA256SUMS.txt` and submits `AirPods-Setup.exe` to **VirusTotal** and **Hybrid Analysis** (when `VT_API_KEY` / `HA_API_KEY` repository secrets are configured), in addition to local Microsoft Defender (`MpCmdRun.exe`) verification.
 
+## Code Signing Policy
+
+- **Build Provenance:** Official release binaries (`airpods.exe`, `airpods-hci-service.exe`, and `AirPods-Setup.exe`) are compiled and packaged exclusively on GitHub-hosted `windows-latest` runners via [`.github/workflows/release.yml`](.github/workflows/release.yml) from verified `v*` release tags in `Gumko/airpods-native-win`.
+- **Signing Scope:** Only first-party open-source executables and installers built directly from this repository's MIT-licensed source code are covered. Third-party tools or externally built binaries (such as `usbip-win2` or `VB-CABLE`) are never submitted for signing.
+- **Team & Approval Roles:** Repository maintainer `Gumko` reviews commits, creates release tags, and approves release signing requests.
+- **Privacy:** The application sends no telemetry, audio, Bluetooth MAC addresses, or serial numbers. The only outbound network request is the GitHub Releases update check described above.
+- **SignPath Foundation:** This project is preparing to enroll in free open-source code signing through [SignPath Foundation](https://signpath.org/). Once enrolled, signed releases will display: *Free code signing provided by SignPath.io, certificate by SignPath Foundation*.
+
 ## Reporting a Vulnerability
 
 Please **do not** open a public GitHub issue for security vulnerabilities (such as IPC privilege escalation, pipe DACL bypasses, or driver-restore issues).
