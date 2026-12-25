@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%2011-24H2%E2%80%9326H2-0078d4?style=flat-square)](README.md)
 [![Pure Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-f97316?style=flat-square)](Cargo.toml)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/de8fb0a29fe1a9ed54e7df3972c8603ca935c2a8d0fd7f799913c8d855f69fb6)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/db1011c6b81e020b93190169f8a9d46f3170a268e09e205b6b4df856ae2988ff)
 
 <p>
   <a href="#quick-start">Quick Start</a> •
@@ -202,8 +202,8 @@ flowchart LR
 | Audit Criterion | Status | Details |
 | :--- | :--- | :--- |
 | **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 threats found** | Verified clean local scan on `AirPods-Setup.exe` (native Rust `--setup`, zero PowerShell) |
-| **VirusTotal** | ✅ **[View Scan Report (`v0.4.14`)](https://www.virustotal.com/gui/file/de8fb0a29fe1a9ed54e7df3972c8603ca935c2a8d0fd7f799913c8d855f69fb6)** | Automated upload via `release.yml` (link published on every Release page) |
-| **Hybrid Analysis** | ✅ **[View Sandbox Report (`v0.4.14`)](https://hybrid-analysis.com/sample/de8fb0a29fe1a9ed54e7df3972c8603ca935c2a8d0fd7f799913c8d855f69fb6)** | Automated Falcon Sandbox submission attached to each Release |
+| **VirusTotal** | ✅ **[View Scan Report (`v0.4.15`)](https://www.virustotal.com/gui/file/db1011c6b81e020b93190169f8a9d46f3170a268e09e205b6b4df856ae2988ff)** | Automated upload via `release.yml` (link published on every Release page) |
+| **Hybrid Analysis** | ✅ **[View Sandbox Report (`v0.4.15`)](https://hybrid-analysis.com/sample/db1011c6b81e020b93190169f8a9d46f3170a268e09e205b6b4df856ae2988ff)** | Automated Falcon Sandbox submission attached to each Release |
 | **Secure Boot & Kernel Integrity** | ✅ **Secure Boot ON** | Zero unsigned kernel drivers, zero Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Auto-Verified** | Exact checksum in `SHA256SUMS.txt` on every [**Release**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Privacy** | No telemetry | The widget checks GitHub for updates at launch. No audio or device identifiers are sent. |

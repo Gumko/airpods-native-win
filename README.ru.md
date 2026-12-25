@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%2011-24H2%E2%80%9326H2-0078d4?style=flat-square)](README.ru.md)
 [![Pure Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-f97316?style=flat-square)](Cargo.toml)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/de8fb0a29fe1a9ed54e7df3972c8603ca935c2a8d0fd7f799913c8d855f69fb6)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/db1011c6b81e020b93190169f8a9d46f3170a268e09e205b6b4df856ae2988ff)
 
 <p>
   <a href="#быстрый-старт">Быстрый старт</a> •
@@ -202,8 +202,8 @@ flowchart LR
 | Критерий | Статус | Подробности |
 | :--- | :--- | :--- |
 | **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 угроз** | Чистая локальная проверка `AirPods-Setup.exe` (нативный Rust `--setup`, без PowerShell) |
-| **VirusTotal** | ✅ **[Открыть отчёт (`v0.4.14`)](https://www.virustotal.com/gui/file/de8fb0a29fe1a9ed54e7df3972c8603ca935c2a8d0fd7f799913c8d855f69fb6)** | Автоматическая отправка из `release.yml` для каждого релиза |
-| **Hybrid Analysis** | ✅ **[Отчёт песочницы (`v0.4.14`)](https://hybrid-analysis.com/sample/de8fb0a29fe1a9ed54e7df3972c8603ca935c2a8d0fd7f799913c8d855f69fb6)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
+| **VirusTotal** | ✅ **[Открыть отчёт (`v0.4.15`)](https://www.virustotal.com/gui/file/db1011c6b81e020b93190169f8a9d46f3170a268e09e205b6b4df856ae2988ff)** | Автоматическая отправка из `release.yml` для каждого релиза |
+| **Hybrid Analysis** | ✅ **[Отчёт песочницы (`v0.4.15`)](https://hybrid-analysis.com/sample/db1011c6b81e020b93190169f8a9d46f3170a268e09e205b6b4df856ae2988ff)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
 | **Secure Boot и целостность ядра** | ✅ **Secure Boot ON** | Без самоподписных драйверов ядра и без Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Авто-проверка** | Точный хэш в `SHA256SUMS.txt` на странице каждого [**Релиза**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Приватность** | Без телеметрии | При запуске виджет запрашивает версию на GitHub. Звук и идентификаторы устройств не отправляются. |
