@@ -598,20 +598,49 @@ impl FlyoutRenderer {
         // Battery cards (Left / Right / Case)
         let card_gap = 8.0;
         let caps = snap.model.capabilities();
-        let count = if caps.has_case {3} else {2};
+        let count = if caps.is_over_ear {
+            1
+        } else if caps.has_case {
+            3
+        } else {
+            2
+        };
         let card_w = (w_dip - pad * 2.0 - card_gap * (count-1) as f32) / count as f32;
         let history = ui.case_history.reading(snap, cfg.language, std::time::SystemTime::now());
+        let headset_level = snap
+            .left
+            .level
+            .as_percent()
+            .into_iter()
+            .chain(snap.right.level.as_percent())
+            .max()
+            .map(BatteryLevel::Percent)
+            .unwrap_or(BatteryLevel::Unknown);
         let cards = [
             (
-                s.left,
-                snap.left.level,
-                snap.left.charging && !dim_buds,
-                if snap.left.level_cached {
+                if caps.is_over_ear { s.headset } else { s.left },
+                if caps.is_over_ear {
+                    headset_level
+                } else {
+                    snap.left.level
+                },
+                (snap.left.charging || (caps.is_over_ear && snap.right.charging)) && !dim_buds,
+                if caps.is_over_ear {
+                    if snap.left.level_cached && snap.right.level_cached {
+                        format!("({})", s.cached)
+                    } else {
+                        ear_state_label(cfg.language, snap.left.ear_state).to_string()
+                    }
+                } else if snap.left.level_cached {
                     s.in_case_cached.to_string()
                 } else {
                     ear_state_label(cfg.language, snap.left.ear_state).to_string()
                 },
-                dim_buds || snap.left.level_cached,
+                dim_buds || if caps.is_over_ear {
+                    snap.left.level_cached && snap.right.level_cached
+                } else {
+                    snap.left.level_cached
+                },
             ),
             (
                 s.right,

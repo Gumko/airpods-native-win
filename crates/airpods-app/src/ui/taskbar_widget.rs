@@ -1117,6 +1117,32 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
 
     let l = state.left.level.as_percent();
     let r = state.right.level.as_percent();
+    if state.model.capabilities().is_over_ear {
+        let pct = l.into_iter().chain(r).max();
+        let charging = state.left.charging || state.right.charging;
+        let top = match pct {
+            Some(p) => {
+                let bolt = if charging { "⚡" } else { "" };
+                format!("{p}%{bolt}")
+            }
+            None if state.classic_connected => "AirPods".to_string(),
+            None => "AirPods · --".to_string(),
+        };
+        let bot = if state.listening_mode != ListeningMode::Unknown {
+            listening_mode_short_label(lang, state.listening_mode).to_string()
+        } else if state.classic_connected {
+            if state.aap_connected {
+                "AAP".to_string()
+            } else if ru {
+                "Подкл.".to_string()
+            } else {
+                "Connected".to_string()
+            }
+        } else {
+            "--".to_string()
+        };
+        return (top, bot);
+    }
     let top = match (l, r) {
         (Some(lv), Some(rv)) => {
             let lc = if state.left.charging { "⚡" } else { "" };
@@ -1396,7 +1422,21 @@ fn find_leftmost_sibling_widget_left(
 
     // Fast path: explicit check for AirPulse widget first
     unsafe {
-        if let Ok(ap_hwnd) = FindWindowW(w!("AirPulseTaskbarWidgetClass"), PCWSTR::null())
+        let shell_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+        let ap_hwnd = FindWindowW(w!("AirPulseTaskbarWidgetClass"), PCWSTR::null())
+            .ok()
+            .filter(|hwnd| !hwnd.0.is_null())
+            .or_else(|| {
+                FindWindowExW(
+                    shell_tray,
+                    None,
+                    w!("AirPulseTaskbarWidgetClass"),
+                    PCWSTR::null(),
+                )
+                .ok()
+                .filter(|hwnd| !hwnd.0.is_null())
+            });
+        if let Some(ap_hwnd) = ap_hwnd
             && IsWindowVisible(ap_hwnd).as_bool()
         {
             let mut rc = RECT::default();
@@ -1682,5 +1722,33 @@ mod tests {
             format_compact_lines_for_lang(&s, Language::Ru).1,
             "Кейс 55%"
         );
+    }
+
+    #[test]
+    fn airpods_max_widget_shows_one_headset_charge() {
+        let s = AirPodsSnapshot {
+            model: airpods_protocol::AirPodsModel::AirPodsMaxLightning,
+            classic_connected: true,
+            aap_connected: false,
+            left: PodBattery {
+                level: BatteryLevel::Percent(100),
+                charging: true,
+                level_cached: false,
+                ear_state: EarState::OutOfEar,
+            },
+            right: PodBattery {
+                level: BatteryLevel::Percent(100),
+                charging: true,
+                level_cached: false,
+                ear_state: EarState::OutOfEar,
+            },
+            listening_mode: ListeningMode::Unknown,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru),
+            ("100%⚡".to_string(), "Подкл.".to_string())
+        );
+        assert_eq!(format_minimal_text(&s), "100%");
     }
 }

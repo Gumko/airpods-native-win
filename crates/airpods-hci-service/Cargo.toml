@@ -16,6 +16,8 @@ airpods-transport.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 windows = { workspace = true, features = [
+    "Devices_Radios",
+    "Foundation",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_Devices_Usb",

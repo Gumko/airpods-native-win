@@ -108,6 +108,8 @@ pub struct AudioStatusSnapshot {
     pub airpods_hfp_capture_default: bool,
     pub fallback_mic_id: Option<String>,
     pub fallback_mic_name: Option<String>,
+    pub cable_capture_id: Option<String>,
+    pub default_capture_id: Option<String>,
     pub volume_pct: Option<u8>,
     pub muted: bool,
 }
@@ -217,6 +219,9 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
         let def_render_comms = get_default_id(&en, eRender, eCommunications);
         let def_capture_console = get_default_id(&en, eCapture, eConsole);
         let def_capture_comms = get_default_id(&en, eCapture, eCommunications);
+        out.default_capture_id = def_capture_comms
+            .clone()
+            .or_else(|| def_capture_console.clone());
 
         if let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE(DEVICE_STATE_ACTIVE.0)) {
             let count = col.GetCount().unwrap_or(0);
@@ -270,11 +275,16 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                 let is_def = def_capture_console.as_deref() == Some(id.as_str())
                     || def_capture_comms.as_deref() == Some(id.as_str());
 
+                if lower.contains("cable output") {
+                    out.cable_capture_id = Some(id.clone());
+                }
                 if matches_target(&dev, &lower) && is_hfp_name(&lower) {
                     if is_def {
                         out.airpods_hfp_capture_default = true;
                     }
-                } else if !matches_target(&dev, &lower) && (out.fallback_mic_id.is_none() || is_def)
+                } else if !matches_target(&dev, &lower)
+                    && !lower.contains("cable output")
+                    && (out.fallback_mic_id.is_none() || is_def)
                 {
                     out.fallback_mic_id = Some(id);
                     out.fallback_mic_name = Some(name);
@@ -416,6 +426,16 @@ pub fn enforce_anti_hfp_guard() -> bool {
 }
 
 pub fn enforce_anti_hfp_for(status: &AudioStatusSnapshot) -> bool {
+    enforce_audio_route(status, false)
+}
+
+/// While HD Mic is on, keep stereo A2DP and route Windows capture to VB-CABLE
+/// so apps never open the AirPods Hands-Free microphone.
+pub fn enforce_hd_mic_route(status: &AudioStatusSnapshot) -> bool {
+    enforce_audio_route(status, true)
+}
+
+fn enforce_audio_route(status: &AudioStatusSnapshot, hd_mic: bool) -> bool {
     let mut intervened = false;
 
     if status.airpods_hfp_render_default
@@ -423,9 +443,20 @@ pub fn enforce_anti_hfp_for(status: &AudioStatusSnapshot) -> bool {
         && set_default_endpoint_all_roles(stereo_id).is_ok()
     {
         intervened = true;
+        let _ = connect_or_disconnect_airpods_audio(true);
+    } else if status.airpods_hfp_render_default && status.airpods_render_id.is_none() {
+        let _ = connect_or_disconnect_airpods_audio(true);
+        intervened = true;
     }
 
-    if status.airpods_hfp_capture_default
+    if hd_mic {
+        if let Some(cable_id) = status.cable_capture_id.as_deref()
+            && status.default_capture_id.as_deref() != Some(cable_id)
+            && set_default_endpoint_all_roles(cable_id).is_ok()
+        {
+            intervened = true;
+        }
+    } else if status.airpods_hfp_capture_default
         && let Some(mic_id) = status.fallback_mic_id.as_deref()
         && set_default_endpoint_all_roles(mic_id).is_ok()
     {

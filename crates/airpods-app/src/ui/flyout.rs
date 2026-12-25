@@ -20,7 +20,7 @@ use crate::ui::{
     WM_WIDGET_MCLICK, WM_WIDGET_RCLICK, Win11Theme, compute_flyout_rect, monitor_dpi_for_anchor,
     window_dpi,
 };
-use airpods_audio::coreaudio::enforce_anti_hfp_for;
+use airpods_audio::coreaudio::{enforce_anti_hfp_for, enforce_hd_mic_route};
 use airpods_audio::keepalive::{RenderFailure, probe_render};
 use airpods_audio::{
     AudioStatusSnapshot, ChimeSide, ConversationDucker, FindBudChime, KeepAliveStream,
@@ -516,11 +516,19 @@ impl AppHost {
             return;
         }
         self.refresh_audio();
-        if self.config.anti_hfp_guard
-            && self.recovery.ready()
-            && enforce_anti_hfp_for(&self.audio_status)
-        {
+        let hd_mic = self.studio.snapshot().active_mic;
+        let rerouted = if hd_mic {
+            enforce_hd_mic_route(&self.audio_status)
+        } else {
+            self.config.anti_hfp_guard && enforce_anti_hfp_for(&self.audio_status)
+        };
+        if rerouted {
             self.hfp_blocked_count = self.hfp_blocked_count.saturating_add(1);
+            crate::log_line(if hd_mic {
+                "HD Mic: restored stereo A2DP and routed capture to CABLE Output"
+            } else {
+                "Anti-HFP: restored stereo A2DP / non-Hands-Free microphone"
+            });
             self.refresh_audio();
         }
         let snap = self.snapshot();

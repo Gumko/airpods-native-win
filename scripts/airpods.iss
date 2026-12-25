@@ -25,9 +25,13 @@ SetupLogging=yes
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
+#ifndef AppBinDir
+  #define AppBinDir "..\target\next\release"
+#endif
+
 [Files]
-Source: "..\target\next\release\airpods.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\next\release\airpods-hci-service.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AppBinDir}\airpods.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AppBinDir}\airpods-hci-service.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "service.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "aap-proxy-common.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\crates\airpods-app\assets\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion

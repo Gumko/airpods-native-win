@@ -154,18 +154,19 @@ pub fn parse_proximity_pairing(value: &[u8]) -> Option<ProximityPairingPacket> {
         (primary_batt, secondary_batt)
     };
 
-    let case_battery = BatteryLevel::from_ble_nibble(case_charging_byte & 0x0F);
+    let mut case_battery = BatteryLevel::from_ble_nibble(case_charging_byte & 0x0F);
 
     let charge_nibble = case_charging_byte >> 4;
     let primary_charging = (charge_nibble & 0x01) != 0;
     let secondary_charging = (charge_nibble & 0x02) != 0;
-    let case_charging = (charge_nibble & 0x04) != 0;
+    let mut case_charging = (charge_nibble & 0x04) != 0;
 
-    let (left_charging, right_charging) = if utp_flipped {
+    let (mut left_charging, mut right_charging) = if utp_flipped {
         (secondary_charging, primary_charging)
     } else {
         (primary_charging, secondary_charging)
     };
+    let (mut left_battery, mut right_battery) = (left_battery, right_battery);
 
     let raw_p_in_ear = (status_byte & 0x02) != 0;
     let raw_p_in_case = (status_byte & 0x04) != 0;
@@ -184,13 +185,32 @@ pub fn parse_proximity_pairing(value: &[u8]) -> Option<ProximityPairingPacket> {
     };
 
     // Physical invariant: a bud actively charging or seated in the case cannot be in an ear.
-    let left_in_case = left_in_case_flag || left_charging;
-    let right_in_case = right_in_case_flag || right_charging;
-    let left_in_ear = left_in_ear_flag && !left_in_case;
-    let right_in_ear = right_in_ear_flag && !right_in_case;
+    let mut left_in_case = left_in_case_flag || left_charging;
+    let mut right_in_case = right_in_case_flag || right_charging;
+    let mut left_in_ear = left_in_ear_flag && !left_in_case;
+    let mut right_in_ear = right_in_ear_flag && !right_in_case;
 
-    let lid_open = case_battery != BatteryLevel::Unknown && (lid_byte & 0x08) == 0;
+    let mut lid_open = case_battery != BatteryLevel::Unknown && (lid_byte & 0x08) == 0;
     let lid_open_counter = lid_byte & 0x07;
+
+    // AirPods Max is one headset. The unused nibble is 0xF or 0, which otherwise
+    // shows up as a missing ear at 0% while the real charge sits on the other side.
+    if model.capabilities().is_over_ear {
+        let headset = headset_battery(left_battery, right_battery);
+        let charging = left_charging || right_charging;
+        left_battery = headset;
+        right_battery = headset;
+        left_charging = charging;
+        right_charging = charging;
+        left_in_case = false;
+        right_in_case = false;
+        let worn = left_in_ear_flag || right_in_ear_flag;
+        left_in_ear = worn;
+        right_in_ear = worn;
+        case_battery = BatteryLevel::Unknown;
+        case_charging = false;
+        lid_open = false;
+    }
 
     Some(ProximityPairingPacket {
         prefix,
@@ -217,6 +237,15 @@ pub fn parse_proximity_pairing(value: &[u8]) -> Option<ProximityPairingPacket> {
         lid_open_counter,
         encrypted_tail_len: value.len().saturating_sub(8),
     })
+}
+
+fn headset_battery(left: BatteryLevel, right: BatteryLevel) -> BatteryLevel {
+    match (left.as_percent(), right.as_percent()) {
+        (Some(a), Some(b)) => BatteryLevel::Percent(a.max(b)),
+        (Some(a), None) => BatteryLevel::Percent(a),
+        (None, Some(b)) => BatteryLevel::Percent(b),
+        (None, None) => BatteryLevel::Unknown,
+    }
 }
 
 /// Formats bytes as uppercase spaced hex (for CLI diagnostics and logs).
@@ -354,6 +383,25 @@ mod tests {
         assert!(pkt.right_in_case);
         assert!(pkt.lid_open);
         assert_eq!(pkt.lid_open_counter, 3);
+    }
+
+    #[test]
+    fn airpods_max_uses_the_live_headset_nibble_instead_of_zero() {
+        // Lightning Max 0x200A: live side 100% (0xA), unused side 0.
+        let zero_side = parse_proximity_pairing(&[1, 0x0A, 0x20, 0x02, 0xA0, 0x00, 0x08, 0])
+            .expect("AirPods Max packet with a silent 0 nibble");
+        assert_eq!(zero_side.model, AirPodsModel::AirPodsMaxLightning);
+        assert_eq!(zero_side.left_battery, BatteryLevel::Percent(100));
+        assert_eq!(zero_side.right_battery, BatteryLevel::Percent(100));
+        assert!(!zero_side.left_in_case && !zero_side.right_in_case);
+        assert_eq!(zero_side.case_battery, BatteryLevel::Unknown);
+
+        // Common Max layout: live side 80%, unused side unknown 0xF.
+        let unknown_side = parse_proximity_pairing(&[1, 0x0A, 0x20, 0x22, 0x8F, 0x10, 0x08, 0])
+            .expect("AirPods Max packet with an unknown nibble");
+        assert_eq!(unknown_side.left_battery, BatteryLevel::Percent(80));
+        assert_eq!(unknown_side.right_battery, BatteryLevel::Percent(80));
+        assert!(unknown_side.left_charging && unknown_side.right_charging);
     }
 
     #[test]

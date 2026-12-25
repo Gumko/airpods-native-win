@@ -811,6 +811,7 @@ impl TelemetryFusion {
                 now,
             );
         }
+        self.unify_over_ear_battery();
 
         if !self.aap_wear_seen {
             self.snapshot.last_wear_signal_at = Some(now);
@@ -957,6 +958,32 @@ impl TelemetryFusion {
         events
     }
 
+    fn unify_over_ear_battery(&mut self) {
+        if !self.snapshot.model.capabilities().is_over_ear {
+            return;
+        }
+        let left = self.snapshot.left.level.as_percent();
+        let right = self.snapshot.right.level.as_percent();
+        let Some(level) = left.into_iter().chain(right).max() else {
+            return;
+        };
+        let charging = self.snapshot.left.charging || self.snapshot.right.charging;
+        let cached = self.snapshot.left.level_cached && self.snapshot.right.level_cached;
+        for pod in [&mut self.snapshot.left, &mut self.snapshot.right] {
+            pod.level = BatteryLevel::Percent(level);
+            pod.charging = charging;
+            pod.level_cached = cached;
+            if matches!(pod.ear_state, EarState::InCase) {
+                pod.ear_state = EarState::OutOfEar;
+            }
+        }
+        self.aap_left_live = self.aap_left_live || self.aap_right_live;
+        self.aap_right_live = self.aap_left_live;
+        self.snapshot.case_level = BatteryLevel::Unknown;
+        self.snapshot.case_charging = false;
+        self.snapshot.lid_open = false;
+    }
+
     fn apply_primary_role(&mut self, primary_is_left: bool) {
         let changed = self.aap_primary_is_left != primary_is_left;
         self.aap_primary_is_left = primary_is_left;
@@ -1044,6 +1071,7 @@ impl TelemetryFusion {
                         AapComponent::Unknown(_) => {}
                     }
                 }
+                self.unify_over_ear_battery();
 
                 if !self.aap_session_announced {
                     self.aap_session_announced = true;
@@ -1292,6 +1320,27 @@ mod tests {
     use super::*;
     use crate::aap::decode_aap_packet;
     use crate::ble::{parse_apple_manufacturer_data, parse_proximity_pairing};
+
+    #[test]
+    fn airpods_max_ble_and_aap_keep_one_headset_charge() {
+        let now = Instant::now();
+        let ble = parse_proximity_pairing(&[1, 0x0A, 0x20, 0x02, 0xA0, 0x00, 0x08, 0]).unwrap();
+        let mut f = TelemetryFusion::new(FusionConfig::default());
+        f.ingest_ble(&ble, -55, now).unwrap();
+        let snap = f.snapshot(now);
+        assert_eq!(snap.model, AirPodsModel::AirPodsMaxLightning);
+        assert_eq!(snap.left.level, BatteryLevel::Percent(100));
+        assert_eq!(snap.right.level, BatteryLevel::Percent(100));
+        assert_eq!(snap.min_pod_percent(), Some(100));
+
+        f.update_pnp(Some("AirPods Max".into()), Some(0x200A), true, true);
+        f.set_aap_status(true, false);
+        let battery = decode_aap_packet(&[4, 0, 4, 0, 4, 0, 2, 4, 1, 100, 2, 1, 2, 1, 0, 4, 1]).unwrap();
+        f.ingest_aap_event(&battery, now);
+        let snap = f.snapshot(now);
+        assert_eq!(snap.left.level, BatteryLevel::Percent(100));
+        assert_eq!(snap.right.level, BatteryLevel::Percent(100));
+    }
 
     #[test]
     fn late_ipc_client_uses_ble_until_each_aap_sensor_arrives() {

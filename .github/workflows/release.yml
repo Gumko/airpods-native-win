@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-and-release:
@@ -44,17 +45,40 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-airpods
+
+      - name: Check CI for this commit
+        id: ci
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $sha = git rev-parse HEAD
+          $runs = gh run list --workflow CI --commit $sha --json status,conclusion,url | ConvertFrom-Json
+          $ok = @($runs | Where-Object { $_.status -eq 'completed' -and $_.conclusion -eq 'success' })
+          if ($ok.Count -gt 0) {
+            Write-Host "CI already passed for $sha`: $($ok[0].url)"
+            "ci_ok=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Host "No successful CI run for $sha; running release checks."
+            "ci_ok=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
 
       - name: Run workspace tests
+        if: steps.ci.outputs.ci_ok != 'true'
         run: cargo test --workspace --locked
 
       - name: Run isolated regressions
+        if: steps.ci.outputs.ci_ok != 'true'
         run: python -X utf8 scripts/audit-regressions.py
 
       - name: Run Clippy
+        if: steps.ci.outputs.ci_ok != 'true'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Check PowerShell proxy helpers
+        if: steps.ci.outputs.ci_ok != 'true'
         shell: pwsh
         run: |
           $result = Invoke-Pester -Path ./scripts/aap-proxy-common.Tests.ps1 -PassThru

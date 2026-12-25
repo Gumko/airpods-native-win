@@ -563,6 +563,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                 eprintln!("[watchdog] Bluetooth driver restore error: {err}");
             }
         }
+        let _ = watchdog::ensure_bluetooth_radio_on();
     }
     if let Some(err) = fatal_err {
         return Err(err);

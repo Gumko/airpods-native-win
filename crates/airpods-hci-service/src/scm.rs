@@ -70,6 +70,7 @@ fn worker() -> Result<(), String> {
     let _guard = watchdog::acquire_proxy_guard()?;
     // At boot the USB device can appear after SCM starts us. PnP publishes
     // paired devices separately after BTHUSB returns from a driver switch.
+    let _ = watchdog::ensure_bluetooth_radio_on();
     let deadline = Instant::now() + Duration::from_secs(30);
     wait_for_pnp(
         deadline,
@@ -94,6 +95,9 @@ fn worker() -> Result<(), String> {
     let result = run_console(None, true);
     if result.is_err() && watchdog::load_backup().is_ok() {
         watchdog::restore_original_bluetooth_driver()?;
+    }
+    if result.is_err() {
+        let _ = watchdog::ensure_bluetooth_radio_on();
     }
     result
 }

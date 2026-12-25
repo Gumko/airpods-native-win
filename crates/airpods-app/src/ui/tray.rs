@@ -243,6 +243,26 @@ fn format_tray_tooltip(snap: &AirPodsSnapshot) -> String {
     let lc = if snap.left.charging { "⚡" } else { "" };
     let rc = if snap.right.charging { "⚡" } else { "" };
     let cc = if snap.case_charging { "⚡" } else { "" };
+    if snap.model.capabilities().is_over_ear {
+        let pct = snap
+            .left
+            .level
+            .as_percent()
+            .into_iter()
+            .chain(snap.right.level.as_percent())
+            .max();
+        return match pct {
+            Some(p) => {
+                let bolt = if snap.left.charging || snap.right.charging {
+                    "⚡"
+                } else {
+                    ""
+                };
+                format!("{} — {p}%{bolt}", snap.device_name)
+            }
+            None => snap.device_name.clone(),
+        };
+    }
     match (
         snap.left.level.as_percent(),
         snap.right.level.as_percent(),

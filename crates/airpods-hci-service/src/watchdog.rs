@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DIGCF_ALLCLASSES, DIGCF_PRESENT,
+    DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DI_QUIETINSTALL, DIGCF_ALLCLASSES, DIGCF_PRESENT,
     DIIDFLAG_INSTALLNULLDRIVER, DIINSTALLDEVICE_FLAGS, DiInstallDevice, SP_DEVINFO_DATA,
     SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W, SPDIT_CLASSDRIVER,
     SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SPDRP_SERVICE,
@@ -323,6 +323,65 @@ pub fn find_usbip_exe() -> Option<PathBuf> {
         .filter(|p| p.exists())
 }
 
+fn quiet_device_install(
+    dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    dev_data: Option<&SP_DEVINFO_DATA>,
+) -> Result<(), String> {
+    unsafe {
+        let mut params = SP_DEVINSTALL_PARAMS_W {
+            cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
+            ..Default::default()
+        };
+        let dev_ptr = dev_data.map(|d| d as *const SP_DEVINFO_DATA);
+        SetupDiGetDeviceInstallParamsW(dev_info, dev_ptr, &mut params)
+            .map_err(|e| format!("SetupDiGetDeviceInstallParamsW failed: {e}"))?;
+        params.Flags |= DI_QUIETINSTALL;
+        SetupDiSetDeviceInstallParamsW(dev_info, dev_ptr, &params)
+            .map_err(|e| format!("SetupDiSetDeviceInstallParamsW(quiet) failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn finish_driver_install(instance_id: &str, need_reboot: bool) -> Result<bool, String> {
+    if !need_reboot {
+        return Ok(false);
+    }
+    // Restart the adapter ourselves so Windows does not keep a reboot prompt
+    // after every boot-time WinUSB / USB hub driver switch.
+    checked_output(
+        Path::new("pnputil.exe"),
+        &["/restart-device", instance_id],
+    )?;
+    Ok(true)
+}
+
+/// Turns the Bluetooth radio back on after a failed takeover or driver restore.
+/// Windows can leave `BluetoothRadioState = 0` even when the adapter is healthy.
+pub fn ensure_bluetooth_radio_on() -> Result<(), String> {
+    use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+    let radios = Radio::GetRadiosAsync()
+        .and_then(|op| op.get())
+        .map_err(|e| format!("Radio::GetRadiosAsync failed: {e}"))?;
+    for radio in radios {
+        let kind = radio
+            .Kind()
+            .map_err(|e| format!("Radio.Kind failed: {e}"))?;
+        if kind != RadioKind::Bluetooth {
+            continue;
+        }
+        let state = radio
+            .State()
+            .map_err(|e| format!("Radio.State failed: {e}"))?;
+        if state != RadioState::On {
+            radio
+                .SetStateAsync(RadioState::On)
+                .and_then(|op| op.get())
+                .map_err(|e| format!("Radio.SetStateAsync(On) failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Issue #1: taking this composite MediaTek function away from the vendor
 /// stack can leave the physical radio in Code 43, even after rollback.
 pub fn check_takeover(instance_id: &str) -> Result<(), String> {
@@ -472,6 +531,7 @@ fn set_null_driver(instance_id: &str) -> Result<bool, String> {
                 Some(&mut dev_data),
             )
             .map_err(|e| format!("SetupDiOpenDeviceInfoW({instance_id}) failed: {e}"))?;
+            quiet_device_install(dev_info, Some(&dev_data))?;
 
             let mut need_reboot = windows::Win32::Foundation::BOOL(0);
             DiInstallDevice(
@@ -483,7 +543,7 @@ fn set_null_driver(instance_id: &str) -> Result<bool, String> {
                 Some(&mut need_reboot),
             )
             .map_err(|e| format!("DiInstallDevice(NULL driver) failed: {e}"))?;
-            Ok(need_reboot.as_bool())
+            finish_driver_install(instance_id, need_reboot.as_bool())
         })();
         let _ = SetupDiDestroyDeviceInfoList(dev_info);
         res
@@ -513,6 +573,7 @@ fn install_best_pnp_driver(instance_id: &str) -> Result<bool, String> {
                 Some(&mut dev_data),
             )
             .map_err(|e| format!("SetupDiOpenDeviceInfoW({instance_id}) failed: {e}"))?;
+            quiet_device_install(dev_info, Some(&dev_data))?;
 
             let mut need_reboot = windows::Win32::Foundation::BOOL(0);
             DiInstallDevice(
@@ -524,7 +585,7 @@ fn install_best_pnp_driver(instance_id: &str) -> Result<bool, String> {
                 Some(&mut need_reboot),
             )
             .map_err(|e| format!("DiInstallDevice(default PnP driver) failed: {e}"))?;
-            Ok(need_reboot.as_bool())
+            finish_driver_install(instance_id, need_reboot.as_bool())
         })();
         let _ = SetupDiDestroyDeviceInfoList(dev_info);
         res
@@ -547,6 +608,7 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
     }
     if current.current_service.eq_ignore_ascii_case("BTHUSB") {
         clear_watchdog_strikes();
+        let _ = ensure_bluetooth_radio_on();
         return Ok(format!(
             "Bluetooth adapter is already on native driver ({} / {}); no PnP change needed",
             current.friendly_name, current.current_inf
@@ -563,8 +625,7 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
     }
 
     match install_best_pnp_driver(instance_id) {
-        Ok(false) => {}
-        Ok(true) => return Err("Windows requested a reboot to restore Bluetooth".into()),
+        Ok(_) => {}
         Err(e) => {
             eprintln!("[watchdog] {e}, trying PnPUtil.");
             let pnputil = Path::new("pnputil.exe");
@@ -579,6 +640,7 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
             && adapter.current_service.eq_ignore_ascii_case("BTHUSB")
         {
             clear_watchdog_strikes();
+            let _ = ensure_bluetooth_radio_on();
             return Ok(format!(
                 "Restored native Bluetooth driver for {} ({})",
                 adapter.friendly_name, adapter.current_inf
@@ -630,7 +692,7 @@ pub fn probe_inbox_winusb_driver_nodes(
             SetupDiGetDeviceInstallParamsW(dev_info, None, &mut params)
                 .map_err(|e| format!("SetupDiGetDeviceInstallParamsW(set) failed: {e}"))?;
 
-            params.Flags |= DI_ENUMSINGLEINF;
+            params.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
             params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
             let inf_path = r"C:\Windows\INF\winusb.inf";
             let inf_w: Vec<u16> = inf_path.encode_utf16().collect();
@@ -720,11 +782,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
     // 3. Clear the existing Bluetooth Device Setup Class via NULL driver (standard usbipd-win pattern).
     let null_reboot = set_null_driver(&adapter.instance_id)?;
     if null_reboot {
-        let _ = install_best_pnp_driver(&adapter.instance_id);
-        return Err(
-            "Windows requested a reboot during NULL driver clear (another app held an open Bluetooth handle); restored native Bluetooth."
-                .to_string(),
-        );
+        eprintln!("[watchdog] NULL driver clear asked for a reboot; restarted the adapter quietly");
     }
     std::thread::sleep(std::time::Duration::from_millis(500));
 
@@ -760,7 +818,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
 
             let mut params = SP_DEVINSTALL_PARAMS_W {
                 cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
-                Flags: DI_ENUMSINGLEINF,
+                Flags: DI_ENUMSINGLEINF | DI_QUIETINSTALL,
                 FlagsEx: DI_FLAGSEX_ALLOWEXCLUDEDDRVS,
                 ..Default::default()
             };
@@ -847,9 +905,9 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
                 format!("DiInstallDevice(inbox winusb.inf) failed (run as Administrator): {e}")
             })?;
 
-            if need_reboot.as_bool() {
-                return Err(
-                    "Windows reported need_reboot=true while binding inbox WinUSB".to_string(),
+            if finish_driver_install(&adapter.instance_id, need_reboot.as_bool())? {
+                eprintln!(
+                    "[watchdog] WinUSB bind asked for a reboot; restarted the adapter quietly"
                 );
             }
 

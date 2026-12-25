@@ -83,20 +83,34 @@ impl LowBatteryNotifier {
             Language::En => ("Left", "Right", "Case"),
         };
 
-        check(
-            &mut self.left,
-            snap.left.level,
-            snap.left.level_cached,
-            snap.left.charging,
-            lbl_l,
-        );
-        check(
-            &mut self.right,
-            snap.right.level,
-            snap.right.level_cached,
-            snap.right.charging,
-            lbl_r,
-        );
+        if snap.model.capabilities().is_over_ear {
+            let headset = match lang {
+                Language::Ru => "Наушники",
+                Language::En => "Headset",
+            };
+            check(
+                &mut self.left,
+                snap.left.level,
+                snap.left.level_cached,
+                snap.left.charging,
+                headset,
+            );
+        } else {
+            check(
+                &mut self.left,
+                snap.left.level,
+                snap.left.level_cached,
+                snap.left.charging,
+                lbl_l,
+            );
+            check(
+                &mut self.right,
+                snap.right.level,
+                snap.right.level_cached,
+                snap.right.charging,
+                lbl_r,
+            );
+        }
         check(
             &mut self.case,
             snap.case_level,
