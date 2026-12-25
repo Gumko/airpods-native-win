@@ -510,6 +510,31 @@ pub const fn ear_state_label(lang: Language, st: EarState) -> &'static str {
     }
 }
 
+pub const fn wear_state_label(lang: Language, st: EarState, is_over_ear: bool) -> &'static str {
+    if !is_over_ear {
+        return ear_state_label(lang, st);
+    }
+    match (lang, st) {
+        (Language::Ru, EarState::InEar) => "Надеты",
+        (Language::Ru, EarState::OutOfEar) => "Сняты",
+        (Language::Ru, EarState::InCase) => "В чехле",
+        (Language::En, EarState::InEar) => "On Head",
+        (Language::En, EarState::OutOfEar) => "Off Head",
+        (Language::En, EarState::InCase) => "In Smart Case",
+        (_, EarState::Unknown) => "—",
+    }
+}
+
+pub const fn nc_off_head_hint(lang: Language, is_over_ear: bool) -> &'static str {
+    if !is_over_ear {
+        return tr(lang).nc_out_of_ear_hint;
+    }
+    match lang {
+        Language::Ru => "Сняты · наденьте для смены режима",
+        Language::En => "Off head · wear to change mode",
+    }
+}
+
 pub const fn auto_pause_label(lang: Language, mode: AutoPauseMode) -> &'static str {
     match (lang, mode) {
         (Language::Ru, AutoPauseMode::Off) => "Выкл",
@@ -518,6 +543,22 @@ pub const fn auto_pause_label(lang: Language, mode: AutoPauseMode) -> &'static s
         (Language::En, AutoPauseMode::Off) => "Off",
         (Language::En, AutoPauseMode::AllRemoved) => "All Out",
         (Language::En, AutoPauseMode::OneRemoved) => "One Out",
+    }
+}
+
+pub const fn auto_pause_label_for(
+    lang: Language,
+    mode: AutoPauseMode,
+    is_over_ear: bool,
+) -> &'static str {
+    if !is_over_ear {
+        return auto_pause_label(lang, mode);
+    }
+    match (lang, mode) {
+        (Language::Ru, AutoPauseMode::Off) => "Выкл",
+        (Language::Ru, _) => "При снятии",
+        (Language::En, AutoPauseMode::Off) => "Off",
+        (Language::En, _) => "When Removed",
     }
 }
 
@@ -587,5 +628,42 @@ pub const fn hold_duration_label(lang: Language, dur: Option<HoldDuration>) -> &
         (Language::En, Some(HoldDuration::Shorter)) => "Shorter",
         (Language::En, Some(HoldDuration::Shortest)) => "Shortest",
         (_, None) => "—",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn over_ear_labels_distinguish_headphones_from_earbuds() {
+        assert_eq!(wear_state_label(Language::Ru, EarState::InEar, true), "Надеты");
+        assert_eq!(wear_state_label(Language::Ru, EarState::OutOfEar, true), "Сняты");
+        assert_eq!(wear_state_label(Language::Ru, EarState::InCase, true), "В чехле");
+        assert_eq!(wear_state_label(Language::En, EarState::InEar, true), "On Head");
+        assert_eq!(wear_state_label(Language::En, EarState::OutOfEar, true), "Off Head");
+        assert_eq!(
+            wear_state_label(Language::En, EarState::InCase, true),
+            "In Smart Case"
+        );
+        assert_eq!(wear_state_label(Language::Ru, EarState::InEar, false), "В ухе");
+        assert_eq!(wear_state_label(Language::Ru, EarState::OutOfEar, false), "Вне уха");
+
+        assert_eq!(
+            auto_pause_label_for(Language::Ru, AutoPauseMode::AllRemoved, true),
+            "При снятии"
+        );
+        assert_eq!(
+            auto_pause_label_for(Language::En, AutoPauseMode::OneRemoved, true),
+            "When Removed"
+        );
+        assert_eq!(
+            auto_pause_label_for(Language::Ru, AutoPauseMode::Off, true),
+            "Выкл"
+        );
+        assert_eq!(
+            auto_pause_label_for(Language::Ru, AutoPauseMode::AllRemoved, false),
+            "Оба сняты"
+        );
     }
 }

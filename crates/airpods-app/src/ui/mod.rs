@@ -11,7 +11,8 @@ use std::mem::size_of;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -404,5 +405,100 @@ pub unsafe fn draw_airpods_glyph(
             radiusY: 1.55 * s,
         };
         rt.FillEllipse(&r_dot, detail_brush);
+    }
+}
+
+/// Draws a crisp vector pair of over-ear headphones (AirPods Max) inside `(x, y, size)`.
+pub unsafe fn draw_airpods_max_glyph(
+    rt: &ID2D1RenderTarget,
+    x: f32,
+    y: f32,
+    size: f32,
+    brush: &ID2D1SolidColorBrush,
+    detail_brush: &ID2D1SolidColorBrush,
+) {
+    let s = size / 24.0;
+    let arch_clip = D2D_RECT_F {
+        left: x,
+        top: y + 1.5 * s,
+        right: x + 24.0 * s,
+        bottom: y + 13.5 * s,
+    };
+    let arch = D2D1_ELLIPSE {
+        point: D2D_POINT_2F {
+            x: x + 12.0 * s,
+            y: y + 13.0 * s,
+        },
+        radiusX: 8.6 * s,
+        radiusY: 9.0 * s,
+    };
+    let l_cup = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x + 2.2 * s,
+            top: y + 11.2 * s,
+            right: x + 7.4 * s,
+            bottom: y + 21.0 * s,
+        },
+        radiusX: 2.4 * s,
+        radiusY: 2.4 * s,
+    };
+    let l_cushion = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x + 6.0 * s,
+            top: y + 12.8 * s,
+            right: x + 7.3 * s,
+            bottom: y + 19.4 * s,
+        },
+        radiusX: 0.7 * s,
+        radiusY: 0.7 * s,
+    };
+    let r_cup = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x + 16.6 * s,
+            top: y + 11.2 * s,
+            right: x + 21.8 * s,
+            bottom: y + 21.0 * s,
+        },
+        radiusX: 2.4 * s,
+        radiusY: 2.4 * s,
+    };
+    let r_cushion = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x + 16.7 * s,
+            top: y + 12.8 * s,
+            right: x + 18.0 * s,
+            bottom: y + 19.4 * s,
+        },
+        radiusX: 0.7 * s,
+        radiusY: 0.7 * s,
+    };
+
+    unsafe {
+        rt.PushAxisAlignedClip(&arch_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt.DrawEllipse(&arch, brush, 2.2 * s, None);
+        rt.PopAxisAlignedClip();
+        rt.FillRoundedRectangle(&l_cup, brush);
+        rt.FillRoundedRectangle(&l_cushion, detail_brush);
+        rt.FillRoundedRectangle(&r_cup, brush);
+        rt.FillRoundedRectangle(&r_cushion, detail_brush);
+    }
+}
+
+/// Draws either over-ear headphones (AirPods Max) or earbuds inside `(x, y, size)`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_device_glyph(
+    rt: &ID2D1RenderTarget,
+    x: f32,
+    y: f32,
+    size: f32,
+    is_over_ear: bool,
+    left_brush: &ID2D1SolidColorBrush,
+    right_brush: &ID2D1SolidColorBrush,
+    detail_brush: &ID2D1SolidColorBrush,
+) {
+    if is_over_ear {
+        unsafe { draw_airpods_max_glyph(rt, x, y, size, left_brush, detail_brush) };
+    } else {
+        unsafe { draw_airpods_glyph(rt, x, y, size, left_brush, right_brush, detail_brush) };
     }
 }

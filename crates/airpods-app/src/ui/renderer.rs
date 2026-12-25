@@ -1,10 +1,11 @@
 use crate::config::{AppConfig, AutoPauseMode, Language, WidgetMode, is_autostart_enabled};
 use crate::i18n::{
-    auto_pause_label, click_speed_label, ear_state_label, hold_duration_label,
-    listening_mode_label, mic_mode_label, tr, widget_mode_label,
+    auto_pause_label_for, click_speed_label, ear_state_label, hold_duration_label,
+    listening_mode_label, mic_mode_label, nc_off_head_hint, tr, wear_state_label,
+    widget_mode_label,
 };
 use crate::studio_runner::{StudioPhase, StudioSnapshot};
-use crate::ui::{Win11Theme, draw_airpods_glyph, with_alpha};
+use crate::ui::{Win11Theme, draw_device_glyph, with_alpha};
 use airpods_audio::{AudioStatusSnapshot, ChimeSide};
 use airpods_protocol::aap::{CYCLE_ADAPTIVE, CYCLE_ANC, CYCLE_OFF, CYCLE_TRANSPARENCY};
 use airpods_protocol::{AirPodsSnapshot, BatteryLevel, ListeningMode, MicMode, TelemetrySource};
@@ -291,18 +292,28 @@ impl FlyoutRenderer {
             let is_closed = snap.is_case_closed_away();
             let is_linked = snap.is_actively_linked();
             let is_conn = is_linked && !is_closed && snap.audio_endpoint_active;
-            let l_glyph_col = if is_closed || !is_linked || snap.left.level == BatteryLevel::Unknown
+            let is_over_ear = snap.model.capabilities().is_over_ear;
+            let headset_unknown =
+                snap.left.level == BatteryLevel::Unknown && snap.right.level == BatteryLevel::Unknown;
+            let l_glyph_col = if is_closed
+                || !is_linked
+                || if is_over_ear {
+                    headset_unknown
+                } else {
+                    snap.left.level == BatteryLevel::Unknown
+                }
             {
                 with_alpha(theme.text_muted, 0.50)
             } else {
                 theme.text_primary
             };
-            let r_glyph_col =
-                if is_closed || !is_linked || snap.right.level == BatteryLevel::Unknown {
-                    with_alpha(theme.text_muted, 0.50)
-                } else {
-                    theme.text_primary
-                };
+            let r_glyph_col = if is_over_ear {
+                l_glyph_col
+            } else if is_closed || !is_linked || snap.right.level == BatteryLevel::Unknown {
+                with_alpha(theme.text_muted, 0.50)
+            } else {
+                theme.text_primary
+            };
             if let (Ok(lb), Ok(rb), Ok(db), Ok(rt_base)) = (
                 rt.CreateSolidColorBrush(&l_glyph_col, None),
                 rt.CreateSolidColorBrush(&r_glyph_col, None),
@@ -322,7 +333,7 @@ impl FlyoutRenderer {
                 if let Ok(bg) = rt.CreateSolidColorBrush(&theme.card_bg, None) {
                     rt.FillRoundedRectangle(&badge, &bg);
                 }
-                draw_airpods_glyph(&rt_base, pad + 6.0, 20.0, 26.0, &lb, &rb, &db);
+                draw_device_glyph(&rt_base, pad + 6.0, 20.0, 26.0, is_over_ear, &lb, &rb, &db);
             }
 
             draw_str(
@@ -629,7 +640,7 @@ impl FlyoutRenderer {
                     if snap.left.level_cached && snap.right.level_cached {
                         format!("({})", s.cached)
                     } else {
-                        ear_state_label(cfg.language, snap.left.ear_state).to_string()
+                        wear_state_label(cfg.language, snap.left.ear_state, true).to_string()
                     }
                 } else if snap.left.level_cached {
                     s.in_case_cached.to_string()
@@ -883,7 +894,7 @@ impl FlyoutRenderer {
             s.nc_case_closed_hint.to_string()
         } else if snap.aap_connected {
             if !snap.any_in_ear() {
-                s.nc_out_of_ear_hint.to_string()
+                nc_off_head_hint(cfg.language, caps.is_over_ear).to_string()
             } else if !snap.both_in_ear() && snap.one_bud_anc == Some(false) {
                 format!(
                     "{} · {}",
@@ -922,7 +933,7 @@ impl FlyoutRenderer {
         let mut toggles = vec![
             (
                 s.auto_pause,
-                auto_pause_label(cfg.language, cfg.auto_pause).to_string(),
+                auto_pause_label_for(cfg.language, cfg.auto_pause, caps.is_over_ear).to_string(),
                 cfg.auto_pause != AutoPauseMode::Off,
                 UiAction::CycleAutoPause,
             ),
@@ -1664,7 +1675,11 @@ impl FlyoutRenderer {
         let rows = [
             (
                 s.mute_on_remove,
-                auto_pause_label(cfg.language, cfg.mute_on_remove),
+                auto_pause_label_for(
+                    cfg.language,
+                    cfg.mute_on_remove,
+                    snap.model.capabilities().is_over_ear,
+                ),
                 cfg.mute_on_remove != AutoPauseMode::Off,
                 UiAction::ToggleMuteOnRemove,
             ),

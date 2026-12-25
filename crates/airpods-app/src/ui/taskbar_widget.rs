@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, Language, WidgetMode};
 use crate::i18n::{listening_mode_short_label, tr};
 use crate::ui::{
-    WM_WIDGET_CLICK, WM_WIDGET_MCLICK, WM_WIDGET_RCLICK, Win11Theme, draw_airpods_glyph,
+    WM_WIDGET_CLICK, WM_WIDGET_MCLICK, WM_WIDGET_RCLICK, Win11Theme, draw_device_glyph,
     is_fullscreen_active, rgba_u8, window_dpi, with_alpha,
 };
 use airpods_protocol::{AirPodsSnapshot, BatteryLevel, EarState, ListeningMode};
@@ -258,6 +258,7 @@ struct WidgetRenderKey {
     listening_mode: ListeningMode,
     aap_connected: bool,
     classic_connected: bool,
+    is_over_ear: bool,
     rssi_dbm: Option<i16>,
 }
 
@@ -302,6 +303,7 @@ impl WidgetRenderKey {
             listening_mode: state.listening_mode,
             aap_connected: state.aap_connected,
             classic_connected: state.classic_connected,
+            is_over_ear: state.model.capabilities().is_over_ear,
             rssi_dbm: state.rssi_dbm,
         }
     }
@@ -885,20 +887,36 @@ impl TaskbarWidget {
                 WidgetVisualState::Off | WidgetVisualState::ClosedAway
             );
 
-            // Vector AirPods glyph (dims disconnected / closed side subtly!)
-            let left_col = if dimmed || state.left.level == BatteryLevel::Unknown {
-                fg_dim
-            } else if state.left.ear_state == EarState::InEar {
-                fg_primary
+            // Vector AirPods / Max glyph (dims disconnected / closed side subtly!)
+            let is_over_ear = state.model.capabilities().is_over_ear;
+            let (left_col, right_col) = if is_over_ear {
+                let col = if dimmed
+                    || (state.left.level == BatteryLevel::Unknown
+                        && state.right.level == BatteryLevel::Unknown)
+                {
+                    fg_dim
+                } else if state.any_in_ear() {
+                    fg_primary
+                } else {
+                    fg_secondary
+                };
+                (col, col)
             } else {
-                fg_secondary
-            };
-            let right_col = if dimmed || state.right.level == BatteryLevel::Unknown {
-                fg_dim
-            } else if state.right.ear_state == EarState::InEar {
-                fg_primary
-            } else {
-                fg_secondary
+                let l = if dimmed || state.left.level == BatteryLevel::Unknown {
+                    fg_dim
+                } else if state.left.ear_state == EarState::InEar {
+                    fg_primary
+                } else {
+                    fg_secondary
+                };
+                let r = if dimmed || state.right.level == BatteryLevel::Unknown {
+                    fg_dim
+                } else if state.right.ear_state == EarState::InEar {
+                    fg_primary
+                } else {
+                    fg_secondary
+                };
+                (l, r)
             };
 
             if let (Ok(lb), Ok(rb), Ok(db), Ok(rt_base)) = (
@@ -909,7 +927,7 @@ impl TaskbarWidget {
             ) {
                 let icon_sz = (h_dip - 10.0).clamp(16.0, 22.0);
                 let icon_y = (h_dip - icon_sz) * 0.5;
-                draw_airpods_glyph(&rt_base, 7.0, icon_y, icon_sz, &lb, &rb, &db);
+                draw_device_glyph(&rt_base, 7.0, icon_y, icon_sz, is_over_ear, &lb, &rb, &db);
             }
 
             let text_x = 32.0;
@@ -1253,9 +1271,9 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
         };
         let bot = if out_of_ear_off {
             if ru {
-                "Вне уха".to_string()
+                "Сняты".to_string()
             } else {
-                "Out of ear".to_string()
+                "Off head".to_string()
             }
         } else if state.listening_mode != ListeningMode::Unknown {
             listening_mode_short_label(lang, state.listening_mode).to_string()
@@ -2035,5 +2053,19 @@ mod tests {
             ("100%⚡".to_string(), "Подкл.".to_string())
         );
         assert_eq!(format_minimal_text(&s), "100%");
+
+        let mut s_off = s;
+        s_off.aap_connected = true;
+        s_off.left.charging = false;
+        s_off.right.charging = false;
+        s_off.listening_mode = ListeningMode::Off;
+        assert_eq!(
+            format_compact_lines_for_lang(&s_off, Language::Ru),
+            ("100%".to_string(), "Сняты".to_string())
+        );
+        assert_eq!(
+            format_compact_lines_for_lang(&s_off, Language::En),
+            ("100%".to_string(), "Off head".to_string())
+        );
     }
 }

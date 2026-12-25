@@ -2,7 +2,7 @@ use crate::config::Language;
 
 use super::taskbar_widget::{LayeredSurface, create_dc_render_target};
 use crate::ui::rgba_u8;
-use crate::ui::{Win11Theme, draw_airpods_glyph, window_dpi, with_alpha};
+use crate::ui::{Win11Theme, draw_device_glyph, window_dpi, with_alpha};
 use airpods_protocol::AirPodsModel;
 use airpods_protocol::{AirPodsSnapshot, BatteryLevel};
 use std::mem::size_of;
@@ -1089,7 +1089,16 @@ impl CaseOpenPopup {
                         rt.CreateSolidColorBrush(&surface, None),
                     ) {
                         brush.SetColor(&ink);
-                        draw_airpods_glyph(&base, 130., 106., 100., &brush, &brush, &details);
+                        draw_device_glyph(
+                            &base,
+                            130.,
+                            106.,
+                            100.,
+                            snap.model.capabilities().is_over_ear,
+                            &brush,
+                            &brush,
+                            &details,
+                        );
                     }
                 }
 
