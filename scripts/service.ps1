@@ -1,5 +1,5 @@
 #Requires -RunAsAdministrator
-param([Parameter(Mandatory)][ValidateSet('Prepare','Install','Remove','Restore','Verify')][string]$Action)
+param([Parameter(Mandatory)][ValidateSet('Prepare','Install','Remove','Restore','Verify','BleOnly')][string]$Action)
 $ErrorActionPreference = 'Stop'
 $name = 'AirPodsHci'
 $root = Join-Path $env:ProgramFiles 'AirPodsWin'
@@ -37,7 +37,16 @@ if ($Action -notin @('Install','Verify')) {
     }
     Wait-ProxyExit
     if ($service -or $Action -eq 'Restore') { Restore-NativeBluetooth }
-    if ($Action -eq 'Remove' -and $service) { Invoke-ScChecked delete $name }
+    if ($Action -in @('Remove','BleOnly') -and $service) { Invoke-ScChecked delete $name }
+    if ($Action -eq 'Remove') {
+        $lastErr = Join-Path $state 'last-service-error.txt'
+        if (Test-Path -LiteralPath $lastErr -PathType Leaf) {
+            Remove-Item -LiteralPath $lastErr -Force -ErrorAction SilentlyContinue
+        }
+        if ((Test-Path -LiteralPath $state -PathType Container) -and -not (Get-ChildItem -LiteralPath $state -Force -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $state -Force -ErrorAction SilentlyContinue
+        }
+    }
     exit 0
 }
 

@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%2011-24H2%E2%80%9326H2-0078d4?style=flat-square)](README.ru.md)
 [![Pure Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-f97316?style=flat-square)](Cargo.toml)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/3abfd7e156ecf238d35bbb2c7db9cc40b41d1d7dc8ad5bee2807f1545b2f48c4)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/d21f9a21b3bf3d7313079c9f8bf0764d334238e207485b5cc162a5253430e99b)
 
 <p>
   <a href="#быстрый-старт">Быстрый старт</a> •
@@ -163,7 +163,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 - **Геймпад Xbox, мышь и клавиатура на том же Bluetooth-адаптере:** `airpods-hci-service` перехватывает только ACL-соединение AirPods и приватный CID `0x7F01`; остальные Bluetooth-устройства проходят байт-в-байт без изменений.
 - **Аварийное восстановление штатного Bluetooth вручную:** при остановке службы OEM-драйвер возвращается автоматически. Для ручного отката запусти PowerShell от имени Администратора:
   ```powershell
-  & 'C:\Program Files\AirPodsWin\service.ps1' -Action Restore
+  & 'C:\Program Files\AirPodsWin\airpods-hci-service.exe' --setup restore
   # или из репозитория:
   .\scripts\EMERGENCY-RESTORE-BLUETOOTH.ps1
   ```
@@ -202,8 +202,8 @@ flowchart LR
 | Критерий | Статус | Подробности |
 | :--- | :--- | :--- |
 | **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 угроз** | Чистая проверка установщика `AirPods-Setup.exe` (`v0.4.0`) |
-| **VirusTotal** | ✅ **[Открыть отчёт (`v0.4.0`)](https://www.virustotal.com/gui/file/3abfd7e156ecf238d35bbb2c7db9cc40b41d1d7dc8ad5bee2807f1545b2f48c4)** | Автоматическая отправка из `release.yml` для каждого релиза |
-| **Hybrid Analysis** | ✅ **[Отчёт песочницы (`v0.4.0`)](https://hybrid-analysis.com/sample/3abfd7e156ecf238d35bbb2c7db9cc40b41d1d7dc8ad5bee2807f1545b2f48c4)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
+| **VirusTotal** | ✅ **[Открыть отчёт (`v0.4.7`)](https://www.virustotal.com/gui/file/d21f9a21b3bf3d7313079c9f8bf0764d334238e207485b5cc162a5253430e99b)** | Автоматическая отправка из `release.yml` для каждого релиза |
+| **Hybrid Analysis** | ✅ **[Отчёт песочницы (`v0.4.7`)](https://hybrid-analysis.com/sample/d21f9a21b3bf3d7313079c9f8bf0764d334238e207485b5cc162a5253430e99b)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
 | **Secure Boot и целостность ядра** | ✅ **Secure Boot ON** | Без самоподписных драйверов ядра и без Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Авто-проверка** | Точный хэш в `SHA256SUMS.txt` на странице каждого [**Релиза**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Приватность** | Без телеметрии | При запуске виджет запрашивает версию на GitHub. Звук и идентификаторы устройств не отправляются. |

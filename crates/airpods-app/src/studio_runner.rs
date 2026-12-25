@@ -17,18 +17,12 @@ use airpods_protocol::studio::{
     AAP_MIC_HEADER, HeadTracker, MotionRecord, OPENTRACK_DEFAULT_ADDR, encode_opentrack_udp,
     parse_aac_eld_access_units, parse_rtbuddy_motion_records,
 };
-use airpods_protocol::{AAP_IPC_PIPE_NAME, ClientToService, ServiceToClient, decode_hex};
+use airpods_protocol::{ServiceToClient, decode_hex};
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, ReadFile, WriteFile,
-};
-use windows::Win32::System::Pipes::PeekNamedPipe;
-use windows::core::PCWSTR;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StudioDesired {
@@ -270,10 +264,16 @@ impl Drop for StudioController {
     }
 }
 
-struct PipeGuard(HANDLE);
+struct PipeGuard(windows::Win32::Foundation::HANDLE);
 
 impl PipeGuard {
     fn open() -> Result<Self, String> {
+        use airpods_protocol::AAP_IPC_PIPE_NAME;
+        use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
+        };
+        use windows::core::PCWSTR;
         let wide: Vec<u16> = AAP_IPC_PIPE_NAME.encode_utf16().chain([0]).collect();
         let h = unsafe {
             CreateFileW(
@@ -294,6 +294,8 @@ impl PipeGuard {
     }
 
     fn send_studio(&self, mic: bool, motion: u8) -> Result<(), String> {
+        use airpods_protocol::ClientToService;
+        use windows::Win32::Storage::FileSystem::WriteFile;
         let mut line = serde_json::to_string(&ClientToService::Studio { mic, motion })
             .map_err(|e| format!("IPC serialize: {e}"))?;
         line.push('\n');
@@ -307,6 +309,8 @@ impl PipeGuard {
     }
 
     fn poll_lines(&self, buf: &mut Vec<u8>) -> Result<Vec<ServiceToClient>, String> {
+        use windows::Win32::Storage::FileSystem::ReadFile;
+        use windows::Win32::System::Pipes::PeekNamedPipe;
         let mut avail = 0u32;
         unsafe { PeekNamedPipe(self.0, None, 0, None, Some(&mut avail), None) }
             .map_err(|_| "Соединение со службой AirPodsHci прервано".to_string())?;
@@ -340,6 +344,7 @@ impl PipeGuard {
 
 impl Drop for PipeGuard {
     fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
         let _ = self.send_studio(false, 0);
         unsafe {
             let _ = CloseHandle(self.0);

@@ -3,6 +3,7 @@ mod ipc_server;
 mod l2cap_mitm;
 mod pcap;
 mod scm;
+mod setup;
 mod usbip_server;
 mod watchdog;
 mod winusb_host;
@@ -43,6 +44,8 @@ fn print_usage() {
          \n\
          USAGE:\n\
            airpods-hci-service --service                                  Windows Service Control Manager only\n\
+           airpods-hci-service --setup <prepare|install|ble-only|remove|restore|verify>\n\
+                                                                            Manage the AirPodsHci service & driver state (Admin)\n\
            airpods-hci-service --status                                   Read-only check of BT adapter, AirPods, usbip-win2 & backup\n\
            airpods-hci-service --bind-winusb                              Switch BT adapter to inbox Microsoft winusb.inf (Admin)\n\
            airpods-hci-service --restore-bluetooth                        Emergency restore of native Qualcomm/Windows BT driver (Admin)\n\
@@ -611,6 +614,17 @@ fn main() {
                 eprintln!("Windows SCM dispatch failed: {err}");
                 std::process::exit(1);
             }
+        }
+        "--setup" => {
+            let Some(sub) = args.next() else {
+                eprintln!("ERROR: Missing --setup action");
+                std::process::exit(2);
+            };
+            let Some(action) = setup::parse_setup_action(&sub) else {
+                eprintln!("ERROR: Unknown --setup action: {sub}");
+                std::process::exit(2);
+            };
+            std::process::exit(setup::run_setup(action));
         }
         "--probe-winusb-inf" => {
             let Some(adapter) = discover_usb_bt_adapter() else {

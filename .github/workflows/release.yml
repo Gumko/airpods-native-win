@@ -99,13 +99,31 @@ jobs:
         shell: pwsh
         run: ./scripts/build-installer.ps1
 
+      - name: Build AirPods-Portable-BLE.zip
+        shell: pwsh
+        run: |
+          $stage = "target\installer\portable"
+          Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -LiteralPath "target\release\airpods.exe" -Destination $stage
+          Copy-Item -LiteralPath "crates\airpods-app\assets\NOTICE.md" -Destination $stage
+          $zip = "target\installer\AirPods-Portable-BLE.zip"
+          Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+          Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+
       - name: Compute SHA-256 checksum
         id: hash
         shell: pwsh
         run: |
           $hash = (Get-FileHash -Path "target\installer\AirPods-Setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  AirPods-Setup.exe" | Set-Content -Path "target\installer\SHA256SUMS.txt" -Encoding Ascii
+          $portableHash = (Get-FileHash -Path "target\installer\AirPods-Portable-BLE.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$hash  AirPods-Setup.exe",
+            "$portableHash  AirPods-Portable-BLE.zip"
+          ) | Set-Content -Path "target\installer\SHA256SUMS.txt" -Encoding Ascii
           echo "sha256=$hash" >> $env:GITHUB_OUTPUT
+          echo "portable_sha256=$portableHash" >> $env:GITHUB_OUTPUT
           echo "vt_url=https://www.virustotal.com/gui/file/$hash" >> $env:GITHUB_OUTPUT
           echo "ha_url=https://hybrid-analysis.com/sample/$hash" >> $env:GITHUB_OUTPUT
 
@@ -156,6 +174,8 @@ jobs:
             "### Download & Verification",
             "- **File:** ``AirPods-Setup.exe`` (Windows 11 x64 installer — app + `AirPodsHci` Windows service)",
             "- **SHA-256:** ``${{ steps.hash.outputs.sha256 }}``",
+            "- **Portable (BLE-only, no installer / no admin):** ``AirPods-Portable-BLE.zip``",
+            "- **Portable SHA-256:** ``${{ steps.hash.outputs.portable_sha256 }}``",
             "- **VirusTotal:** [View Scan Report](${{ steps.hash.outputs.vt_url }})",
             "- **Hybrid Analysis:** [View Sandbox Report](${{ steps.hash.outputs.ha_url }})"
           )
@@ -171,5 +191,5 @@ jobs:
           $title = "AirPods Native for Windows $tag"
           & gh release view $tag --json url,isDraft 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists" }
-          & gh release create $tag target/installer/AirPods-Setup.exe target/installer/SHA256SUMS.txt --verify-tag --title $title --notes-file target/installer/release-body.md
+          & gh release create $tag target/installer/AirPods-Setup.exe target/installer/AirPods-Portable-BLE.zip target/installer/SHA256SUMS.txt --verify-tag --title $title --notes-file target/installer/release-body.md
           if ($LASTEXITCODE) { throw 'Release creation failed' }
