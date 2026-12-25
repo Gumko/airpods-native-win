@@ -1,12 +1,9 @@
-# AirPods Native for Windows v0.4.12
+# AirPods Native for Windows v0.4.13
 
-### WinGet & Silent Installer Compatibility
-- Added `skipifsilent` to the post-install `airpods.exe` launch so unattended silent installs (`/VERYSILENT`) do not start a tray process in sandboxed package-manager pipelines.
-- Set a locale-independent `UninstallDisplayName=AirPods Native for Windows` so Add/Remove Programs entries stay consistent across Windows display languages and WinGet validation.
-- Replaced modal `MsgBox` dialogs in `InitializeUninstall()` with `SuppressibleMsgBox` so unattended silent uninstalls never hang waiting for interactive input.
-
-### Security & Code Signing
-- Added a formal SignPath Foundation **Code Signing Policy** section to [`SECURITY.md`](SECURITY.md) covering GitHub-hosted build provenance, first-party signing scope, maintainer approval roles, and privacy guarantees.
+### Taskbar Widgets Protocol & Coexistence
+- Added full **Taskbar Widgets protocol v1** (`HKCU\Software\TaskbarWidgets\v1`) support under widget ID `gumko.airpods-native` (`Min = 66`, `Want = 66..156`), including adaptive layout shrinking (`Detailed` → `Compact` → `Minimal`) and `Hidden` support, plus repository manifest `taskbar-widget.json` ([issue #5](https://github.com/Gumko/airpods-native-win/issues/5)).
+- Zero UIA overhead when running solo (leader measurement only runs on a background thread when another live protocol widget is present on the same monitor).
+- Upgraded the non-protocol fallback scanner (`find_leftmost_sibling_widget_left`) to detect non-Explorer, non-cloaked `GW_CHILD` taskbar widgets (such as Barograph and BatteryHub) up to one-third of the taskbar width.
 
 ### Installation and limitations
 - Without usbip-win2 (or when BLE-only is selected in setup), AirPods Native runs in BLE mode without touching the Bluetooth driver.
