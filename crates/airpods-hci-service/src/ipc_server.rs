@@ -279,6 +279,10 @@ impl IpcServer {
         self.broadcast(ServiceToClient::IncomingAclRequest);
     }
 
+    pub fn broadcast_diag(&self, message: String) {
+        self.broadcast(ServiceToClient::Diagnostic { message });
+    }
+
     pub fn broadcast_status(&self, status: ServiceToClient) {
         if let Ok(mut guard) = self.last_status.lock() {
             guard.update(status.clone());

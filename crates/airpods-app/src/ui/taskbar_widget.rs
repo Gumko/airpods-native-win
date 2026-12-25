@@ -179,7 +179,7 @@ fn decide_protocol_placement(layout: &ProtocolLayout, hidden_by_user: bool) -> P
 }
 
 fn run_protocol_worker(host_raw: isize, shared: Arc<Mutex<ProtocolShared>>, stop: Arc<AtomicBool>) {
-    let widget = match Widget::register(PROTOCOL_WIDGET_ID) {
+    let mut widget = match Widget::register(PROTOCOL_WIDGET_ID) {
         Ok(w) => w,
         Err(err) => {
             crate::log_line(&format!(

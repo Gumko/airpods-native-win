@@ -131,7 +131,8 @@ begin
         ServiceDetail := 'MediaTek 13D3:3563 is not supported by Tier 1 (GitHub #1). The native Bluetooth driver was retained.'
       else
         ServiceDetail := 'usbip-win2 was not found. For Tier 1 install vadimgrn.usbip-win2 and run setup again.';
-      SuppressibleMsgBox('AirPods installed in BLE battery mode.' + #13#10 + ServiceDetail, mbInformation, MB_OK, IDOK);
+      if not WizardSilent() then
+        SuppressibleMsgBox('AirPods installed in BLE battery mode.' + #13#10 + ServiceDetail, mbInformation, MB_OK, IDOK);
       Result := True;
     end;
   end;
@@ -158,7 +159,7 @@ begin
     else
       Action := 'install';
     ServiceFailed := not RunServiceSetup(ExpandConstant('{app}\airpods-hci-service.exe'), Action);
-    if ServiceFailed then
+    if ServiceFailed and (not WizardSilent()) then
       SuppressibleMsgBox('Bluetooth service startup failed. See setup log and ProgramData\AirPodsWin\last-service-error.txt.' + #13#10 + ServiceDetail,mbError,MB_OK,IDOK);
   end;
 end;
@@ -167,10 +168,11 @@ function InitializeUninstall(): Boolean;
 begin
   Result := not CheckForMutexes('Local\AirPodsNativeWinMutex');
   if not Result then begin
-    SuppressibleMsgBox('Exit AirPods from the system tray first.',mbError,MB_OK,IDOK);
+    if not UninstallSilent() then
+      SuppressibleMsgBox('Exit AirPods from the system tray first.',mbError,MB_OK,IDOK);
     exit;
   end;
   Result := RunServiceSetup(ExpandConstant('{app}\airpods-hci-service.exe'), 'remove');
-  if not Result then
+  if (not Result) and (not UninstallSilent()) then
     SuppressibleMsgBox('Failed to restore native Bluetooth. The recovery tools were kept.',mbError,MB_OK,IDOK);
 end;

@@ -25,6 +25,10 @@ const HCI_EVT_DISCONN_COMPLETE: u8 = 0x05;
 const HCI_EVT_ENCRYPTION_CHANGE: u8 = 0x08;
 const HCI_EVT_COMMAND_COMPLETE: u8 = 0x0E;
 const HCI_EVT_NUM_COMPLETED_PACKETS: u8 = 0x13;
+const HCI_EVT_SYNC_CONN_COMPLETE: u8 = 0x2C;
+
+const AVDTP_PSM: u16 = 0x0019;
+const AVDTP_SET_CONFIGURATION: u8 = 0x03;
 
 // L2CAP Signaling Command Codes
 const L2CAP_CMD_REJECT: u8 = 0x01;
@@ -134,6 +138,12 @@ pub struct L2capMitm {
     tx_queue: VecDeque<Vec<u8>>,
     /// Decoded inbound raw AAP payloads ready to broadcast to Named Pipe IPC clients.
     inbound_aap: VecDeque<Vec<u8>>,
+    /// Pending Windows L2CAP `CONN_REQ` `(sig_id, scid)` for AVDTP (`PSM 0x0019`).
+    avdtp_pending_sig: Option<(u8, u16)>,
+    /// Remote CID of the AVDTP signaling channel (first `PSM 0x0019` channel on target link).
+    avdtp_sig_remote: Option<u16>,
+    /// Non-PII audio diagnostics (`AVDTP SET_CONFIGURATION` codec / `HCI SCO 0x2C`).
+    diag_events: VecDeque<String>,
     pub packets_rx: u64,
     pub packets_tx: u64,
 }
@@ -170,6 +180,9 @@ impl L2capMitm {
             pending_incoming_acl: false,
             tx_queue: VecDeque::new(),
             inbound_aap: VecDeque::new(),
+            avdtp_pending_sig: None,
+            avdtp_sig_remote: None,
+            diag_events: VecDeque::new(),
             packets_rx: 0,
             packets_tx: 0,
         }
@@ -346,7 +359,9 @@ impl L2capMitm {
             return false;
         }
         let data = &acl[4..];
-        self.windows_fragment_remaining = match (flags >> 12) & 3 {
+        let pb = (flags >> 12) & 3;
+        self.inspect_windows_avdtp_tx(pb, data);
+        self.windows_fragment_remaining = match pb {
             1 => self.windows_fragment_remaining.saturating_sub(data.len()),
             0 | 2 if data.len() >= 2 => {
                 let total = 4 + u16::from_le_bytes([data[0], data[1]]) as usize;
@@ -395,6 +410,51 @@ impl L2capMitm {
         self.inbound_aap.clear();
         self.rx_reassembly.clear();
         self.rx_buffering_for_us = false;
+        self.avdtp_pending_sig = None;
+        self.avdtp_sig_remote = None;
+    }
+
+    pub fn drain_diag_events(&mut self) -> Vec<String> {
+        self.diag_events.drain(..).collect()
+    }
+
+    fn inspect_windows_avdtp_tx(&mut self, pb: u16, data: &[u8]) {
+        if !matches!(pb, 0 | 2) || data.len() < 4 {
+            return;
+        }
+        let l2cap_len = u16::from_le_bytes([data[0], data[1]]) as usize;
+        let cid = u16::from_le_bytes([data[2], data[3]]);
+        let pdu = &data[4..];
+        if pdu.len() < l2cap_len {
+            return;
+        }
+        let pdu = &pdu[..l2cap_len];
+        if cid == L2CAP_SIGNALING_CID {
+            let mut off = 0usize;
+            while off + 4 <= pdu.len() {
+                let code = pdu[off];
+                let id = pdu[off + 1];
+                let clen = u16::from_le_bytes([pdu[off + 2], pdu[off + 3]]) as usize;
+                if off + 4 + clen > pdu.len() {
+                    break;
+                }
+                if code == L2CAP_CONN_REQ && clen >= 4 {
+                    let psm = u16::from_le_bytes([pdu[off + 4], pdu[off + 5]]);
+                    let scid = u16::from_le_bytes([pdu[off + 6], pdu[off + 7]]);
+                    if psm == AVDTP_PSM && self.avdtp_sig_remote.is_none() {
+                        self.avdtp_pending_sig = Some((id, scid));
+                    }
+                }
+                off += 4 + clen;
+            }
+        } else if self.avdtp_sig_remote == Some(cid)
+            && pdu.len() >= 4
+            && (pdu[0] & 0x0F) == 0
+            && (pdu[1] & 0x3F) == AVDTP_SET_CONFIGURATION
+            && let Some(msg) = describe_avdtp_set_configuration(&pdu[4..])
+        {
+            self.diag_events.push_back(msg);
+        }
     }
 
     pub fn pop_inbound_aap(&mut self) -> Option<Vec<u8>> {
@@ -546,6 +606,16 @@ impl L2capMitm {
                     && (!self.in_flight.is_empty() || !self.other_classic_in_flight.is_empty()) =>
             {
                 self.reconcile_completed_packets_event(evt)
+            }
+            HCI_EVT_SYNC_CONN_COMPLETE if params.len() >= 17 => {
+                // params: [status(1), handle(2 LE), bd_addr(6 LE), link_type(1), ..., air_mode(1 at 16)]
+                if params[3..9] == self.target_bd_addr {
+                    self.diag_events.push_back(format!(
+                        "HCI SCO 0x2C status=0x{:02X} link_type={} air_mode={}",
+                        params[0], params[9], params[16]
+                    ));
+                }
+                MitmEventAction::Forward(evt.to_vec())
             }
             _ => MitmEventAction::Forward(evt.to_vec()),
         }
@@ -748,6 +818,12 @@ impl L2capMitm {
                 let scid = u16::from_le_bytes([data[2], data[3]]);
                 let result = u16::from_le_bytes([data[4], data[5]]);
                 if scid != LOCAL_AAP_CID {
+                    if self.avdtp_pending_sig == Some((id, scid)) && result != 0x0001 {
+                        self.avdtp_pending_sig = None;
+                        if result == 0x0000 && self.avdtp_sig_remote.is_none() {
+                            self.avdtp_sig_remote = Some(dcid);
+                        }
+                    }
                     return false;
                 }
                 if let L2capState::ConnReqSent { sig_id } = self.state
@@ -1017,6 +1093,37 @@ fn build_acl_l2cap_rx(handle: u16, cid: u16, body: &[u8]) -> Vec<u8> {
     acl.extend_from_slice(&cid.to_le_bytes());
     acl.extend_from_slice(body);
     acl
+}
+
+fn describe_avdtp_set_configuration(caps: &[u8]) -> Option<String> {
+    let mut off = 0usize;
+    while off + 2 <= caps.len() {
+        let cat = caps[off];
+        let len = caps[off + 1] as usize;
+        if off + 2 + len > caps.len() {
+            break;
+        }
+        let body = &caps[off + 2..off + 2 + len];
+        if cat == 0x07 && body.len() >= 2 {
+            let codec = body[1];
+            return Some(match codec {
+                0x00 if body.len() >= 6 => format!(
+                    "A2DP AVDTP SET_CONFIGURATION: SBC bitpool={}..{}",
+                    body[4], body[5]
+                ),
+                0x02 if body.len() >= 8 => {
+                    let vbr = (body[5] & 0x80) != 0;
+                    let bitrate = (u32::from(body[5] & 0x7F) << 16)
+                        | (u32::from(body[6]) << 8)
+                        | u32::from(body[7]);
+                    format!("A2DP AVDTP SET_CONFIGURATION: AAC bitrate={bitrate} vbr={vbr}")
+                }
+                other => format!("A2DP AVDTP SET_CONFIGURATION: codec=0x{other:02X}"),
+            });
+        }
+        off += 2 + len;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1648,5 +1755,43 @@ mod tests {
         assert!(!m.rewrite_hci_command(&mut flush_safe));
         let mut ext_safe = [0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x01, 0x12, 0x00, 0x12, 0x00];
         assert!(!m.rewrite_hci_command(&mut ext_safe));
+    }
+
+    #[test]
+    fn logs_avdtp_codec_and_sco_diagnostics_without_pii() {
+        let mut m = L2capMitm::new(0xAABB_CCDD_EEFF);
+        m.acl_handle = Some(0x0002);
+
+        // Windows opens AVDTP signaling channel (PSM 0x0019, SCID 0x0041) -> remote DCID 0x0055
+        let sig_req = make_acl_rx(0x0002, L2CAP_SIGNALING_CID, &[0x02, 0x11, 0x04, 0x00, 0x19, 0x00, 0x41, 0x00]);
+        m.begin_windows_tx(&sig_req);
+        let sig_rsp = make_acl_rx(0x0002, L2CAP_SIGNALING_CID, &[0x03, 0x11, 0x08, 0x00, 0x55, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(m.on_acl_rx(&sig_rsp), MitmAclRxAction::Forward);
+
+        // AVDTP SET_CONFIGURATION with SBC bitpool 2..35
+        let sbc_cfg = make_acl_rx(0x0002, 0x0055, &[0x00, 0x03, 0x04, 0x04, 0x07, 0x06, 0x00, 0x00, 0x21, 0x15, 0x02, 0x23]);
+        m.begin_windows_tx(&sbc_cfg);
+
+        // AVDTP SET_CONFIGURATION with AAC 256000 bps VBR
+        let aac_cfg = make_acl_rx(0x0002, 0x0055, &[0x10, 0x03, 0x04, 0x04, 0x07, 0x08, 0x00, 0x02, 0x80, 0x01, 0x8C, 0x83, 0xE8, 0x00]);
+        m.begin_windows_tx(&aac_cfg);
+
+        // HCI Synchronous Connection Complete (0x2C) for target BD_ADDR
+        let sco = [
+            HCI_EVT_SYNC_CONN_COMPLETE, 17, 0x00, 0x09, 0x00,
+            0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA,
+            0x02, 0x00, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0x03,
+        ];
+        let _ = m.on_hci_event(&sco);
+
+        let diags = m.drain_diag_events();
+        assert_eq!(
+            diags,
+            vec![
+                "A2DP AVDTP SET_CONFIGURATION: SBC bitpool=2..35",
+                "A2DP AVDTP SET_CONFIGURATION: AAC bitrate=256000 vbr=true",
+                "HCI SCO 0x2C status=0x00 link_type=2 air_mode=3",
+            ]
+        );
     }
 }

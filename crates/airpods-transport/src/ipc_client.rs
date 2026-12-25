@@ -339,6 +339,9 @@ fn ipc_client_loop(
                             log("AAP IPC: incoming Classic ACL request".to_string());
                             on_incoming_acl();
                         }
+                        Ok(ServiceToClient::Diagnostic { message }) => {
+                            log(format!("HCI diag: {message}"));
+                        }
                         Ok(ServiceToClient::AapFrame { hex }) => {
                             if let Some(raw) = decode_hex(&hex)
                                 && let Some(ev) = decode_aap_packet(&raw)

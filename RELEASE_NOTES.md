@@ -1,9 +1,14 @@
-# AirPods Native for Windows v0.4.13
+# AirPods Native for Windows v0.4.14
 
-### Taskbar Widgets Protocol & Coexistence
-- Added full **Taskbar Widgets protocol v1** (`HKCU\Software\TaskbarWidgets\v1`) support under widget ID `gumko.airpods-native` (`Min = 66`, `Want = 66..156`), including adaptive layout shrinking (`Detailed` → `Compact` → `Minimal`) and `Hidden` support, plus repository manifest `taskbar-widget.json` ([issue #5](https://github.com/Gumko/airpods-native-win/issues/5)).
-- Zero UIA overhead when running solo (leader measurement only runs on a background thread when another live protocol widget is present on the same monitor).
-- Upgraded the non-protocol fallback scanner (`find_leftmost_sibling_widget_left`) to detect non-Explorer, non-cloaked `GW_CHILD` taskbar widgets (such as Barograph and BatteryHub) up to one-third of the taskbar width.
+### Taskbar Widgets Protocol & CPU Fix
+- Fixed ~94% single-core CPU spin in the `taskbar-widgets-v1` thread when running alongside Barograph (`OpenProcess` now requests `PROCESS_SYNCHRONIZE` for waitable handles, falls back without waiting when access is denied, and sleeps on `WAIT_FAILED`) ([issue #5](https://github.com/Gumko/airpods-native-win/issues/5)).
+- Reopens `HKCU\Software\TaskbarWidgets\v1` handles and re-publishes `Started`, `Pid`, and last monitor widths if the registry key is deleted while running.
+
+### WinGet Unattended Installer Fix
+- Guarded post-install BLE-mode/error and uninstall dialogs with `WizardSilent()` / `UninstallSilent()` so `/SILENT` installs (such as WinGet `silentWithProgress` on Bluetooth-less sandboxes) never hang on a modal box.
+
+### Audio Diagnostics (Issue #3)
+- Added non-PII `HCI diag:` logging in `airpods.log` for negotiated A2DP codecs (`AVDTP SET_CONFIGURATION`: AAC bitrate/VBR or SBC bitpool) and `HCI SCO 0x2C` events to diagnose persistent low-bitrate playback reports on AirPods 4 ANC ([issue #3](https://github.com/Gumko/airpods-native-win/issues/3)).
 
 ### Installation and limitations
 - Without usbip-win2 (or when BLE-only is selected in setup), AirPods Native runs in BLE mode without touching the Bluetooth driver.

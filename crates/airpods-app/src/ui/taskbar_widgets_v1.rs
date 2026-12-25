@@ -18,7 +18,7 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME, HANDLE, HWND,
-    RECT, STILL_ACTIVE, WAIT_OBJECT_0, WIN32_ERROR,
+    RECT, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -37,7 +37,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes,
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForMultipleObjects,
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
@@ -548,9 +548,21 @@ fn check_alive(pid: Option<u32>, expected_started: Option<u64>) -> (bool, Option
     if pid == 0 {
         return (false, None);
     }
-    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(h) => OwnedHandle(h),
-        Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => return (true, None),
+    let (handle, waitable) = match unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    } {
+        Ok(h) => (OwnedHandle(h), true),
+        Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+                Ok(h) => (OwnedHandle(h), false),
+                Err(e2) if e2.code() == ERROR_ACCESS_DENIED.to_hresult() => return (true, None),
+                Err(_) => return (false, None),
+            }
+        }
         Err(_) => return (false, None),
     };
     let mut exit_code = 0u32;
@@ -562,7 +574,7 @@ fn check_alive(pid: Option<u32>, expected_started: Option<u64>) -> (bool, Option
     if process_started(handle.0) != Some(expected) {
         return (false, None);
     }
-    (true, Some(handle))
+    (true, if waitable { Some(handle) } else { None })
 }
 
 pub struct Snapshot {
@@ -588,6 +600,7 @@ pub struct Widget {
     pid: u32,
     started: u64,
     event: OwnedHandle,
+    last_width: Option<(String, u32, u32)>,
 }
 
 impl Widget {
@@ -614,6 +627,7 @@ impl Widget {
             pid,
             started,
             event: OwnedHandle(ev),
+            last_width: None,
         })
     }
 
@@ -629,22 +643,45 @@ impl Widget {
         }
     }
 
-    fn ensure_own_registered(&self) {
+    fn ensure_own_registered(&mut self) {
         if self.own.dword("", "Pid") != Some(self.pid) {
+            // If the whole `v1` key (or `Widgets\<id>`) was deleted at runtime, old HKEY
+            // handles stay orphaned and writes fail with ERROR_KEY_DELETED; reopen first.
+            if let Ok(root) = RegKey::create(HKEY_CURRENT_USER, ROOT)
+                && let Ok(own) = RegKey::create(root.0, &format!(r"Widgets\{}", self.id))
+            {
+                self.root = root;
+                self.own = own;
+                self.arm_notify();
+            }
             let _ = self.own.set_qword_if_changed("", "Started", self.started);
             let _ = self.own.set_dword_if_changed("", "Pid", self.pid);
+            if let Some((ref mon, want, min)) = self.last_width {
+                let sub = format!(r"Monitors\{mon}");
+                let _ = self.own.set_dword_if_changed(&sub, "Min", min);
+                let _ = self.own.set_dword_if_changed(&sub, "Want", want);
+            }
         }
     }
 
-    pub fn set_width(&self, monitor: &str, want: u32, min: u32) -> io::Result<()> {
+    pub fn set_width(&mut self, monitor: &str, want: u32, min: u32) -> io::Result<()> {
         let sub = format!(r"Monitors\{monitor}");
         let want = want.min(layout::MAX_WIDTH);
         let min = min.clamp(1, want.max(1));
         self.own.set_dword_if_changed(&sub, "Min", min)?;
-        self.own.set_dword_if_changed(&sub, "Want", want)
+        self.own.set_dword_if_changed(&sub, "Want", want)?;
+        self.last_width = Some((monitor.to_string(), want, min));
+        Ok(())
     }
 
-    pub fn remove_monitor(&self, monitor: &str) -> io::Result<()> {
+    pub fn remove_monitor(&mut self, monitor: &str) -> io::Result<()> {
+        if self
+            .last_width
+            .as_ref()
+            .is_some_and(|(m, _, _)| m == monitor)
+        {
+            self.last_width = None;
+        }
         self.own.delete_tree(&format!(r"Monitors\{monitor}"))
     }
 
@@ -654,7 +691,7 @@ impl Widget {
         self.root.set_dword_if_changed(&sub, "Reserved", reserved)
     }
 
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn snapshot(&mut self) -> Snapshot {
         // Arm before reading so no change between read and wait is missed (SPEC.md §5).
         self.arm_notify();
         self.ensure_own_registered();
@@ -742,6 +779,10 @@ impl Widget {
         }
         let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
         let res = unsafe { WaitForMultipleObjects(&wait_handles, false, ms) };
+        if res == WAIT_FAILED {
+            std::thread::sleep(timeout.min(Duration::from_millis(500)));
+            return false;
+        }
         res.0 < WAIT_OBJECT_0.0 + wait_handles.len() as u32
     }
 }
@@ -1360,5 +1401,17 @@ mod tests {
         for dpi in [96, 120, 144, 168, 192, 241] {
             assert_eq!(to_physical(1000, dpi, &a).0, to_physical(1000, dpi, &b).1);
         }
+    }
+
+    #[test]
+    fn check_alive_returns_synchronizable_handle_for_wait() {
+        let pid = unsafe { GetCurrentProcessId() };
+        let started = process_started(unsafe { GetCurrentProcess() }).expect("started");
+        let (alive, handle) = check_alive(Some(pid), Some(started));
+        assert!(alive);
+        let handle = handle.expect("waitable handle with PROCESS_SYNCHRONIZE");
+        let ev = OwnedHandle(unsafe { CreateEventW(None, false, false, PCWSTR::null()) }.unwrap());
+        let res = unsafe { WaitForMultipleObjects(&[ev.0, handle.0], false, 0) };
+        assert_ne!(res, WAIT_FAILED);
     }
 }

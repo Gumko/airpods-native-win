@@ -677,6 +677,7 @@ fn run_urb_loop(
     let run_out = Arc::clone(&running);
     let pcap_out = Arc::clone(&pcap);
     let writer_out = Arc::clone(&writer);
+    let ipc_out = Arc::clone(&ipc);
     let out_worker = thread::Builder::new()
         .name("usbip-bulk-out-fifo".to_string())
         .spawn(move || {
@@ -718,8 +719,14 @@ fn run_urb_loop(
                             &job.data,
                         );
                     }
-                    if let Ok(mut m) = mitm_out.lock() {
+                    let diags = if let Ok(mut m) = mitm_out.lock() {
                         tracked = m.begin_windows_tx(&job.data);
+                        m.drain_diag_events()
+                    } else {
+                        Vec::new()
+                    };
+                    for msg in diags {
+                        ipc_out.broadcast_diag(msg);
                     }
                 } else {
                     println!(
@@ -1064,7 +1071,7 @@ fn run_in_pipe_reader(
                 }
                 ipc.broadcast_ble_proximity(rssi, tlv);
             });
-            let (action, state_changed, incoming_acl, wake_out) = mitm
+            let (action, state_changed, incoming_acl, wake_out, diags) = mitm
                 .lock()
                 .map(|mut m| {
                     // Exclude le_scan_enabled from state_changed so scan toggles piggyback on
@@ -1078,6 +1085,7 @@ fn run_in_pipe_reader(
                     let prev_in_flight = m.total_classic_in_flight();
                     let act = m.on_hci_event(slice);
                     let incoming = m.take_incoming_acl_request();
+                    let diags = m.drain_diag_events();
                     let next = (
                         m.is_aap_open(),
                         m.acl_handle(),
@@ -1086,16 +1094,25 @@ fn run_in_pipe_reader(
                     );
                     let wake =
                         m.has_pending_aap_tx() || m.total_classic_in_flight() < prev_in_flight;
-                    (act, prev != next, incoming, wake)
+                    (act, prev != next, incoming, wake, diags)
                 })
                 .unwrap_or_else(|_| {
-                    (MitmEventAction::Forward(slice.to_vec()), false, false, false)
+                    (
+                        MitmEventAction::Forward(slice.to_vec()),
+                        false,
+                        false,
+                        false,
+                        Vec::new(),
+                    )
                 });
             if wake_out {
                 out_queue.notify_all();
             }
             if incoming_acl {
                 ipc.broadcast_incoming_acl();
+            }
+            for msg in diags {
+                ipc.broadcast_diag(msg);
             }
             publish_mitm_status_throttled(mitm, ipc, state_changed);
             match action {

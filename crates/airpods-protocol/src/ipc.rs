@@ -41,6 +41,10 @@ pub enum ServiceToClient {
     /// Fired when the controller receives Classic ACL `HCI_Connection_Request` (`0x04`)
     /// from the paired target AirPods BD_ADDR (often 400-500 ms ahead of BLE `0x07`).
     IncomingAclRequest,
+    /// Non-PII HCI/AVDTP audio diagnostics (A2DP codec config, SCO link state).
+    Diagnostic {
+        message: String,
+    },
 }
 
 /// JSON-line command sent from `airpods-app` -> `airpods-hci-service`.
