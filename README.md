@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%2011-24H2%E2%80%9326H2-0078d4?style=flat-square)](README.md)
 [![Pure Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-f97316?style=flat-square)](Cargo.toml)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/d21f9a21b3bf3d7313079c9f8bf0764d334238e207485b5cc162a5253430e99b)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/91fa1e96bd91d8bae9f50b64be92f6851d7201a809488de966272528a1a39492)
 
 <p>
   <a href="#quick-start">Quick Start</a> •
@@ -42,7 +42,7 @@ Download the latest release installer directly from GitHub and launch it (no Rus
 ```powershell
 irm https://github.com/Gumko/airpods-native-win/releases/latest/download/AirPods-Setup.exe -OutFile AirPods-Setup.exe; .\AirPods-Setup.exe
 ```
-Or download manually from [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest) and verify `SHA256SUMS.txt` (`Get-FileHash .\AirPods-Setup.exe -Algorithm SHA256`).
+Or download manually from [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest) (including the no-admin BLE-only portable archive `AirPods-Portable-BLE.zip`) and verify `SHA256SUMS.txt` (`Get-FileHash .\AirPods-Setup.exe -Algorithm SHA256`).
 
 > **Prerequisites for full Tier 1 AAP (`ANC` / `H2` / `< 50 ms` ear sensors / `Studio`):**
 > 1. Pair your AirPods in Windows 11 Bluetooth settings.
@@ -201,9 +201,9 @@ flowchart LR
 
 | Audit Criterion | Status | Details |
 | :--- | :--- | :--- |
-| **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 threats found** | Verified clean scan on `AirPods-Setup.exe` (`v0.4.0`) |
-| **VirusTotal** | ✅ **[View Scan Report (`v0.4.7`)](https://www.virustotal.com/gui/file/d21f9a21b3bf3d7313079c9f8bf0764d334238e207485b5cc162a5253430e99b)** | Automated upload via `release.yml` (link published on every Release page) |
-| **Hybrid Analysis** | ✅ **[View Sandbox Report (`v0.4.7`)](https://hybrid-analysis.com/sample/d21f9a21b3bf3d7313079c9f8bf0764d334238e207485b5cc162a5253430e99b)** | Automated Falcon Sandbox submission attached to each Release |
+| **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 threats found** | Verified clean local scan on `AirPods-Setup.exe` (native Rust `--setup`, zero PowerShell) |
+| **VirusTotal** | ✅ **[View Scan Report (`v0.4.12`)](https://www.virustotal.com/gui/file/91fa1e96bd91d8bae9f50b64be92f6851d7201a809488de966272528a1a39492)** | Automated upload via `release.yml` (link published on every Release page) |
+| **Hybrid Analysis** | ✅ **[View Sandbox Report (`v0.4.12`)](https://hybrid-analysis.com/sample/91fa1e96bd91d8bae9f50b64be92f6851d7201a809488de966272528a1a39492)** | Automated Falcon Sandbox submission attached to each Release |
 | **Secure Boot & Kernel Integrity** | ✅ **Secure Boot ON** | Zero unsigned kernel drivers, zero Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Auto-Verified** | Exact checksum in `SHA256SUMS.txt` on every [**Release**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Privacy** | No telemetry | The widget checks GitHub for updates at launch. No audio or device identifiers are sent. |

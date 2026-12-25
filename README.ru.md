@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows%2011-24H2%E2%80%9326H2-0078d4?style=flat-square)](README.ru.md)
 [![Pure Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-f97316?style=flat-square)](Cargo.toml)
-[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/d21f9a21b3bf3d7313079c9f8bf0764d334238e207485b5cc162a5253430e99b)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-Scan%20Report-22c55e?style=flat-square)](https://www.virustotal.com/gui/file/91fa1e96bd91d8bae9f50b64be92f6851d7201a809488de966272528a1a39492)
 
 <p>
   <a href="#быстрый-старт">Быстрый старт</a> •
@@ -42,7 +42,7 @@ AirPods Native объединяет виджет прямо на **панели 
 ```powershell
 irm https://github.com/Gumko/airpods-native-win/releases/latest/download/AirPods-Setup.exe -OutFile AirPods-Setup.exe; .\AirPods-Setup.exe
 ```
-Или скачай вручную из раздела [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest) и сверь `SHA256SUMS.txt` (`Get-FileHash .\AirPods-Setup.exe -Algorithm SHA256`).
+Или скачай вручную из раздела [**Releases**](https://github.com/Gumko/airpods-native-win/releases/latest) (включая портативный BLE-архив `AirPods-Portable-BLE.zip` без установщика и админ-прав) и сверь `SHA256SUMS.txt` (`Get-FileHash .\AirPods-Setup.exe -Algorithm SHA256`).
 
 > **Требования для полного Tier 1 AAP (`ANC` / `H2` / `< 50 мс` датчики уха / `Studio`):**
 > 1. Предварительно сопряги AirPods в параметрах Bluetooth Windows 11.
@@ -201,9 +201,9 @@ flowchart LR
 
 | Критерий | Статус | Подробности |
 | :--- | :--- | :--- |
-| **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 угроз** | Чистая проверка установщика `AirPods-Setup.exe` (`v0.4.0`) |
-| **VirusTotal** | ✅ **[Открыть отчёт (`v0.4.7`)](https://www.virustotal.com/gui/file/d21f9a21b3bf3d7313079c9f8bf0764d334238e207485b5cc162a5253430e99b)** | Автоматическая отправка из `release.yml` для каждого релиза |
-| **Hybrid Analysis** | ✅ **[Отчёт песочницы (`v0.4.7`)](https://hybrid-analysis.com/sample/d21f9a21b3bf3d7313079c9f8bf0764d334238e207485b5cc162a5253430e99b)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
+| **Microsoft Defender (`MpCmdRun.exe`)** | ✅ **0 угроз** | Чистая локальная проверка `AirPods-Setup.exe` (нативный Rust `--setup`, без PowerShell) |
+| **VirusTotal** | ✅ **[Открыть отчёт (`v0.4.12`)](https://www.virustotal.com/gui/file/91fa1e96bd91d8bae9f50b64be92f6851d7201a809488de966272528a1a39492)** | Автоматическая отправка из `release.yml` для каждого релиза |
+| **Hybrid Analysis** | ✅ **[Отчёт песочницы (`v0.4.12`)](https://hybrid-analysis.com/sample/91fa1e96bd91d8bae9f50b64be92f6851d7201a809488de966272528a1a39492)** | Автоматический анализ в Falcon Sandbox на странице каждого релиза |
 | **Secure Boot и целостность ядра** | ✅ **Secure Boot ON** | Без самоподписных драйверов ядра и без Test Signing Mode |
 | **SHA-256 (`AirPods-Setup.exe`)** | ✅ **Авто-проверка** | Точный хэш в `SHA256SUMS.txt` на странице каждого [**Релиза**](https://github.com/Gumko/airpods-native-win/releases/latest) |
 | **Приватность** | Без телеметрии | При запуске виджет запрашивает версию на GitHub. Звук и идентификаторы устройств не отправляются. |
