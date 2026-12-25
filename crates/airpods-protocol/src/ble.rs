@@ -405,6 +405,14 @@ mod tests {
     }
 
     #[test]
+    fn ble_nibble_b_through_e_means_full_charge() {
+        assert_eq!(BatteryLevel::from_ble_nibble(0x0A), BatteryLevel::Percent(100));
+        assert_eq!(BatteryLevel::from_ble_nibble(0x0B), BatteryLevel::Percent(100));
+        assert_eq!(BatteryLevel::from_ble_nibble(0x0E), BatteryLevel::Percent(100));
+        assert_eq!(BatteryLevel::from_ble_nibble(0x0F), BatteryLevel::Unknown);
+    }
+
+    #[test]
     fn splits_multiple_continuity_tlvs() {
         let raw = [
             0x10, 0x05, 0x01, 0x02, 0x03, 0x04, 0x05,

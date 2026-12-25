@@ -22,8 +22,12 @@ pub fn observe_event(event: &[u8]) {
 }
 
 static ATTACHED: AtomicBool = AtomicBool::new(false);
+static WAITING_FOR_PAIRING: AtomicBool = AtomicBool::new(false);
 pub fn attached() {
     ATTACHED.store(true, Ordering::Release);
+}
+pub fn waiting_for_pairing() -> bool {
+    WAITING_FOR_PAIRING.load(Ordering::Acquire)
 }
 
 pub fn dispatch() -> windows::core::Result<()> {
@@ -84,11 +88,14 @@ fn worker() -> Result<(), String> {
     if let Some(adapter) = watchdog::discover_usb_bt_adapter() {
         watchdog::check_takeover(&adapter.instance_id)?;
     }
-    wait_for_pnp(
-        Instant::now() + Duration::from_secs(30),
+    WAITING_FOR_PAIRING.store(true, Ordering::Release);
+    let paired = wait_for_pnp(
+        Instant::now() + Duration::from_secs(60 * 60),
         || super::discover_paired_airpods().is_some(),
         "paired AirPods (pair them in Windows Bluetooth settings before starting the service)",
-    )?;
+    );
+    WAITING_FOR_PAIRING.store(false, Ordering::Release);
+    paired?;
     if !GLOBAL_RUNNING.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -134,7 +141,10 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
     let mut timeout = false;
     while !job.is_finished() {
         let ready = ATTACHED.load(Ordering::Acquire);
-        if !ready && start.elapsed() >= Duration::from_secs(95) {
+        if !ready
+            && !waiting_for_pairing()
+            && start.elapsed() >= Duration::from_secs(95)
+        {
             timeout = true;
             GLOBAL_RUNNING.store(false, Ordering::SeqCst);
         }

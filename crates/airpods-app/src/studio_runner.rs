@@ -12,6 +12,7 @@ use airpods_audio::studio::{
     VOICE_CAPACITY, VOICE_TARGET_FILL, VoiceProcessor, WasapiCaptureWorker, WasapiRenderWorker,
     find_wasapi_endpoint_id, reset_a2dp_after_mic,
 };
+use airpods_audio::{enforce_hd_mic_route, query_audio_status};
 use airpods_protocol::studio::{
     AAP_MIC_HEADER, HeadTracker, MotionRecord, OPENTRACK_DEFAULT_ADDR, encode_opentrack_udp,
     parse_aac_eld_access_units, parse_rtbuddy_motion_records,
@@ -168,13 +169,11 @@ impl StudioController {
 
     /// Powers Studio ON (connects IPC, keeps all streams OFF until user explicitly toggles them).
     pub fn start(&mut self, initial_clean: bool, spatial_width_pct: u8) {
+        if self.is_running() {
+            return;
+        }
         if let Some(h) = self.worker.take() {
-            if h.is_finished() {
-                let _ = h.join();
-            } else {
-                self.worker = Some(h);
-                return;
-            }
+            let _ = h.join();
         }
         self.stop.store(false, Ordering::SeqCst);
         self.recenter.store(false, Ordering::SeqCst);
@@ -301,6 +300,9 @@ impl PipeGuard {
         let mut written = 0u32;
         unsafe { WriteFile(self.0, Some(line.as_bytes()), Some(&mut written), None) }
             .map_err(|_| "Соединение со службой AirPodsHci прервано".to_string())?;
+        if written as usize != line.len() {
+            return Err("Соединение со службой AirPodsHci прервано".to_string());
+        }
         Ok(())
     }
 
@@ -504,6 +506,7 @@ fn run_studio_session(
                     })() {
                         Ok(()) => {
                             active_mic = true;
+                            let _ = enforce_hd_mic_route(&query_audio_status());
 
                             last_sound = Instant::now();
                             publish_state(

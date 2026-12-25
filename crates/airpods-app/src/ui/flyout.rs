@@ -25,7 +25,7 @@ use airpods_audio::keepalive::{RenderFailure, probe_render};
 use airpods_audio::{
     AudioStatusSnapshot, ChimeSide, ConversationDucker, FindBudChime, KeepAliveStream,
     SmtcAutoPause, WearMuteGuard, connect_or_disconnect_airpods_audio, query_audio_status,
-    set_airpods_default_render,
+    restore_default_capture, set_airpods_default_render,
 };
 use airpods_protocol::{
     AirPodsEvent, AirPodsSnapshot, ClickSpeed, EarState, FusionConfig, HoldDuration, ListeningMode,
@@ -130,6 +130,9 @@ struct AppHost {
     chime: FindBudChime,
     low_battery: LowBatteryNotifier,
     studio: StudioController,
+    saved_hd_mic_capture: Option<String>,
+    hd_mic_route_active: bool,
+    flyout_dpi: u32,
     modal_open: bool,
     last_hide: Instant,
     recovery: AudioRecovery,
@@ -226,11 +229,18 @@ impl AppHost {
         self.apply_dwm();
 
         let anchor = if self.config.taskbar_widget {
-            self.widget.rect().or_else(|| self.tray.icon_rect())
+            self.widget
+                .anchor_rect()
+                .or_else(|| self.tray.icon_rect())
+                .or_else(super::taskbar_widget::taskbar_notify_rect)
         } else {
-            self.tray.icon_rect()
+            self.tray
+                .icon_rect()
+                .or_else(super::taskbar_widget::taskbar_notify_rect)
         };
         let dpi = monitor_dpi_for_anchor(anchor, self.hwnd);
+        self.flyout_dpi = dpi;
+        self.renderer.invalidate_target();
         let scale = dpi as f32 / 96.0;
         let width_px = (FLYOUT_WIDTH_DIP * scale).round() as i32;
         let height_px = (FLYOUT_HEIGHT_DIP * scale).round() as i32;
@@ -411,9 +421,14 @@ impl AppHost {
                 && snap.any_in_ear()
                 && snap.listening_mode != target
             {
-                let _ = self
+                if let Err(err) = self
                     .transport
-                    .send_aap_command(AapCommand::SetListeningMode(target));
+                    .send_aap_command(AapCommand::SetListeningMode(target))
+                {
+                    self.ui.status_toast = Some(err);
+                } else {
+                    self.pending_listening_mode = Some((target, Instant::now()));
+                }
             }
         }
 
@@ -517,6 +532,20 @@ impl AppHost {
         }
         self.refresh_audio();
         let hd_mic = self.studio.snapshot().active_mic;
+        if hd_mic && !self.hd_mic_route_active {
+            if let Some(id) = self.audio_status.default_capture_id.clone()
+                && self.audio_status.cable_capture_id.as_deref() != Some(id.as_str())
+            {
+                self.saved_hd_mic_capture = Some(id);
+            }
+            self.hd_mic_route_active = true;
+        } else if !hd_mic && self.hd_mic_route_active {
+            if let Some(id) = self.saved_hd_mic_capture.take() {
+                let _ = restore_default_capture(&id);
+            }
+            self.hd_mic_route_active = false;
+            self.refresh_audio();
+        }
         let rerouted = if hd_mic {
             enforce_hd_mic_route(&self.audio_status)
         } else {
@@ -558,6 +587,7 @@ impl AppHost {
             }
         }
         let fast = self.recovery.fast_poll()
+            || hd_mic
             || (!snap.classic_connected && self.audio_status.airpods_render_id.is_some());
         if fast != self.fast_audio_poll {
             self.fast_audio_poll = fast;
@@ -905,6 +935,9 @@ impl AppHost {
                 }
             }
             UiAction::ToggleOneBudAnc => {
+                if self.snapshot().model.capabilities().is_over_ear {
+                    return;
+                }
                 let next = !self.snapshot().one_bud_anc.unwrap_or(false);
                 if let Err(err) = self
                     .transport
@@ -914,6 +947,9 @@ impl AppHost {
                 }
             }
             UiAction::ToggleUnifiedNoiseMode => {
+                if self.snapshot().model.capabilities().is_over_ear {
+                    return;
+                }
                 self.config.unified_noise_mode = !self.config.unified_noise_mode;
                 if self.config.unified_noise_mode {
                     let cur = self.snapshot().listening_mode;
@@ -953,6 +989,9 @@ impl AppHost {
                 }
             }
             UiAction::CycleMicMode => {
+                if self.snapshot().model.capabilities().is_over_ear {
+                    return;
+                }
                 let next = match self.snapshot().mic_mode {
                     Some(MicMode::Auto) | None => MicMode::AlwaysLeft,
                     Some(MicMode::AlwaysLeft) => MicMode::AlwaysRight,
@@ -995,6 +1034,9 @@ impl AppHost {
                 }
             }
             UiAction::ToggleCasePopup => {
+                if !self.snapshot().model.capabilities().has_case {
+                    return;
+                }
                 self.config.case_popup = !self.config.case_popup;
                 self.save_config();
             }
@@ -1004,6 +1046,9 @@ impl AppHost {
                 self.save_config();
             }
             UiAction::ToggleFindBud(side) => {
+                if self.snapshot().model.capabilities().is_over_ear {
+                    return;
+                }
                 if self.chime.active_side() == Some(side) {
                     self.chime.stop();
                 } else {
@@ -1088,6 +1133,9 @@ impl AppHost {
                 }
             }
             UiAction::ToggleCaseSounds => {
+                if !self.snapshot().model.capabilities().has_case {
+                    return;
+                }
                 let next = !self.snapshot().case_sounds.unwrap_or(true);
                 if let Err(err) = self
                     .transport
@@ -1168,7 +1216,16 @@ impl AppHost {
                 self.sync_taskbar_and_tray();
             }
             UiAction::ToggleAutostart => {
-                set_autostart_enabled(!is_autostart_enabled());
+                let want = !is_autostart_enabled();
+                if !set_autostart_enabled(want) || is_autostart_enabled() != want {
+                    self.ui.status_toast = Some(
+                        match self.config.language {
+                            Language::Ru => "Не удалось изменить автозапуск",
+                            Language::En => "Could not change launch at startup",
+                        }
+                        .to_string(),
+                    );
+                }
             }
             UiAction::ToggleLanguage => {
                 self.config.language = match self.config.language {
@@ -1232,6 +1289,7 @@ impl AppHost {
                             d.spatial = false;
                         }
                     });
+                    self.sync_audio();
                 }
             }
             UiAction::StudioToggleClean => {
@@ -1462,6 +1520,9 @@ pub fn run(demo_mode: bool) -> windows::core::Result<()> {
         chime: FindBudChime::new(),
         low_battery: LowBatteryNotifier::new(),
         studio,
+        saved_hd_mic_capture: None,
+        hd_mic_route_active: false,
+        flyout_dpi: 96,
         modal_open: false,
         last_hide: Instant::now() - Duration::from_secs(5),
         recovery: AudioRecovery::default(),
@@ -1484,20 +1545,16 @@ pub fn run(demo_mode: bool) -> windows::core::Result<()> {
         (*host).apply_dwm();
         (*host).sync_taskbar_and_tray();
 
-        // Register global hotkeys (best-effort; ignore if occupied by another app)
-        let _ = RegisterHotKey(
-            hwnd,
-            HOTKEY_TOGGLE_FLYOUT,
-            MOD_CONTROL | MOD_ALT,
-            b'A' as u32,
-        );
-        let _ = RegisterHotKey(
-            hwnd,
-            HOTKEY_TOGGLE_CONNECT,
-            MOD_CONTROL | MOD_ALT,
-            b'P' as u32,
-        );
-        let _ = RegisterHotKey(hwnd, HOTKEY_CYCLE_NOISE, MOD_CONTROL | MOD_ALT, b'N' as u32);
+        // Register global hotkeys. Another app may already own the same chord.
+        for (id, vk, name) in [
+            (HOTKEY_TOGGLE_FLYOUT, b'A' as u32, "Ctrl+Alt+A"),
+            (HOTKEY_TOGGLE_CONNECT, b'P' as u32, "Ctrl+Alt+P"),
+            (HOTKEY_CYCLE_NOISE, b'N' as u32, "Ctrl+Alt+N"),
+        ] {
+            if RegisterHotKey(hwnd, id, MOD_CONTROL | MOD_ALT, vk).is_err() {
+                crate::log_line(&format!("Hotkey {name} is already in use"));
+            }
+        }
 
         let _ = SetTimer(hwnd, TIMER_TASKBAR_SYNC, 350, None);
         let _ = SetTimer(hwnd, TIMER_AUDIO_SYNC, 1500, None);
@@ -1558,7 +1615,11 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
-            let dpi = window_dpi(hwnd);
+            let dpi = if host.flyout_dpi == 0 {
+                window_dpi(hwnd)
+            } else {
+                host.flyout_dpi
+            };
             let snap = host.snapshot();
             let studio_snap = host.studio.snapshot();
             host.renderer.render(
@@ -1692,7 +1753,7 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 }
                 host.tracking_mouse = true;
             }
-            let (x_dip, y_dip) = lparam_to_dip(hwnd, lparam);
+            let (x_dip, y_dip) = lparam_to_dip(host.flyout_dpi, hwnd, lparam);
             let new_hover = host.ui.hit_test(x_dip, y_dip).map(|(i, _)| i);
             if new_hover != host.ui.hovered_index {
                 host.ui.hovered_index = new_hover;
@@ -1729,7 +1790,7 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             return LRESULT(1);
         }
         WM_LBUTTONUP => {
-            let (x_dip, y_dip) = lparam_to_dip(hwnd, lparam);
+            let (x_dip, y_dip) = lparam_to_dip(host.flyout_dpi, hwnd, lparam);
             if let Some((_, action)) = host.ui.hit_test(x_dip, y_dip) {
                 host.handle_action(action);
             }
@@ -1767,9 +1828,18 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             return LRESULT(0);
         }
         WM_POWERBROADCAST => {
-            // Recover smoothly after Modern Standby / sleep resume
-            host.sync_audio();
-            host.sync_taskbar_and_tray();
+            // Recover after Modern Standby / sleep resume. Suspend broadcasts must
+            // not start Bluetooth paging while the machine is going to sleep.
+            const PBT_APMRESUMECRITICAL: usize = 0x0006;
+            const PBT_APMRESUMESUSPEND: usize = 0x0007;
+            const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+            if matches!(
+                wparam.0,
+                PBT_APMRESUMECRITICAL | PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC
+            ) {
+                host.sync_audio();
+                host.sync_taskbar_and_tray();
+            }
             return LRESULT(1);
         }
         WM_DESTROY => {
@@ -1786,6 +1856,10 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             host.wear_mute.restore();
             host.tray.remove();
             host.ducker.set_speaking(false);
+            if let Some(id) = host.saved_hd_mic_capture.take() {
+                let _ = restore_default_capture(&id);
+            }
+            host.hd_mic_route_active = false;
             host.studio.stop_blocking();
             host.transport.stop();
             host.keepalive.stop();
@@ -1850,10 +1924,15 @@ fn should_schedule_no_beacon_recovery(
     rf_timeout || (!remote_user_handoff && last_ble_age_secs.is_none_or(|age| age > 10))
 }
 
-fn lparam_to_dip(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
+fn lparam_to_dip(flyout_dpi: u32, hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
     let x_px = (lparam.0 & 0xFFFF) as i16 as f32;
     let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-    let scale = window_dpi(hwnd) as f32 / 96.0;
+    let dpi = if flyout_dpi == 0 {
+        window_dpi(hwnd)
+    } else {
+        flyout_dpi
+    };
+    let scale = dpi as f32 / 96.0;
     (x_px / scale, y_px / scale)
 }
 

@@ -96,12 +96,19 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path)
-            && let Ok(cfg) = serde_json::from_str::<Self>(&raw)
-        {
+        Self::load_from(&Self::config_path())
+    }
+
+    fn load_from(path: &std::path::Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
             return cfg;
         }
+        let corrupt = path.with_extension("corrupt");
+        let _ = fs::remove_file(&corrupt);
+        let _ = fs::rename(path, &corrupt);
         Self::default()
     }
 
@@ -151,8 +158,14 @@ impl AppConfig {
 #[test]
 fn config_replaces_valid_json_preserves_corruption_and_reports_write_failure() {
     let dir = std::env::temp_dir().join(format!("airpods-save-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
     fs::create_dir(&dir).unwrap();
     let path = dir.join("config.json");
+    fs::write(&path, b"{bad").unwrap();
+    let loaded = AppConfig::load_from(&path);
+    assert_eq!(loaded.language, AppConfig::default().language);
+    assert!(!path.exists());
+    assert_eq!(fs::read(path.with_extension("corrupt")).unwrap(), b"{bad");
     fs::write(&path, b"{bad").unwrap();
     let mut cfg = AppConfig::default();
     cfg.save_to(&path).unwrap();
@@ -168,9 +181,8 @@ fn config_replaces_valid_json_preserves_corruption_and_reports_write_failure() {
         .find(|p| p.extension().is_some_and(|ext| ext == "corrupt"))
         .unwrap();
     assert_eq!(fs::read(&backup).unwrap(), b"{bad");
-    fs::remove_file(backup).unwrap();
-    fs::remove_file(path).unwrap();
-    fs::remove_dir(dir).unwrap();
+    let _ = backup;
+    fs::remove_dir_all(dir).unwrap();
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -185,13 +197,13 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
-pub fn set_autostart_enabled(enabled: bool) {
+pub fn set_autostart_enabled(enabled: bool) -> bool {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_WRITE, &mut hkey).is_err() {
-            return;
+            return false;
         }
-        if enabled {
+        let ok = if enabled {
             if let Ok(exe) = std::env::current_exe() {
                 let cmd = format!("\"{}\"", exe.display());
                 let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
@@ -199,11 +211,16 @@ pub fn set_autostart_enabled(enabled: bool) {
                     wide.as_ptr() as *const u8,
                     wide.len() * std::mem::size_of::<u16>(),
                 );
-                let _ = RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes));
+                RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes)).is_ok()
+            } else {
+                false
             }
+        } else if !is_autostart_enabled() {
+            true
         } else {
-            let _ = RegDeleteValueW(hkey, RUN_VALUE_NAME);
-        }
+            RegDeleteValueW(hkey, RUN_VALUE_NAME).is_ok()
+        };
         let _ = RegCloseKey(hkey);
+        ok
     }
 }

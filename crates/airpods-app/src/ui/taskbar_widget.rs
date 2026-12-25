@@ -370,8 +370,9 @@ impl TaskbarWidget {
         self.docked
     }
 
-    pub fn rect(&self) -> Option<RECT> {
-        if self.visible { self.last_rect } else { None }
+    /// Last docked slot, including while the widget is hidden for fullscreen or a collapsed bar.
+    pub fn anchor_rect(&self) -> Option<RECT> {
+        if self.docked { self.last_rect } else { None }
     }
 
     pub fn hide(&mut self) {
@@ -534,7 +535,7 @@ impl TaskbarWidget {
         std::thread::spawn(move || {
             let widget = HWND(widget as _);
             while rx.recv().is_ok() {
-                let Ok(tray) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
+                let Some(tray) = locate_taskbar().map(|bar| bar.hwnd) else {
                     continue;
                 };
                 let mut end = Instant::now() + Duration::from_millis(220);
@@ -567,7 +568,7 @@ impl TaskbarWidget {
     pub fn recheck_taskbar_order(&self) {
         if self.visible
             && self.parent.is_none()
-            && let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+            && let Some(tray) = locate_taskbar().map(|bar| bar.hwnd)
         {
             self.ensure_above(tray);
         }
@@ -1326,9 +1327,11 @@ struct TaskbarLocation {
     monitor: RECT,
 }
 
-fn locate_taskbar() -> Option<TaskbarLocation> {
+fn locate_tray_window(shell_tray: HWND) -> Option<TaskbarLocation> {
     unsafe {
-        let shell_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
+        if shell_tray.0.is_null() {
+            return None;
+        }
         let notify = FindWindowExW(shell_tray, None, w!("TrayNotifyWnd"), PCWSTR::null()).ok()?;
 
         let mut window_rc = RECT::default();
@@ -1356,6 +1359,53 @@ fn locate_taskbar() -> Option<TaskbarLocation> {
             monitor: mi.rcMonitor,
         })
     }
+}
+
+fn tray_is_usable(bar: &TaskbarLocation) -> bool {
+    let visible = unsafe { IsWindowVisible(bar.hwnd).as_bool() };
+    visible && bar.visible.bottom > bar.visible.top && bar.visible.right > bar.visible.left
+}
+
+fn locate_taskbar() -> Option<TaskbarLocation> {
+    unsafe {
+        let mut trays = Vec::new();
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            && let Some(bar) = locate_tray_window(primary)
+        {
+            trays.push(bar);
+        }
+        let mut prev = None;
+        loop {
+            let Ok(next) = FindWindowExW(
+                None,
+                prev.as_ref(),
+                w!("Shell_SecondaryTrayWnd"),
+                PCWSTR::null(),
+            ) else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            prev = Some(next);
+            if let Some(bar) = locate_tray_window(next) {
+                trays.push(bar);
+            }
+        }
+        trays
+            .iter()
+            .copied()
+            .find(tray_is_usable)
+            .or_else(|| trays.first().copied())
+    }
+}
+
+pub(super) fn taskbar_notify_rect() -> Option<RECT> {
+    locate_taskbar().map(|bar| bar.notify)
+}
+
+pub(super) fn taskbar_anchor_hwnd() -> Option<HWND> {
+    locate_taskbar().map(|bar| bar.hwnd)
 }
 
 /// Tablet-optimized taskbars can collapse without shrinking `Shell_TrayWnd`.
@@ -1422,7 +1472,9 @@ fn find_leftmost_sibling_widget_left(
 
     // Fast path: explicit check for AirPulse widget first
     unsafe {
-        let shell_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+        let shell_tray = locate_taskbar()
+            .map(|bar| bar.hwnd)
+            .unwrap_or_default();
         let ap_hwnd = FindWindowW(w!("AirPulseTaskbarWidgetClass"), PCWSTR::null())
             .ok()
             .filter(|hwnd| !hwnd.0.is_null())

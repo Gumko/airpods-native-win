@@ -201,19 +201,26 @@ fn ipc_client_loop(
         }
     };
     let last_err = Mutex::new(String::new());
+    let mut pending = None;
+    let mut offline_since: Option<std::time::Instant> = None;
 
     while running.load(Ordering::Relaxed) {
         let Some(pipe) = open_pipe() else {
-            // Drain queued commands while offline so stale clicks don't replay later.
-            while rx.try_recv().is_ok() {}
+            let started = *offline_since.get_or_insert_with(std::time::Instant::now);
+            // Keep a short reconnect window so a brief pipe drop does not lose the click.
+            if started.elapsed() >= Duration::from_secs(3) {
+                pending = None;
+                while rx.try_recv().is_ok() {}
+            }
             thread::sleep(Duration::from_millis(1500));
             continue;
         };
+        offline_since = None;
 
         log("AAP IPC: connected to airpods-hci-service".to_string());
         service_online.store(true, Ordering::Relaxed);
         let mut first_status = true;
-        let mut refresh = None;
+        let mut refresh = pending.take();
 
         let mut read_buf = Vec::<u8>::with_capacity(4096);
         let mut chunk = [0u8; 2048];
@@ -228,7 +235,8 @@ fn ipc_client_loop(
                     let ok = unsafe {
                         WriteFile(pipe, Some(line.as_bytes()), Some(&mut written), None).is_ok()
                     };
-                    if !ok {
+                    if !ok || written as usize != line.len() {
+                        pending = Some(cmd);
                         write_failed = true;
                         break;
                     }

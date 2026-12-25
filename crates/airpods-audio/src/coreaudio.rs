@@ -1,11 +1,14 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_UNPLUGGED, EDataFlow, ERole, IDeviceTopology,
-    IMMDevice, IMMDeviceEnumerator, IPart, MMDeviceEnumerator, eCapture, eCommunications, eConsole,
-    eMultimedia, eRender,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_UNPLUGGED, EDataFlow, ERole, IAudioClient,
+    IDeviceTopology, IMMDevice, IMMDeviceEnumerator, IPart, MMDeviceEnumerator, WAVEFORMATEX,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -110,6 +113,7 @@ pub struct AudioStatusSnapshot {
     pub fallback_mic_name: Option<String>,
     pub cable_capture_id: Option<String>,
     pub default_capture_id: Option<String>,
+    pub airpods_capture_id: Option<String>,
     pub volume_pct: Option<u8>,
     pub muted: bool,
 }
@@ -173,9 +177,70 @@ fn is_hfp_name(name_lower: &str) -> bool {
         "hands free",
         "головной телефон",
         "громкая связь",
+        "ag audio",
+        "headset earphone",
     ]
     .iter()
     .any(|label| name_lower.contains(label))
+}
+
+fn mix_looks_like_hfp(channels: u16, rate: u32) -> bool {
+    channels == 1 || (rate > 0 && rate <= 16_000)
+}
+
+struct MixCacheEntry {
+    at: Instant,
+    channels: u16,
+    rate: u32,
+}
+
+static MIX_CACHE: Mutex<Option<HashMap<String, MixCacheEntry>>> = Mutex::new(None);
+static LAST_HFP_RECONNECT: Mutex<Option<Instant>> = Mutex::new(None);
+
+unsafe fn endpoint_mix(dev: &IMMDevice) -> Option<(u16, u32)> {
+    let id = unsafe { get_endpoint_id(dev) };
+    if let Some(id) = id.as_ref()
+        && let Ok(guard) = MIX_CACHE.lock()
+        && let Some(cache) = guard.as_ref()
+        && let Some(entry) = cache.get(id)
+        && entry.at.elapsed() < Duration::from_millis(1000)
+    {
+        return Some((entry.channels, entry.rate));
+    }
+    let client: IAudioClient = unsafe { dev.Activate(CLSCTX_ALL, None).ok()? };
+    let mix = unsafe { client.GetMixFormat().ok()? };
+    if mix.is_null() {
+        return None;
+    }
+    let format: WAVEFORMATEX = unsafe { std::ptr::read_unaligned(mix) };
+    unsafe { CoTaskMemFree(Some(mix.cast())) };
+    let sample = (format.nChannels, format.nSamplesPerSec);
+    if let Some(id) = id
+        && let Ok(mut guard) = MIX_CACHE.lock()
+    {
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(
+                id,
+                MixCacheEntry {
+                    at: Instant::now(),
+                    channels: sample.0,
+                    rate: sample.1,
+                },
+            );
+    }
+    Some(sample)
+}
+
+fn reconnect_airpods_audio_throttled() -> bool {
+    if let Ok(mut last) = LAST_HFP_RECONNECT.lock() {
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+    let _ = connect_or_disconnect_airpods_audio(true);
+    true
 }
 
 unsafe fn get_endpoint_id(dev: &IMMDevice) -> Option<String> {
@@ -225,6 +290,14 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
 
         if let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE(DEVICE_STATE_ACTIVE.0)) {
             let count = col.GetCount().unwrap_or(0);
+            struct StereoPick {
+                id: String,
+                name: String,
+                is_def: bool,
+                volume: Option<(u8, bool)>,
+            }
+            let mut stereo: Option<StereoPick> = None;
+            let mut hfp: Option<(String, String)> = None;
             for i in 0..count {
                 let Ok(dev) = col.Item(i) else {
                     continue;
@@ -242,22 +315,46 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                     .or(def_render_console.as_deref())
                     == Some(id.as_str());
 
-                if is_hfp_name(&lower) {
+                let mix_hfp = endpoint_mix(&dev)
+                    .is_some_and(|(channels, rate)| mix_looks_like_hfp(channels, rate));
+                if is_hfp_name(&lower) || mix_hfp {
                     if is_def
                         || def_render_comms.as_deref() == Some(id.as_str())
                         || def_render_console.as_deref() == Some(id.as_str())
                     {
                         out.airpods_hfp_render_default = true;
                     }
-                } else if out.airpods_render_id.is_none() || is_def {
-                    out.airpods_render_id = Some(id);
-                    out.airpods_render_name = Some(name);
-                    out.airpods_is_default_render = is_def;
-                    if let Some((pct, muted)) = read_endpoint_volume(&dev) {
-                        out.volume_pct = Some(pct);
-                        out.muted = muted;
+                    if hfp.is_none() {
+                        hfp = Some((id, name));
                     }
+                } else if stereo.as_ref().is_none_or(|pick| !pick.is_def || is_def) {
+                    stereo = Some(StereoPick {
+                        id,
+                        name,
+                        is_def,
+                        volume: read_endpoint_volume(&dev),
+                    });
                 }
+            }
+            // Prefer the stereo A2DP endpoint even when Hands-Free is currently default.
+            if let Some(StereoPick {
+                id,
+                name,
+                is_def,
+                volume,
+            }) = stereo {
+                out.airpods_render_id = Some(id);
+                out.airpods_render_name = Some(name);
+                out.airpods_is_default_render = is_def;
+                if let Some((pct, muted)) = volume {
+                    out.volume_pct = Some(pct);
+                    out.muted = muted;
+                }
+            } else if let Some((id, name)) = hfp {
+                // Windows 11 keeps the Headphones name while the unified
+                // endpoint is in HFP. Still remember the id so A2DP can return.
+                out.airpods_render_id = Some(id);
+                out.airpods_render_name = Some(name);
             }
         }
 
@@ -278,12 +375,14 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                 if lower.contains("cable output") {
                     out.cable_capture_id = Some(id.clone());
                 }
-                if matches_target(&dev, &lower) && is_hfp_name(&lower) {
+                // Windows 11 names the AirPods mic "Микрофон (AirPods)" without
+                // Hands-Free. Any AirPods capture endpoint can pull the radio into HFP.
+                if matches_target(&dev, &lower) {
+                    out.airpods_capture_id = Some(id.clone());
                     if is_def {
                         out.airpods_hfp_capture_default = true;
                     }
-                } else if !matches_target(&dev, &lower)
-                    && !lower.contains("cable output")
+                } else if !lower.contains("cable output")
                     && (out.fallback_mic_id.is_none() || is_def)
                 {
                     out.fallback_mic_id = Some(id);
@@ -438,15 +537,17 @@ pub fn enforce_hd_mic_route(status: &AudioStatusSnapshot) -> bool {
 fn enforce_audio_route(status: &AudioStatusSnapshot, hd_mic: bool) -> bool {
     let mut intervened = false;
 
-    if status.airpods_hfp_render_default
-        && let Some(stereo_id) = status.airpods_render_id.as_deref()
-        && set_default_endpoint_all_roles(stereo_id).is_ok()
-    {
-        intervened = true;
-        let _ = connect_or_disconnect_airpods_audio(true);
-    } else if status.airpods_hfp_render_default && status.airpods_render_id.is_none() {
-        let _ = connect_or_disconnect_airpods_audio(true);
-        intervened = true;
+    let hfp_active = status.airpods_hfp_render_default || status.airpods_hfp_capture_default;
+    if hfp_active {
+        if let Some(stereo_id) = status.airpods_render_id.as_deref()
+            && !status.airpods_is_default_render
+            && set_default_endpoint_all_roles(stereo_id).is_ok()
+        {
+            intervened = true;
+        }
+        if reconnect_airpods_audio_throttled() {
+            intervened = true;
+        }
     }
 
     if hd_mic {
@@ -464,6 +565,11 @@ fn enforce_audio_route(status: &AudioStatusSnapshot, hd_mic: bool) -> bool {
     }
 
     intervened
+}
+
+/// Restores a previously saved default capture endpoint for every Windows role.
+pub fn restore_default_capture(device_id: &str) -> Result<(), String> {
+    set_default_endpoint_all_roles(device_id)
 }
 
 /// Sets AirPods Stereo playback master volume (`0..=100`).
@@ -602,7 +708,9 @@ impl ConversationDucker {
             }
         } else if let Some((id, orig, ducked)) = self.saved.take() {
             let status = query_audio_status();
-            if status.airpods_render_id.as_ref() == Some(&id) && status.volume_pct == Some(ducked) {
+            if status.airpods_render_id.as_ref() == Some(&id)
+                && status.volume_pct.is_some_and(|cur| cur <= ducked)
+            {
                 let _ = set_volume_for(&id, orig);
             }
         }
@@ -625,6 +733,33 @@ mod tests {
     fn excludes_localized_hands_free_names() {
         assert!(is_hfp_name(&"Головной телефон (AirPods)".to_lowercase()));
         assert!(is_hfp_name("airpods hands-free ag audio"));
+        assert!(is_hfp_name("headset earphone (airpods)"));
         assert!(!is_hfp_name("наушники (airpods)"));
+        assert!(!is_hfp_name("микрофон (airpods)"));
+    }
+
+    #[test]
+    fn hfp_mix_format_is_mono_or_narrowband() {
+        assert!(mix_looks_like_hfp(1, 16_000));
+        assert!(mix_looks_like_hfp(2, 16_000));
+        assert!(mix_looks_like_hfp(1, 48_000));
+        assert!(!mix_looks_like_hfp(2, 48_000));
+    }
+
+    #[test]
+    fn stereo_endpoint_wins_even_when_hands_free_is_default() {
+        let mut stereo = None;
+        let mut hfp = None;
+        for (id, is_hfp, is_def) in [("hfp", true, true), ("stereo", false, false)] {
+            if is_hfp {
+                if hfp.is_none() {
+                    hfp = Some(id);
+                }
+            } else if stereo.is_none_or(|(_, def): (&str, bool)| !def || is_def) {
+                stereo = Some((id, is_def));
+            }
+        }
+        let chosen = stereo.map(|(id, _)| id).or(hfp);
+        assert_eq!(chosen, Some("stereo"));
     }
 }

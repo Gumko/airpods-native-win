@@ -181,14 +181,25 @@ fn open_winusb_with_reenum_grace(
             return Err("Service stopping".into());
         }
         if let Some(cur) = discover_usb_bt_adapter() {
-            let target_id = if cur.instance_id.eq_ignore_ascii_case(expected_instance_id) {
-                &cur.instance_id
+            if !cur.current_service.eq_ignore_ascii_case("WINUSB") {
+                last_err = format!(
+                    "Physical Bluetooth USB adapter ({}) is bound to '{}' instead of WinUSB",
+                    cur.instance_id, cur.current_service
+                );
             } else {
-                expected_instance_id
-            };
-            match WinUsbHost::open_by_instance_id(target_id) {
-                Ok(host) => return Ok((Arc::new(host), cur)),
-                Err(e) => last_err = e,
+                if !cur
+                    .instance_id
+                    .eq_ignore_ascii_case(expected_instance_id)
+                {
+                    eprintln!(
+                        "[watchdog] Bluetooth USB instance id changed: {expected_instance_id} -> {}",
+                        cur.instance_id
+                    );
+                }
+                match WinUsbHost::open_by_instance_id(&cur.instance_id) {
+                    Ok(host) => return Ok((Arc::new(host), cur)),
+                    Err(e) => last_err = e,
+                }
             }
         } else {
             last_err = format!(
@@ -209,8 +220,10 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
 
     // Panic fail-safe: always detach USB/IP if anything ever panics.
     std::panic::set_hook(Box::new(|info| {
-        eprintln!("[watchdog] PANIC: {info} — detaching USB/IP!");
+        eprintln!("[watchdog] PANIC: {info} — detaching USB/IP and restoring Bluetooth!");
         detach_usbip_all();
+        let _ = restore_original_bluetooth_driver();
+        let _ = watchdog::ensure_bluetooth_radio_on();
     }));
 
     let mut adapter = discover_usb_bt_adapter()
@@ -254,7 +267,6 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                 adapter = refreshed;
             }
         } else {
-            let _backup = record_watchdog_strike_or_trip(&adapter)?;
             return Err(format!(
                 "Adapter {} is currently bound to '{}' (not WinUSB yet).\n\
                  Run scripts\\run-aap-proxy.ps1 as Administrator (uses --auto-takeover),\n\
@@ -347,7 +359,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
         }
     });
 
-    let expected_instance_id = adapter.instance_id.clone();
+    let mut expected_instance_id = adapter.instance_id.clone();
     let mut first_epoch = true;
     let mut consecutive_failures = 0usize;
     let mut fatal_err: Option<String> = None;
@@ -387,6 +399,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                 }
             };
         adapter = refreshed_adapter;
+        expected_instance_id = adapter.instance_id.clone();
 
         if first_epoch {
             println!(
@@ -425,8 +438,6 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
         };
         scm::begin_epoch();
         let epoch_abort = Arc::new(AtomicBool::new(false));
-        let init_timed_out = Arc::new(AtomicBool::new(false));
-        let init_timeout = Arc::clone(&init_timed_out);
         let abort_attach = Arc::clone(&epoch_abort);
         let usbip_attach = usbip_exe.clone();
         let run_attach = Arc::clone(&running);
@@ -461,8 +472,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                         }
                         thread::sleep(Duration::from_millis(100));
                     }
-                    init_timeout.store(true, Ordering::Release);
-                    run_attach.store(false, Ordering::Release);
+                    abort_attach.store(true, Ordering::SeqCst);
                     Err("USB/IP attached but the virtual controller did not complete an HCI command within 12 s. Check the Bluetooth driver and usbip-win2.".into())
                 }
                 Ok(o) => {
@@ -502,10 +512,6 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
         drop(usb);
         first_epoch = false;
 
-        if init_timed_out.load(Ordering::Acquire) {
-            fatal_err = attach_res.err();
-            break;
-        }
         match evaluate_epoch_outcome(
             running.load(Ordering::Relaxed),
             outcome,
@@ -552,7 +558,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
     detach_usbip_all();
     // Wait briefly so OS PnP finishes tearing down the virtual USB/IP port before driver restore
     thread::sleep(Duration::from_millis(200));
-    if switched_driver || fatal_err.is_some() {
+    if switched_driver || fatal_err.is_some() || load_backup().is_ok() {
         println!("[watchdog] Restoring native Bluetooth driver...");
         match restore_original_bluetooth_driver() {
             Ok(msg) => println!("[watchdog] {msg}"),

@@ -11,10 +11,12 @@ pub enum BatteryLevel {
 }
 
 impl BatteryLevel {
-    /// Converts a BLE Proximity Pairing 4-bit battery nibble (`0..=10` => `0..=100%`, `15` => unknown).
+    /// Converts a BLE Proximity Pairing 4-bit battery nibble.
+    /// `0..=9` => `0..=90%`, `0xA..=0xE` => `100%`, `0xF` => unknown.
     pub const fn from_ble_nibble(nibble: u8) -> Self {
         match nibble & 0x0F {
-            v @ 0..=10 => Self::Percent(v * 10),
+            v @ 0..=9 => Self::Percent(v * 10),
+            0xA..=0xE => Self::Percent(100),
             _ => Self::Unknown,
         }
     }
@@ -977,11 +979,27 @@ impl TelemetryFusion {
                 pod.ear_state = EarState::OutOfEar;
             }
         }
+        self.unify_over_ear_wear();
         self.aap_left_live = self.aap_left_live || self.aap_right_live;
         self.aap_right_live = self.aap_left_live;
         self.snapshot.case_level = BatteryLevel::Unknown;
         self.snapshot.case_charging = false;
         self.snapshot.lid_open = false;
+    }
+
+    fn unify_over_ear_wear(&mut self) {
+        if !self.snapshot.model.capabilities().is_over_ear {
+            return;
+        }
+        let worn = matches!(self.snapshot.left.ear_state, EarState::InEar)
+            || matches!(self.snapshot.right.ear_state, EarState::InEar);
+        let unified = if worn {
+            EarState::InEar
+        } else {
+            EarState::OutOfEar
+        };
+        self.snapshot.left.ear_state = unified;
+        self.snapshot.right.ear_state = unified;
     }
 
     fn apply_primary_role(&mut self, primary_is_left: bool) {
@@ -1111,6 +1129,7 @@ impl TelemetryFusion {
                 };
                 self.snapshot.left.ear_state = left_ear;
                 self.snapshot.right.ear_state = right_ear;
+                self.unify_over_ear_wear();
 
                 // AAP 0x06 is hardware-authoritative (< 50 ms) — emit WearStateChanged immediately!
                 let cur_any = self.snapshot.any_in_ear();
@@ -1340,6 +1359,13 @@ mod tests {
         let snap = f.snapshot(now);
         assert_eq!(snap.left.level, BatteryLevel::Percent(100));
         assert_eq!(snap.right.level, BatteryLevel::Percent(100));
+
+        let ear = decode_aap_packet(&[4, 0, 4, 0, 6, 0, 0, 2]).unwrap();
+        f.ingest_aap_event(&ear, now);
+        let snap = f.snapshot(now);
+        assert_eq!(snap.left.ear_state, snap.right.ear_state);
+        assert!(snap.any_in_ear());
+        assert!(snap.both_in_ear());
     }
 
     #[test]

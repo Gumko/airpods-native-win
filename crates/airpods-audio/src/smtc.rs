@@ -173,6 +173,7 @@ fn pause_active_session(
         if paused {
             return PauseOutcome::Paused(app_id);
         }
+        return PauseOutcome::NonePlaying;
     }
 
     let Ok(sessions) = manager.GetSessions() else {

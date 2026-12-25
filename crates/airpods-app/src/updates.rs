@@ -6,6 +6,8 @@ use std::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
+    time::Duration,
 };
 use windows::{
     Win32::Networking::WinHttp::*,
@@ -43,7 +45,7 @@ fn begin_check(force: bool) {
     if std::env::args().any(|a| a == "--demo") && std::env::args().any(|a| a == "--preview-update")
     {
         if let Ok(mut guard) = CHECK.lock() {
-            *guard = Some(Check::Available("v0.4.6".into()));
+            *guard = Some(Check::Available("v0.4.7".into()));
         }
         return;
     }
@@ -132,7 +134,34 @@ impl Drop for Handle {
     }
 }
 
+fn retryable_http(status: u32) -> bool {
+    matches!(status, 403 | 429 | 500 | 502 | 503 | 504)
+}
+
 fn fetch() -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match fetch_once() {
+            Ok(body) => return Ok(body),
+            Err(err) => {
+                let retry = err
+                    .strip_prefix("HTTP ")
+                    .and_then(|code| code.parse::<u32>().ok())
+                    .is_some_and(retryable_http)
+                    || err.contains("timed out")
+                    || err.contains("timeout");
+                last = err;
+                if !retry || attempt == 2 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+            }
+        }
+    }
+    Err(last)
+}
+
+fn fetch_once() -> Result<Vec<u8>, String> {
     let err = |e: windows::core::Error| e.to_string();
     unsafe {
         let session = Handle::new(WinHttpOpen(
@@ -153,6 +182,13 @@ fn fetch() -> Result<Vec<u8>, String> {
             ptr::null(),
             WINHTTP_FLAG_SECURE,
         ))?;
+        let headers: Vec<u16> =
+            "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
+                .encode_utf16()
+                .chain([0])
+                .collect();
+        WinHttpAddRequestHeaders(req.0, &headers[..headers.len() - 1], WINHTTP_ADDREQ_FLAG_ADD)
+            .map_err(err)?;
         WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(err)?;
         WinHttpReceiveResponse(req.0, ptr::null_mut()).map_err(err)?;
         let mut status = 0u32;
@@ -215,6 +251,14 @@ mod tests {
             assert!(check(tag, false, false).is_err());
         }
         assert!(classify(b"{}", "0.4.1").is_err());
+    }
+    #[test]
+    fn retries_github_rate_limit_and_gateway_failures() {
+        assert!(retryable_http(403));
+        assert!(retryable_http(429));
+        assert!(retryable_http(504));
+        assert!(!retryable_http(404));
+        assert!(!retryable_http(200));
     }
     #[test]
     #[ignore = "Contacts the public GitHub releases API"]

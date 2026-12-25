@@ -91,7 +91,7 @@ fn keepalive_loop(
         let status = query_audio_status();
         let Some(endpoint_id) = status
             .airpods_render_id
-            .filter(|_| status.airpods_is_default_render)
+            .filter(|_| status.airpods_is_default_render && !status.airpods_hfp_render_default)
         else {
             thread::sleep(Duration::from_millis(600));
             continue;

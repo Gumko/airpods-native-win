@@ -18,7 +18,7 @@ shutil.copytree("crates",root/"crates",dirs_exist_ok=True)
 app=root/"crates/airpods-app/src"
 p=app/"studio_runner.rs"
 s=p.read_text("utf8")
-s=s.replace("WasapiRenderWorker,","").replace("find_wasapi_endpoint_id, reset_a2dp_after_mic,","")
+s=s.replace("WasapiRenderWorker,","").replace("find_wasapi_endpoint_id, reset_a2dp_after_mic,","").replace("use airpods_audio::{enforce_hd_mic_route, query_audio_status};\n","")
 s=s[:s.index('struct PipeGuard(')] + """
 static DISCOVERING: AtomicBool = AtomicBool::new(false);
 static POLLS_DURING_REPAIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -41,6 +41,8 @@ impl PipeGuard {
     }
 }
 fn find_wasapi_endpoint_id(_: &str,_:bool)->Result<(String,String),String>{Ok(("mock".into(),"mock".into()))}
+fn query_audio_status()->airpods_audio::AudioStatusSnapshot{airpods_audio::AudioStatusSnapshot::default()}
+fn enforce_hd_mic_route(_: &airpods_audio::AudioStatusSnapshot)->bool{false}
 fn reset_a2dp_after_mic()->bool{
     REPAIRING.store(true,Ordering::SeqCst);
     thread::sleep(Duration::from_millis(200));

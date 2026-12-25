@@ -57,10 +57,22 @@ impl CaseHistory {
             percent,
             measured,
         });
-        if let Ok(data) = serde_json::to_vec(&self.0)
-            && let Err(err) = std::fs::write(path(), data)
-        {
-            crate::log_line(&format!("Cannot save case reading: {err}"));
+        if let Ok(data) = serde_json::to_vec(&self.0) {
+            let dest = path();
+            let tmp = dest.with_extension("tmp");
+            let write = (|| -> std::io::Result<()> {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&tmp, data)?;
+                let _ = std::fs::remove_file(&dest);
+                std::fs::rename(&tmp, &dest)?;
+                Ok(())
+            })();
+            if let Err(err) = write {
+                let _ = std::fs::remove_file(&tmp);
+                crate::log_line(&format!("Cannot save case reading: {err}"));
+            }
         }
     }
 

@@ -16,18 +16,30 @@ use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDOK, IDCANCEL,
-    IsDialogMessageW, LoadCursorW, MSG, RegisterClassExW, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME,
-    WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDOK,
+    IDCANCEL, IsDialogMessageW, LoadCursorW, MSG, RegisterClassExW, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 const ID_EDIT: usize = 101;
 const ID_OK: usize = IDOK.0 as usize;
 const ID_CANCEL: usize = IDCANCEL.0 as usize;
+const MAX_RENAME_UTF8_BYTES: usize = 60;
+
+fn clamp_rename_utf8(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if out.len() + ch.len_utf8() > MAX_RENAME_UTF8_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
 
 struct DialogState {
     lang: Language,
@@ -291,6 +303,27 @@ extern "system" fn rename_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == ID_EDIT && code == EN_CHANGE {
+                unsafe {
+                    let len = GetWindowTextLengthW(state.edit_hwnd);
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = GetWindowTextW(state.edit_hwnd, &mut buf);
+                    let text = String::from_utf16_lossy(&buf[..got as usize]);
+                    let clamped = clamp_rename_utf8(&text);
+                    if clamped != text {
+                        let wide: Vec<u16> = clamped.encode_utf16().chain([0]).collect();
+                        let _ = SetWindowTextW(state.edit_hwnd, PCWSTR(wide.as_ptr()));
+                        let _ = SendMessageW(
+                            state.edit_hwnd,
+                            EM_SETSEL,
+                            WPARAM(clamped.encode_utf16().count()),
+                            LPARAM(clamped.encode_utf16().count() as isize),
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
             if id == ID_OK {
                 unsafe {
                     let len = GetWindowTextLengthW(state.edit_hwnd);
@@ -339,4 +372,19 @@ extern "system" fn rename_wnd_proc(
     }
 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_limit_counts_utf8_bytes_not_wchar_units() {
+        assert_eq!(clamp_rename_utf8("AirPods"), "AirPods");
+        let cyrillic = "Наушники Руслана для рабочего компьютера";
+        let clamped = clamp_rename_utf8(cyrillic);
+        assert!(clamped.len() <= 60);
+        assert!(cyrillic.starts_with(&clamped));
+        assert_ne!(clamped, cyrillic);
+    }
 }

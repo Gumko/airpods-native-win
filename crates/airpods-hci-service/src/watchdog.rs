@@ -19,7 +19,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiOpenDeviceInfoW, SetupDiSetDeviceInstallParamsW,
 };
 use windows::Win32::Devices::Properties::{
-    DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_DriverProvider, DEVPROPTYPE,
+    DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_DriverProvider, DEVPKEY_Device_Parent, DEVPROPTYPE,
 };
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Registry::{
@@ -92,6 +92,110 @@ fn wide_z_to_string(buf: &[u16]) -> String {
         .into_owned()
 }
 
+fn looks_like_usbip_node(instance_id: &str, friendly_name: &str) -> bool {
+    let id = instance_id.to_ascii_uppercase();
+    let name = friendly_name.to_ascii_lowercase();
+    id.contains("USBIP")
+        || name.contains("usbip")
+        || name.contains("usb/ip")
+        || name.contains("emulated host controller")
+}
+
+fn same_usb_vid_pid(left: &str, right: &str) -> bool {
+    match (adapter_usb_id(left), adapter_usb_id(right)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn candidate_rank(adapter: &DetectedUsbBtAdapter, saved: Option<&BtAdapterBackup>) -> (u8, u8, u8) {
+    let exact = saved.is_some_and(|b| b.instance_id.eq_ignore_ascii_case(&adapter.instance_id));
+    let same_chip = saved.is_some_and(|b| {
+        same_usb_vid_pid(&b.instance_id, &adapter.instance_id)
+            || same_usb_vid_pid(&b.hardware_id, &adapter.hardware_id)
+    });
+    let service = adapter.current_service.to_ascii_uppercase();
+    let service_rank = match service.as_str() {
+        "WINUSB" => 2,
+        "BTHUSB" => 1,
+        _ => 0,
+    };
+    (u8::from(exact), u8::from(same_chip), service_rank)
+}
+
+/// Picks the physical USB Bluetooth adapter and ignores the usbip-win2 virtual radio.
+fn select_physical_adapter(
+    candidates: &[DetectedUsbBtAdapter],
+    saved: Option<&BtAdapterBackup>,
+) -> Option<DetectedUsbBtAdapter> {
+    candidates
+        .iter()
+        .filter(|adapter| {
+            let service = adapter.current_service.to_ascii_uppercase();
+            if let Some(backup) = saved {
+                let exact = backup
+                    .instance_id
+                    .eq_ignore_ascii_case(&adapter.instance_id);
+                let same_chip = same_usb_vid_pid(&backup.instance_id, &adapter.instance_id)
+                    || same_usb_vid_pid(&backup.hardware_id, &adapter.hardware_id);
+                (exact || same_chip) && (service == "BTHUSB" || service == "WINUSB" || service.is_empty())
+            } else {
+                service == "BTHUSB"
+            }
+        })
+        .max_by_key(|adapter| candidate_rank(adapter, saved))
+        .cloned()
+}
+
+unsafe fn device_is_usbip_virtual(
+    dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+    instance_id: &str,
+    friendly_name: &str,
+) -> bool {
+    if looks_like_usbip_node(instance_id, friendly_name) {
+        return true;
+    }
+    let mut current = *dev_data;
+    for _ in 0..8 {
+        let Some(parent_id) = (unsafe { read_dev_prop_string(dev_info, &current, &DEVPKEY_Device_Parent) })
+        else {
+            break;
+        };
+        if parent_id.is_empty() {
+            break;
+        }
+        let parent_wide: Vec<u16> = parent_id.encode_utf16().chain([0]).collect();
+        let mut parent_data = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe {
+            SetupDiOpenDeviceInfoW(
+                dev_info,
+                PCWSTR(parent_wide.as_ptr()),
+                None,
+                0,
+                Some(&mut parent_data),
+            )
+        }
+        .is_err()
+        {
+            return looks_like_usbip_node(&parent_id, "");
+        }
+        let parent_name = unsafe {
+            read_reg_string(dev_info, &parent_data, SPDRP_FRIENDLYNAME)
+                .or_else(|| read_reg_string(dev_info, &parent_data, SPDRP_DEVICEDESC))
+                .unwrap_or_default()
+        };
+        if looks_like_usbip_node(&parent_id, &parent_name) {
+            return true;
+        }
+        current = parent_data;
+    }
+    false
+}
+
 /// Discovers a USB Bluetooth radio adapter (`USB\VID_...&PID_...` with service `BTHUSB`
 /// or previously captured `WinUSB` matching a saved backup). Works across Intel, Qualcomm,
 /// Realtek, MediaTek, Broadcom, and USB dongles.
@@ -102,7 +206,7 @@ pub fn discover_usb_bt_adapter() -> Option<DetectedUsbBtAdapter> {
         let dev_info =
             SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES | DIGCF_PRESENT).ok()?;
         let mut idx = 0u32;
-        let mut found: Option<DetectedUsbBtAdapter> = None;
+        let mut candidates = Vec::new();
 
         loop {
             let mut dev_data = SP_DEVINFO_DATA {
@@ -126,15 +230,7 @@ pub fn discover_usb_bt_adapter() -> Option<DetectedUsbBtAdapter> {
 
             let service = read_reg_string(dev_info, &dev_data, SPDRP_SERVICE).unwrap_or_default();
             let service_upper = service.to_ascii_uppercase();
-
-            let matches_saved = saved
-                .as_ref()
-                .is_some_and(|b| b.instance_id.eq_ignore_ascii_case(&instance_id));
-            let is_bt_radio = service_upper == "BTHUSB";
-
-            if !is_bt_radio
-                && !(matches_saved && (service_upper == "WINUSB" || service_upper.is_empty()))
-            {
+            if service_upper != "BTHUSB" && service_upper != "WINUSB" && !service_upper.is_empty() {
                 continue;
             }
 
@@ -144,6 +240,9 @@ pub fn discover_usb_bt_adapter() -> Option<DetectedUsbBtAdapter> {
                 .filter(|s| !s.is_empty())
                 .or_else(|| read_reg_string(dev_info, &dev_data, SPDRP_DEVICEDESC))
                 .unwrap_or_else(|| "USB Bluetooth Adapter".to_string());
+            if device_is_usbip_virtual(dev_info, &dev_data, &instance_id, &friendly_name) {
+                continue;
+            }
             let current_inf =
                 read_dev_prop_string(dev_info, &dev_data, &DEVPKEY_Device_DriverInfPath)
                     .unwrap_or_default();
@@ -151,12 +250,7 @@ pub fn discover_usb_bt_adapter() -> Option<DetectedUsbBtAdapter> {
                 read_dev_prop_string(dev_info, &dev_data, &DEVPKEY_Device_DriverProvider)
                     .unwrap_or_default();
 
-            // The virtual USB/IP radio may also report BTHUSB. Do not mistake it for
-            // the backed-up physical adapter when deciding whether to restore WinUSB.
-            if found.is_some() && !matches_saved {
-                continue;
-            }
-            found = Some(DetectedUsbBtAdapter {
+            candidates.push(DetectedUsbBtAdapter {
                 instance_id,
                 hardware_id,
                 friendly_name,
@@ -164,14 +258,19 @@ pub fn discover_usb_bt_adapter() -> Option<DetectedUsbBtAdapter> {
                 current_inf,
                 current_provider,
             });
-            if matches_saved || saved.is_none() {
-                break;
-            }
         }
 
         let _ = SetupDiDestroyDeviceInfoList(dev_info);
-        found
+        select_physical_adapter(&candidates, saved.as_ref())
     }
+}
+
+fn backup_matches_adapter(backup: &BtAdapterBackup, adapter: &DetectedUsbBtAdapter) -> bool {
+    backup
+        .instance_id
+        .eq_ignore_ascii_case(&adapter.instance_id)
+        || same_usb_vid_pid(&backup.instance_id, &adapter.instance_id)
+        || same_usb_vid_pid(&backup.hardware_id, &adapter.hardware_id)
 }
 
 unsafe fn read_reg_string(
@@ -252,7 +351,10 @@ pub fn record_watchdog_strike_or_trip(
 ) -> Result<BtAdapterBackup, String> {
     let now = now_epoch_secs();
     let mut backup = match load_backup() {
-        Ok(b) if b.instance_id.eq_ignore_ascii_case(&adapter.instance_id) => b,
+        Ok(mut b) if backup_matches_adapter(&b, adapter) => {
+            b.instance_id = adapter.instance_id.clone();
+            b
+        }
         _ => {
             if adapter.current_service.eq_ignore_ascii_case("WINUSB") {
                 return Err(
@@ -599,12 +701,16 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
     if !backup_file_path().exists() && current.current_service.eq_ignore_ascii_case("BTHUSB") {
         return Ok("Bluetooth is already on native driver; no backup to restore".into());
     }
-    let backup = load_backup()?;
+    let mut backup = load_backup()?;
+    if !backup_matches_adapter(&backup, &current) {
+        return Err("Saved Bluetooth adapter is absent. Other adapters left unchanged.".into());
+    }
     if !backup
         .instance_id
         .eq_ignore_ascii_case(&current.instance_id)
     {
-        return Err("Saved Bluetooth adapter is absent. Other adapters left unchanged.".into());
+        backup.instance_id = current.instance_id.clone();
+        save_backup(&backup)?;
     }
     if current.current_service.eq_ignore_ascii_case("BTHUSB") {
         clear_watchdog_strikes();
@@ -636,7 +742,7 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
 
     for _ in 0..10 {
         if let Some(adapter) = discover_usb_bt_adapter()
-            && adapter.instance_id.eq_ignore_ascii_case(instance_id)
+            && backup_matches_adapter(&backup, &adapter)
             && adapter.current_service.eq_ignore_ascii_case("BTHUSB")
         {
             clear_watchdog_strikes();
@@ -1022,6 +1128,41 @@ pub fn disable_virtual_bt_selective_suspend(vid: u16, pid: u16, physical_instanc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_adapter(instance_id: &str, service: &str) -> DetectedUsbBtAdapter {
+        DetectedUsbBtAdapter {
+            instance_id: instance_id.into(),
+            hardware_id: instance_id.into(),
+            friendly_name: "USB Bluetooth Adapter".into(),
+            current_service: service.into(),
+            current_inf: String::new(),
+            current_provider: String::new(),
+        }
+    }
+
+    #[test]
+    fn physical_adapter_beats_missing_saved_id_and_ignores_other_chips() {
+        let saved = BtAdapterBackup {
+            instance_id: r"USB\VID_2C7C&PID_0130\OLD".into(),
+            hardware_id: r"USB\VID_2C7C&PID_0130&REV_0001".into(),
+            friendly_name: "USB Bluetooth Adapter".into(),
+            original_inf: "oem66.inf".into(),
+            original_provider: "Qualcomm".into(),
+            crash_timestamps: Vec::new(),
+        };
+        let physical = sample_adapter(r"USB\VID_2C7C&PID_0130\NEW", "WINUSB");
+        let other = sample_adapter(r"USB\VID_0BDA&PID_D922\DONGLE", "BTHUSB");
+        let picked = select_physical_adapter(&[other, physical.clone()], Some(&saved)).unwrap();
+        assert_eq!(picked.instance_id, physical.instance_id);
+        assert!(looks_like_usbip_node(
+            r"ROOT\USB\0000",
+            "USBip 3.X Emulated Host Controller"
+        ));
+        assert!(!looks_like_usbip_node(
+            r"USB\VID_2C7C&PID_0130\6&2ADBAFCD&0&13",
+            "USB Device for VM Redirection"
+        ));
+    }
 
     #[test]
     fn affected_mediatek_radio_never_enters_takeover() {

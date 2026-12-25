@@ -80,6 +80,9 @@ impl FindBudChime {
         self.stop();
 
         let status = query_audio_status();
+        if status.airpods_hfp_render_default {
+            return Err("AirPods audio is in Hands-Free mode".to_string());
+        }
         let Some(endpoint_id) = status.airpods_render_id else {
             return Err("AirPods audio output is not active".to_string());
         };

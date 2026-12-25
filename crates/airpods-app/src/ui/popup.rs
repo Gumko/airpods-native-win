@@ -7,7 +7,7 @@ use airpods_protocol::AirPodsModel;
 use airpods_protocol::{AirPodsSnapshot, BatteryLevel};
 use std::mem::size_of;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -35,13 +35,13 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     GWLP_USERDATA, GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, w};
 
 const POPUP_W_DIP: f32 = 360.0;
 const POPUP_H_DIP: f32 = 336.0;
@@ -278,6 +278,7 @@ fn notification_origin(work: RECT, w: i32, h: i32, dpi: u32) -> (i32, i32) {
 struct PopupProcState {
     connect: Arc<AtomicBool>,
     dismissed_by_click: Arc<AtomicBool>,
+    dpi: Arc<std::sync::atomic::AtomicU32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +415,8 @@ pub struct CaseOpenPopup {
     last_y_off_dip: f32,
     last_alpha: u8,
     last_render_key: Option<PopupRenderKey>,
+    dpi: u32,
+    dpi_flag: Arc<AtomicU32>,
 }
 
 impl CaseOpenPopup {
@@ -434,9 +437,11 @@ impl CaseOpenPopup {
 
         let dismissed_by_click = Arc::new(AtomicBool::new(false));
         let connect = Arc::new(AtomicBool::new(false));
+        let dpi_flag = Arc::new(AtomicU32::new(96));
         let proc_state = Box::into_raw(Box::new(PopupProcState {
             connect: connect.clone(),
             dismissed_by_click: Arc::clone(&dismissed_by_click),
+            dpi: Arc::clone(&dpi_flag),
         }));
 
         let hwnd = unsafe {
@@ -547,6 +552,8 @@ impl CaseOpenPopup {
             last_y_off_dip: 0.0,
             last_alpha: 0,
             last_render_key: None,
+            dpi: 96,
+            dpi_flag,
         })
     }
 
@@ -632,10 +639,11 @@ impl CaseOpenPopup {
         self.fast_exit = None;
         self.dismissed_by_click.store(false, Ordering::Release);
 
-        // Anchor to primary taskbar monitor (matching the taskbar widget), falling back to primary monitor.
-        let anchor_hwnd =
-            unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or(self.hwnd) };
+        // Anchor to the same taskbar the widget uses, including a secondary monitor bar.
+        let anchor_hwnd = super::taskbar_widget::taskbar_anchor_hwnd().unwrap_or(self.hwnd);
         let dpi = window_dpi(anchor_hwnd);
+        self.dpi = dpi;
+        self.dpi_flag.store(dpi, Ordering::Release);
         let scale = dpi as f32 / 96.0;
         let w = (POPUP_W_DIP * scale).round() as i32;
         let h = (POPUP_H_DIP * scale).round() as i32;
@@ -744,7 +752,7 @@ impl CaseOpenPopup {
             return false;
         }
 
-        let scale = window_dpi(self.hwnd) as f32 / 96.0;
+        let scale = self.dpi.max(96) as f32 / 96.0;
         let y = self.target_y + (y_off_dip * scale).round() as i32;
         self.last_y_off_dip = y_off_dip;
 
@@ -782,7 +790,7 @@ impl CaseOpenPopup {
         if !self.animate_frame(fs) {
             return;
         }
-        let dpi = window_dpi(self.hwnd);
+        let dpi = self.dpi.max(96);
         let key = PopupRenderKey::from(snap, self.reason, lang, theme, dpi);
         if self.fast_exit.is_some() {
             return;
@@ -870,7 +878,7 @@ impl CaseOpenPopup {
     }
 
     fn render(&mut self, snap: &AirPodsSnapshot, lang: Language, theme: &Win11Theme) {
-        let dpi = window_dpi(self.hwnd);
+        let dpi = self.dpi.max(96);
         if self.rt.is_none() {
             self.rt = create_dc_render_target(&self.d2d).ok();
         }
@@ -1333,10 +1341,11 @@ extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONUP => {
             if !ptr.is_null() {
                 let st = unsafe { &*ptr };
-                let limit = (55 * window_dpi(hwnd) / 96) as usize;
+                let dpi = st.dpi.load(Ordering::Acquire).max(96);
+                let limit = (55 * dpi / 96) as usize;
                 let x = lparam.0 as usize & 0xFFFF;
                 let y = (lparam.0 as usize >> 16) & 0xFFFF;
-                if x + limit < (POPUP_W_DIP * window_dpi(hwnd) as f32 / 96.) as usize || y >= limit
+                if x + limit < (POPUP_W_DIP * dpi as f32 / 96.) as usize || y >= limit
                 {
                     st.connect.store(true, Ordering::Release);
                     return LRESULT(0);

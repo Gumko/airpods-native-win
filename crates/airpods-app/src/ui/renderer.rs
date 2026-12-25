@@ -919,7 +919,7 @@ impl FlyoutRenderer {
         let tile_w = (w_dip - pad * 2.0 - tile_gap) * 0.5;
         let tile_h = if show_adaptive { 39.0 } else { 44.0 };
         let tiles_top = if show_adaptive { 322.0 } else { 304.0 };
-        let toggles = [
+        let mut toggles = vec![
             (
                 s.auto_pause,
                 auto_pause_label(cfg.language, cfg.auto_pause).to_string(),
@@ -940,7 +940,9 @@ impl FlyoutRenderer {
                 cfg.anti_hfp_guard,
                 UiAction::ToggleAntiHfp,
             ),
-            (
+        ];
+        if caps.has_case {
+            toggles.push((
                 s.case_popup,
                 if cfg.case_popup {
                     s.enabled.to_string()
@@ -949,18 +951,18 @@ impl FlyoutRenderer {
                 },
                 cfg.case_popup,
                 UiAction::ToggleCasePopup,
-            ),
-            (
-                s.keep_alive,
-                if cfg.keep_alive {
-                    s.enabled.to_string()
-                } else {
-                    s.disabled.to_string()
-                },
-                cfg.keep_alive,
-                UiAction::ToggleKeepAlive,
-            ),
-        ];
+            ));
+        }
+        toggles.push((
+            s.keep_alive,
+            if cfg.keep_alive {
+                s.enabled.to_string()
+            } else {
+                s.disabled.to_string()
+            },
+            cfg.keep_alive,
+            UiAction::ToggleKeepAlive,
+        ));
 
         for (i, (title, val, on, action)) in toggles.into_iter().enumerate() {
             let col = (i % 2) as f32;
@@ -1028,6 +1030,7 @@ impl FlyoutRenderer {
             (ChimeSide::Left, s.find_left, s.find_stop_left),
             (ChimeSide::Right, s.find_right, s.find_stop_right),
         ];
+        if !caps.is_over_ear {
         for (i, (side, idle_lbl, stop_lbl)) in find_items.into_iter().enumerate() {
             let rc = D2D_RECT_F {
                 left: pad + i as f32 * (find_w + find_gap),
@@ -1067,6 +1070,7 @@ impl FlyoutRenderer {
                     fg,
                 );
             }
+        }
         }
     }
 
@@ -1158,7 +1162,9 @@ impl FlyoutRenderer {
             };
             let caps=snap.model.capabilities();
             let available=available && match action {
-                UiAction::ToggleOneBudAnc | UiAction::ToggleUnifiedNoiseMode => caps.has_anc,
+                UiAction::ToggleOneBudAnc | UiAction::ToggleUnifiedNoiseMode | UiAction::CycleMicMode => {
+                    caps.has_anc && !caps.is_over_ear
+                }
                 UiAction::ToggleConversationAwareness => caps.has_conversation_awareness,
                 UiAction::TogglePersonalizedVolume => caps.has_personalized_volume,
                 UiAction::ToggleSwipeVolume => caps.has_swipe_volume,
@@ -1356,6 +1362,7 @@ impl FlyoutRenderer {
         }
 
         // 2d. H2 Tone Volume (0x1F) + Charging Case Sounds (0x31)
+        let caps = snap.model.capabilities();
         let sound_card = D2D_RECT_F {
             left: pad,
             top: 350.0,
@@ -1368,7 +1375,11 @@ impl FlyoutRenderer {
             right: sound_card.right - 10.0,
             bottom: 376.0,
         };
-        let cs_idx = push_hit(ui, cs_btn, UiAction::ToggleCaseSounds);
+        let cs_idx = if caps.has_case {
+            push_hit(ui, cs_btn, UiAction::ToggleCaseSounds)
+        } else {
+            usize::MAX
+        };
         let cs_on = snap.case_sounds == Some(true);
         let cs_hover = snap.aap_connected && prev_hover == Some(cs_idx);
         let cs_lbl = format!(
@@ -1393,7 +1404,11 @@ impl FlyoutRenderer {
                 D2D_RECT_F {
                     left: sound_card.left + 12.0,
                     top: 355.0,
-                    right: cs_btn.left - 6.0,
+                    right: if caps.has_case {
+                        cs_btn.left - 6.0
+                    } else {
+                        sound_card.right - 12.0
+                    },
                     bottom: 374.0,
                 },
                 if snap.aap_connected {
@@ -1402,36 +1417,38 @@ impl FlyoutRenderer {
                     theme.text_muted
                 },
             );
-            draw_rounded_card(
-                rt,
-                cs_btn,
-                6.0,
-                if cs_on && snap.aap_connected {
-                    with_alpha(theme.accent, if cs_hover { 0.30 } else { 0.18 })
-                } else if cs_hover {
-                    theme.card_bg_hover
-                } else {
-                    theme.pill_bg
-                },
-                if cs_on && snap.aap_connected {
-                    with_alpha(theme.accent_light, 0.45)
-                } else {
-                    theme.card_border
-                },
-            );
-            draw_str(
-                rt,
-                &self.fmt_small_center,
-                &cs_lbl,
-                cs_btn,
-                if cs_on && snap.aap_connected {
-                    theme.accent_light
-                } else if snap.aap_connected {
-                    theme.text_primary
-                } else {
-                    theme.text_muted
-                },
-            );
+            if caps.has_case {
+                draw_rounded_card(
+                    rt,
+                    cs_btn,
+                    6.0,
+                    if cs_on && snap.aap_connected {
+                        with_alpha(theme.accent, if cs_hover { 0.30 } else { 0.18 })
+                    } else if cs_hover {
+                        theme.card_bg_hover
+                    } else {
+                        theme.pill_bg
+                    },
+                    if cs_on && snap.aap_connected {
+                        with_alpha(theme.accent_light, 0.45)
+                    } else {
+                        theme.card_border
+                    },
+                );
+                draw_str(
+                    rt,
+                    &self.fmt_small_center,
+                    &cs_lbl,
+                    cs_btn,
+                    if cs_on && snap.aap_connected {
+                        theme.accent_light
+                    } else if snap.aap_connected {
+                        theme.text_primary
+                    } else {
+                        theme.text_muted
+                    },
+                );
+            }
         }
         let tone_steps = [20u8, 50, 80, 100];
         let tone_gap = 6.0;

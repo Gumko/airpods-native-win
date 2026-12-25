@@ -246,6 +246,15 @@ impl AacEldDecoder {
         }
         if !decoded_ok {
             self.error_frames += 1;
+            // Conceal a corrupt unit with a short fade instead of resampling a zero frame
+            // against leftover history, which clicks into the HD Mic path.
+            let start = self.hist[2];
+            for k in 0..360 {
+                let gain = 1.0 - (k as f32 / 360.0);
+                out_48k.push(start * gain);
+            }
+            self.hist = [0.0; 3];
+            return;
         }
 
         // Phase-continuous 4:3 Catmull-Rom cubic downsampling (480 @ 64 kHz -> 360 @ 48 kHz).
