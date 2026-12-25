@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 windows = { workspace = true, features = [
     "Foundation_Numerics",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Networking_WinHttp",

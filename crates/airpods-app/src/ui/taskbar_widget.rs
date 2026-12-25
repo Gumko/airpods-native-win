@@ -7,9 +7,13 @@ use crate::ui::{
 use airpods_protocol::{AirPodsSnapshot, BatteryLevel, EarState, ListeningMode};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use super::taskbar_widgets_v1::{
+    self, Layout as ProtocolLayout, Measurer, Place, Slot, Taskbar, Widget,
+};
 use windows::Win32::Foundation::{
     BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -28,6 +32,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -45,20 +50,242 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
-    FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetSystemMetrics,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOP, HWND_TOPMOST, IDC_HAND, IsWindow,
-    IsWindowVisible, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SM_MAXIMUMTOUCHES,
-    SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    ULW_ALPHA, UpdateLayeredWindow, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    FindWindowExW, FindWindowW, GW_CHILD, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA,
+    GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOP, HWND_TOPMOST, IDC_HAND, IsWindow, IsWindowVisible, LoadCursorW, MA_NOACTIVATE,
+    PostMessageW, RegisterClassExW, SM_MAXIMUMTOUCHES, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UpdateLayeredWindow, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, VARIANT, w};
 
 const WIDGET_GAP_DIP: f32 = 4.0;
 const WIDGET_DETAILED_WIDTH_DIP: f32 = 136.0;
+const WIDGET_MIN_WIDTH_DIP: u32 = 66;
+const WIDGET_DETAILED_MIN_DIP: f32 = 116.0;
+const WIDGET_COMPACT_MIN_DIP: f32 = 86.0;
+const PROTOCOL_WIDGET_ID: &str = "gumko.airpods-native";
 const TABLET_FRAME_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProtocolDecision {
+    Fallback,
+    Hidden,
+    At(Slot),
+}
+
+struct ProtocolShared {
+    enabled: bool,
+    tray_hwnd: isize,
+    want_dip: u32,
+    decision: ProtocolDecision,
+    decision_tray_hwnd: isize,
+}
+
+impl Default for ProtocolShared {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tray_hwnd: 0,
+            want_dip: 120,
+            decision: ProtocolDecision::Fallback,
+            decision_tray_hwnd: 0,
+        }
+    }
+}
+
+struct ProtocolWorker {
+    shared: Arc<Mutex<ProtocolShared>>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ProtocolWorker {
+    fn start(host_hwnd: HWND) -> Self {
+        let shared = Arc::new(Mutex::new(ProtocolShared::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared_bg = Arc::clone(&shared);
+        let stop_bg = Arc::clone(&stop);
+        let host_raw = host_hwnd.0 as isize;
+        let join = std::thread::Builder::new()
+            .name("taskbar-widgets-v1".into())
+            .spawn(move || run_protocol_worker(host_raw, shared_bg, stop_bg))
+            .ok();
+        Self { shared, stop, join }
+    }
+
+    fn update_and_read(&self, enabled: bool, tray_hwnd: HWND, want_dip: u32) -> ProtocolDecision {
+        let tray_raw = tray_hwnd.0 as isize;
+        let Ok(mut st) = self.shared.lock() else {
+            return ProtocolDecision::Fallback;
+        };
+        st.enabled = enabled;
+        st.tray_hwnd = tray_raw;
+        st.want_dip = want_dip;
+        if enabled && st.decision_tray_hwnd == tray_raw {
+            st.decision.clone()
+        } else {
+            ProtocolDecision::Fallback
+        }
+    }
+}
+
+impl Drop for ProtocolWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn effective_widget_mode(configured: WidgetMode, width_dip: f32) -> WidgetMode {
+    match configured {
+        WidgetMode::Detailed => {
+            if width_dip >= WIDGET_DETAILED_MIN_DIP {
+                WidgetMode::Detailed
+            } else if width_dip >= WIDGET_COMPACT_MIN_DIP {
+                WidgetMode::Compact
+            } else {
+                WidgetMode::Minimal
+            }
+        }
+        WidgetMode::Compact => {
+            if width_dip >= WIDGET_COMPACT_MIN_DIP {
+                WidgetMode::Compact
+            } else {
+                WidgetMode::Minimal
+            }
+        }
+        WidgetMode::Minimal => WidgetMode::Minimal,
+    }
+}
+
+fn decide_protocol_placement(layout: &ProtocolLayout, hidden_by_user: bool) -> ProtocolDecision {
+    if hidden_by_user {
+        return ProtocolDecision::Hidden;
+    }
+    let has_other_live = layout.live.iter().any(|id| id != PROTOCOL_WIDGET_ID);
+    if !has_other_live {
+        return ProtocolDecision::Fallback;
+    }
+    match layout.place(PROTOCOL_WIDGET_ID) {
+        Place::At(slot) => ProtocolDecision::At(slot),
+        Place::Hidden => ProtocolDecision::Hidden,
+        Place::Unknown => ProtocolDecision::Fallback,
+    }
+}
+
+fn run_protocol_worker(host_raw: isize, shared: Arc<Mutex<ProtocolShared>>, stop: Arc<AtomicBool>) {
+    let widget = match Widget::register(PROTOCOL_WIDGET_ID) {
+        Ok(w) => w,
+        Err(err) => {
+            crate::log_line(&format!(
+                "taskbar-widgets protocol registration skipped: {err}"
+            ));
+            return;
+        }
+    };
+    let mut measurer = Measurer::default();
+    let mut last_published: Option<(String, u32)> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let (enabled, tray_raw, want_dip) = match shared.lock() {
+            Ok(st) => (st.enabled, st.tray_hwnd, st.want_dip),
+            Err(_) => break,
+        };
+
+        let target_bar = Taskbar::all()
+            .into_iter()
+            .find(|b| b.hwnd().0 as isize == tray_raw)
+            .or_else(Taskbar::main);
+
+        if !enabled {
+            if let Some((old_mon, _)) = last_published.take() {
+                let _ = widget.remove_monitor(&old_mon);
+            }
+            if let Ok(mut st) = shared.lock()
+                && st.decision != ProtocolDecision::Fallback
+            {
+                st.decision = ProtocolDecision::Fallback;
+                st.decision_tray_hwnd = tray_raw;
+            }
+            let snap = widget.snapshot();
+            widget.wait(&snap, Duration::from_millis(500));
+            continue;
+        }
+
+        let Some(bar) = target_bar else {
+            let snap = widget.snapshot();
+            widget.wait(&snap, Duration::from_millis(500));
+            continue;
+        };
+
+        let monitor = bar.monitor().to_string();
+        let want = want_dip.clamp(WIDGET_MIN_WIDTH_DIP, 156);
+        if let Some((ref old_mon, _)) = last_published
+            && old_mon != &monitor
+        {
+            let _ = widget.remove_monitor(old_mon);
+            last_published = None;
+        }
+        if last_published.as_ref().map(|(m, w)| (m.as_str(), *w)) != Some((monitor.as_str(), want))
+            && widget
+                .set_width(&monitor, want, WIDGET_MIN_WIDTH_DIP)
+                .is_ok()
+        {
+            last_published = Some((monitor.clone(), want));
+        }
+
+        let mut snapshot = widget.snapshot();
+        let mut layout = snapshot.layout(&monitor);
+        let has_other_live = layout.live.iter().any(|id| id != PROTOCOL_WIDGET_ID);
+        // Only run cross-process UIA leader measurement when another live protocol widget shares
+        // this monitor; solo users keep the zero-UIA Win32 fallback path.
+        if has_other_live
+            && layout.is_leader(PROTOCOL_WIDGET_ID)
+            && let Some(m) = measurer.update(&bar, &snapshot)
+            && widget.set_space(&monitor, m.space, m.reserved).is_ok()
+        {
+            snapshot = widget.snapshot();
+            layout = snapshot.layout(&monitor);
+        }
+
+        let hidden_by_user = snapshot
+            .input()
+            .widgets
+            .iter()
+            .any(|w| w.id == PROTOCOL_WIDGET_ID && w.hidden == Some(1));
+        let new_decision = decide_protocol_placement(&layout, hidden_by_user);
+
+        let notify_ui = if let Ok(mut st) = shared.lock() {
+            let changed = st.decision != new_decision || st.decision_tray_hwnd != tray_raw;
+            st.decision = new_decision;
+            st.decision_tray_hwnd = tray_raw;
+            changed
+        } else {
+            false
+        };
+        if notify_ui {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(host_raw as *mut c_void),
+                    crate::ui::WM_TELEMETRY_UPDATED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+
+        widget.wait(&snapshot, Duration::from_millis(500));
+    }
+
+    if let Some((old_mon, _)) = last_published {
+        let _ = widget.remove_monitor(&old_mon);
+    }
+}
 
 #[derive(Default)]
 struct TaskbarFrameCache {
@@ -271,7 +498,8 @@ impl WidgetRenderKey {
         hovered: bool,
         flyout_open: bool,
         theme: &Win11Theme,
-        cfg: &AppConfig,
+        effective_mode: WidgetMode,
+        lang: Language,
         state: &AirPodsSnapshot,
     ) -> Self {
         Self {
@@ -286,8 +514,8 @@ impl WidgetRenderKey {
                 theme.accent_light.g.to_bits(),
                 theme.accent_light.b.to_bits(),
             ],
-            widget_mode: cfg.widget_mode,
-            lang: cfg.language,
+            widget_mode: effective_mode,
+            lang,
             visual: widget_visual_state(state),
             left: (
                 state.left.level.as_percent(),
@@ -327,10 +555,18 @@ pub struct TaskbarWidget {
     visible: bool,
     docked: bool,
     hovered: Arc<AtomicBool>,
+    protocol: Option<ProtocolWorker>,
 }
 
 impl TaskbarWidget {
     pub fn create(host_hwnd: HWND) -> windows::core::Result<Self> {
+        Self::create_with_protocol(host_hwnd, None)
+    }
+
+    fn create_with_protocol(
+        host_hwnd: HWND,
+        protocol: Option<ProtocolWorker>,
+    ) -> windows::core::Result<Self> {
         let hinstance = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("AirPodsTaskbarWidgetClass");
 
@@ -468,6 +704,7 @@ impl TaskbarWidget {
             visible: false,
             docked: false,
             hovered,
+            protocol: Some(protocol.unwrap_or_else(|| ProtocolWorker::start(host_hwnd))),
         })
     }
 
@@ -510,6 +747,13 @@ impl TaskbarWidget {
         };
 
         if !enabled {
+            if let Some(proto) = self.protocol.as_ref() {
+                let _ = proto.update_and_read(
+                    false,
+                    HWND::default(),
+                    self.desired_width_dip.round().clamp(66.0, 156.0) as u32,
+                );
+            }
             let was_vis = self.visible;
             self.docked = false;
             self.hide();
@@ -530,7 +774,8 @@ impl TaskbarWidget {
         // Recreate once for each new Explorer instance, including login
         // when the app can start before Shell_TrayWnd exists.
         if self.attempted_tray != Some(shell_tray) || !unsafe { IsWindow(self.hwnd).as_bool() } {
-            let Ok(mut replacement) = Self::create(self.host) else {
+            let protocol = self.protocol.take();
+            let Ok(mut replacement) = Self::create_with_protocol(self.host, protocol) else {
                 self.docked = false;
                 self.hide();
                 return (true, fs_active);
@@ -548,6 +793,13 @@ impl TaskbarWidget {
             || tb_rc.top >= mon_rc.bottom - 4
             || tb_rc.bottom <= mon_rc.top + 4;
         if tb_hidden || fs_active {
+            if let Some(proto) = self.protocol.as_ref() {
+                let _ = proto.update_and_read(
+                    false,
+                    shell_tray,
+                    self.desired_width_dip.round().clamp(66.0, 156.0) as u32,
+                );
+            }
             let was_vis = self.visible;
             self.hide();
             return (was_vis, fs_active);
@@ -555,7 +807,7 @@ impl TaskbarWidget {
 
         let dpi = window_dpi(shell_tray);
         let scale = dpi as f32 / 96.0;
-        let w_px = (self.desired_width_dip * scale).round() as i32;
+        let mut w_px = (self.desired_width_dip * scale).round() as i32;
         let tb_h = (tb_rc.bottom - tb_rc.top).max(16);
         // Collapsed tablet taskbars are about half the desktop height, so the
         // usual 8 DIP inset would leave too little room for the two-line label.
@@ -567,20 +819,38 @@ impl TaskbarWidget {
         let h_px = (tb_h - pad_v).clamp(16, tb_h);
         let gap_px = (WIDGET_GAP_DIP * scale).round() as i32;
         let manual_offset_px = (slot_offset_dip as f32 * scale).round() as i32;
-
-        // Smart docking: avoid AirPulseTaskbarWidgetClass and any other sibling taskbar widgets.
-        let mut right_anchor = notify_rc.left;
-        if let Some(sibling_left) =
-            find_leftmost_sibling_widget_left(shell_tray, own_windows, tb_rc, notify_rc)
-        {
-            right_anchor = right_anchor.min(sibling_left);
-        }
-
-        let mut x = right_anchor - w_px - gap_px - manual_offset_px;
         let min_x = tb_rc.left + (4.0 * scale).round() as i32;
-        if x < min_x {
-            x = min_x;
-        }
+
+        let want_dip = self.desired_width_dip.round().clamp(66.0, 156.0) as u32;
+        let decision = self
+            .protocol
+            .as_ref()
+            .map(|proto| proto.update_and_read(true, shell_tray, want_dip))
+            .unwrap_or(ProtocolDecision::Fallback);
+
+        let x = match decision {
+            ProtocolDecision::Hidden => {
+                let was_vis = self.visible;
+                self.hide();
+                return (was_vis, fs_active);
+            }
+            ProtocolDecision::At(slot) => {
+                let (slot_left, slot_right) =
+                    taskbar_widgets_v1::layout::to_physical(notify_rc.left, dpi, &slot);
+                w_px = (slot_right - slot_left).max(16);
+                (slot_left - manual_offset_px).max(min_x)
+            }
+            ProtocolDecision::Fallback => {
+                // Smart docking: avoid AirPulseTaskbarWidgetClass and other sibling taskbar widgets.
+                let mut right_anchor = notify_rc.left;
+                if let Some(sibling_left) =
+                    find_leftmost_sibling_widget_left(shell_tray, own_windows, tb_rc, notify_rc)
+                {
+                    right_anchor = right_anchor.min(sibling_left);
+                }
+                (right_anchor - w_px - gap_px - manual_offset_px).max(min_x)
+            }
+        };
         let y = tb_rc.top + (tb_h - h_px) / 2;
 
         let target_rc = RECT {
@@ -767,8 +1037,22 @@ impl TaskbarWidget {
         }
 
         let dpi = window_dpi(self.hwnd);
+        let scale = dpi as f32 / 96.0;
+        let w_dip = w as f32 / scale;
+        let h_dip = h as f32 / scale;
+        let effective_mode = effective_widget_mode(cfg.widget_mode, w_dip);
         let hovered = self.hovered.load(Ordering::Relaxed);
-        let key = WidgetRenderKey::from(w, h, dpi, hovered, flyout_open, theme, cfg, state);
+        let key = WidgetRenderKey::from(
+            w,
+            h,
+            dpi,
+            hovered,
+            flyout_open,
+            theme,
+            effective_mode,
+            cfg.language,
+            state,
+        );
         if self.dc_rt.is_some() && self.last_render_key.as_ref() == Some(&key) {
             return;
         }
@@ -782,10 +1066,6 @@ impl TaskbarWidget {
         let Some(dc_rt) = self.dc_rt.as_ref() else {
             return;
         };
-
-        let scale = dpi as f32 / 96.0;
-        let w_dip = w as f32 / scale;
-        let h_dip = h as f32 / scale;
 
         let Some(surface) = (unsafe { LayeredSurface::create(w, h) }) else {
             return;
@@ -933,7 +1213,7 @@ impl TaskbarWidget {
             let text_x = 32.0;
             let text_right = (w_dip - 6.0).max(text_x + 12.0);
 
-            match cfg.widget_mode {
+            match effective_mode {
                 WidgetMode::Compact => {
                     let (top, bot) = format_compact_lines_for_lang(state, cfg.language);
                     let top_col = if dimmed { fg_secondary } else { fg_primary };
@@ -1602,14 +1882,37 @@ fn clip_visible_taskbar_rect(window_rc: RECT, frame: RECT, mon_rc: RECT) -> Opti
 
 struct SiblingScanCtx<'a> {
     own_windows: &'a [HWND],
+    own_pid: u32,
     tb_rc: RECT,
     notify_left: i32,
     tb_mid_x: i32,
+    max_width: i32,
     leftmost_left: Option<i32>,
 }
 
-/// Finds the left edge of `AirPulseTaskbarWidgetClass` or any other visible layered taskbar
-/// widget sitting between the center of the taskbar and `TrayNotifyWnd` (`^`).
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+/// Finds the left edge of `AirPulseTaskbarWidgetClass` or any other visible taskbar child or
+/// layered overlay widget sitting between the center of the taskbar and `TrayNotifyWnd` (`^`).
 fn find_leftmost_sibling_widget_left(
     shell_tray: HWND,
     own_windows: &[HWND],
@@ -1618,9 +1921,11 @@ fn find_leftmost_sibling_widget_left(
 ) -> Option<i32> {
     let mut ctx = SiblingScanCtx {
         own_windows,
+        own_pid: std::process::id(),
         tb_rc,
         notify_left: notify_rc.left,
         tb_mid_x: tb_rc.left + (tb_rc.right - tb_rc.left) / 2,
+        max_width: ((tb_rc.right - tb_rc.left) / 3).max(260),
         leftmost_left: None,
     };
 
@@ -1641,11 +1946,35 @@ fn find_leftmost_sibling_widget_left(
             });
         if let Some(ap_hwnd) = ap_hwnd
             && IsWindowVisible(ap_hwnd).as_bool()
+            && !is_window_cloaked(ap_hwnd)
         {
             let mut rc = RECT::default();
             if GetWindowRect(ap_hwnd, &mut rc).is_ok() && is_sibling_taskbar_rect(&rc, &ctx) {
                 ctx.leftmost_left = Some(rc.left);
             }
+        }
+
+        // Scan non-Explorer direct child widgets docked inside Shell_TrayWnd (e.g. Barograph, BatteryHub).
+        let explorer_pid = window_pid(shell_tray);
+        let mut child = GetWindow(shell_tray, GW_CHILD).ok();
+        while let Some(hwnd) = child {
+            if !hwnd.0.is_null()
+                && !ctx.own_windows.contains(&hwnd)
+                && IsWindowVisible(hwnd).as_bool()
+                && !is_window_cloaked(hwnd)
+            {
+                let pid = window_pid(hwnd);
+                if pid != explorer_pid && pid != ctx.own_pid {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(hwnd, &mut rc).is_ok() && is_sibling_taskbar_rect(&rc, &ctx) {
+                        ctx.leftmost_left = Some(match ctx.leftmost_left {
+                            Some(prev) => prev.min(rc.left),
+                            None => rc.left,
+                        });
+                    }
+                }
+            }
+            child = GetWindow(hwnd, GW_HWNDNEXT).ok().filter(|w| !w.0.is_null());
         }
 
         let _ = EnumWindows(
@@ -1662,9 +1991,9 @@ fn is_sibling_taskbar_rect(rc: &RECT, ctx: &SiblingScanCtx<'_>) -> bool {
     let h = rc.bottom - rc.top;
     let tb_h = (ctx.tb_rc.bottom - ctx.tb_rc.top).max(24);
 
-    // Must be a compact taskbar-sized widget strictly inside the right half of the taskbar,
+    // Must be a taskbar-sized widget strictly inside the right half of the taskbar,
     // immediately left of TrayNotifyWnd (`^`).
-    (28..=260).contains(&w)
+    (28..=ctx.max_width).contains(&w)
         && (18..=tb_h + 6).contains(&h)
         && rc.top >= ctx.tb_rc.top - 4
         && rc.bottom <= ctx.tb_rc.bottom + 4
@@ -1678,7 +2007,10 @@ extern "system" fn enum_sibling_widgets_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
         return BOOL(1);
     }
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool()
+            || is_window_cloaked(hwnd)
+            || window_pid(hwnd) == ctx.own_pid
+        {
             return BOOL(1);
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -2067,5 +2399,124 @@ mod tests {
             format_compact_lines_for_lang(&s_off, Language::En),
             ("100%".to_string(), "Off head".to_string())
         );
+    }
+
+    #[test]
+    fn effective_widget_mode_shrinks_gracefully_with_available_width() {
+        assert_eq!(
+            effective_widget_mode(WidgetMode::Detailed, 136.0),
+            WidgetMode::Detailed
+        );
+        assert_eq!(
+            effective_widget_mode(WidgetMode::Detailed, 100.0),
+            WidgetMode::Compact
+        );
+        assert_eq!(
+            effective_widget_mode(WidgetMode::Detailed, 70.0),
+            WidgetMode::Minimal
+        );
+        assert_eq!(
+            effective_widget_mode(WidgetMode::Compact, 96.0),
+            WidgetMode::Compact
+        );
+        assert_eq!(
+            effective_widget_mode(WidgetMode::Compact, 70.0),
+            WidgetMode::Minimal
+        );
+        assert_eq!(
+            effective_widget_mode(WidgetMode::Minimal, 136.0),
+            WidgetMode::Minimal
+        );
+    }
+
+    #[test]
+    fn protocol_decision_falls_back_when_solo_and_uses_slot_with_peers() {
+        use super::taskbar_widgets_v1::layout::{Entry, Input, Record, compute};
+
+        let make_entry = |id: &str, want: u32, min: u32, hidden: Option<u32>| Entry {
+            id: id.into(),
+            alive: true,
+            hidden,
+            monitors: vec![Record {
+                monitor: "m".into(),
+                want: Some(want),
+                min: Some(min),
+            }],
+        };
+
+        let solo = Input {
+            order: vec![],
+            widgets: vec![make_entry(PROTOCOL_WIDGET_ID, 120, 66, None)],
+            spaces: vec![],
+            reserved: vec![],
+        };
+        assert_eq!(
+            decide_protocol_placement(&compute(&solo, "m"), false),
+            ProtocolDecision::Fallback
+        );
+        assert_eq!(
+            decide_protocol_placement(&compute(&solo, "m"), true),
+            ProtocolDecision::Hidden
+        );
+
+        let shared = Input {
+            order: vec!["tsprnay.barograph".into(), PROTOCOL_WIDGET_ID.into()],
+            widgets: vec![
+                make_entry("tsprnay.barograph", 160, 48, None),
+                make_entry(PROTOCOL_WIDGET_ID, 120, 66, None),
+            ],
+            spaces: vec![("m".into(), 400)],
+            reserved: vec![],
+        };
+        assert_eq!(
+            decide_protocol_placement(&compute(&shared, "m"), false),
+            ProtocolDecision::At(Slot {
+                id: PROTOCOL_WIDGET_ID.into(),
+                offset: 168,
+                width: 120,
+            })
+        );
+
+        let squeezed = Input {
+            spaces: vec![("m".into(), 100)],
+            ..shared
+        };
+        assert_eq!(
+            decide_protocol_placement(&compute(&squeezed, "m"), false),
+            ProtocolDecision::Hidden
+        );
+    }
+
+    #[test]
+    fn sibling_rect_accepts_wider_barograph_up_to_one_third_taskbar() {
+        let tb_rc = RECT {
+            left: 0,
+            top: 1032,
+            right: 1920,
+            bottom: 1080,
+        };
+        let ctx = SiblingScanCtx {
+            own_windows: &[],
+            own_pid: 99999,
+            tb_rc,
+            notify_left: 1700,
+            tb_mid_x: 960,
+            max_width: ((tb_rc.right - tb_rc.left) / 3).max(260),
+            leftmost_left: None,
+        };
+        let wide_ok = RECT {
+            left: 1350,
+            top: 1036,
+            right: 1690,
+            bottom: 1076,
+        };
+        let too_wide = RECT {
+            left: 990,
+            top: 1036,
+            right: 1690,
+            bottom: 1076,
+        };
+        assert!(is_sibling_taskbar_rect(&wide_ok, &ctx));
+        assert!(!is_sibling_taskbar_rect(&too_wide, &ctx));
     }
 }

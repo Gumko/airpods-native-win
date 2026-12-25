@@ -4,6 +4,7 @@ pub mod popup;
 pub mod rename_dialog;
 pub mod renderer;
 pub mod taskbar_widget;
+mod taskbar_widgets_v1;
 pub mod tray;
 
 use airpods_protocol::BatteryLevel;

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Tsprnay/taskbar-widgets-protocol/main/schema/taskbar-widget.schema.json",
+  "protocol": 1,
+  "id": "gumko.airpods-native",
+  "name": {
+    "en": "AirPods Native for Windows",
+    "ru": "AirPods Native для Windows"
+  },
+  "summary": {
+    "en": "Native pure-Rust Apple AirPods taskbar battery widget, ANC/H2 control, case popup, and HD mic",
+    "ru": "Нативный виджет Apple AirPods для панели задач Windows 11 на Rust: заряд, ANC/H2, попап кейса и HD-микрофон"
+  },
+  "author": "Gumko",
+  "repo": "https://github.com/Gumko/airpods-native-win",
+  "license": "MIT",
+  "platforms": ["win11-x64"],
+  "install": {
+    "winget": "Gumko.AirPodsNative",
+    "release": {
+      "asset": "AirPods-Setup.exe",
+      "checksums": "SHA256SUMS.txt"
+    }
+  },
+  "layout": {
+    "minWidth": 66,
+    "prefWidth": 136
+  }
+}
