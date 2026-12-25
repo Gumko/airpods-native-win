@@ -511,6 +511,7 @@ fn run_studio_session(
                     })() {
                         Ok(()) => {
                             active_mic = true;
+                            crate::log_line("Studio HD Mic started (0x58 sent, CABLE Input open)");
                             let _ = enforce_hd_mic_route(&query_audio_status());
 
                             last_sound = Instant::now();
@@ -549,6 +550,7 @@ fn run_studio_session(
                     decoder = None;
                     voice_ring.reset();
                     active_mic = false;
+                    crate::log_line("Studio HD Mic stopped");
 
                     // Restore secondary bud A2DP stereo right after 0x58 mic stops
                     repair = Some(begin_audio_repair()?);

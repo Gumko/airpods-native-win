@@ -553,11 +553,16 @@ impl AppHost {
         };
         if rerouted {
             self.hfp_blocked_count = self.hfp_blocked_count.saturating_add(1);
-            crate::log_line(if hd_mic {
-                "HD Mic: restored stereo A2DP and routed capture to CABLE Output"
-            } else {
-                "Anti-HFP: restored stereo A2DP / non-Hands-Free microphone"
-            });
+            crate::log_line(&format!(
+                "{}: hfp_render={} hfp_capture={} distinct_stereo={} mix={:?} cable_found={} cable_all_roles={}",
+                if hd_mic { "HD Mic route" } else { "Anti-HFP route" },
+                self.audio_status.airpods_hfp_render_default,
+                self.audio_status.airpods_hfp_capture_default,
+                self.audio_status.airpods_has_distinct_stereo,
+                self.audio_status.airpods_render_mix,
+                self.audio_status.cable_capture_id.is_some(),
+                self.audio_status.cable_is_default_capture_all_roles,
+            ));
             self.refresh_audio();
         }
         let snap = self.snapshot();

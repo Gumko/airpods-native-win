@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "airpods-app"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "airpods-audio",
  "airpods-protocol",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "airpods-audio"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "fdk-aac-rs",
  "windows",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "airpods-hci-service"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "airpods-audio",
  "airpods-protocol",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "airpods-probe"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "airpods-protocol",
  "windows",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "airpods-protocol"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "airpods-transport"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "airpods-protocol",
  "serde_json",

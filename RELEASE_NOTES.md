@@ -1,9 +1,9 @@
-# AirPods Native for Windows v0.4.9
+# AirPods Native for Windows v0.4.10
 
-### AirPods Max UI polish
-- Added a dedicated Direct2D vector over-ear headphones icon for AirPods Max in the flyout header, taskbar widget, and popup fallback.
-- Updated AirPods Max wear labels to over-ear wording (`Надеты` / `Сняты` / `В чехле` in Russian; `On Head` / `Off Head` / `In Smart Case` in English), including the noise-control hint and compact taskbar widget (`Сняты` / `Off head`).
-- Updated AirPods Max Auto-Pause and Mute-on-Remove labels to `При снятии` / `When Removed` instead of multi-earbud wording.
+### Audio & HD Mic routing
+- Fixed HD Mic capture routing when Windows `Console`, `Multimedia`, and `Communications` capture roles disagree (e.g., `CABLE Output` on one role while the AirPods mic remains active on another).
+- Capture is now switched away from AirPods Hands-Free before touching stereo playback or Bluetooth reconnect.
+- Stopped repeated `SetDefaultEndpoint` calls on a unified Windows 11 HFP endpoint and added non-PII audio mix/role diagnostics (`HD Mic route` / `Anti-HFP route`, `Studio HD Mic started/stopped`) to `airpods.log`.
 
 ### Installation and limitations
 - Without usbip-win2 (or when BLE-only is selected in setup), AirPods Native runs in BLE mode without touching the Bluetooth driver.

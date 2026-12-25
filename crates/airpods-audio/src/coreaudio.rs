@@ -106,12 +106,15 @@ unsafe trait IPolicyConfig: IUnknown {
 pub struct AudioStatusSnapshot {
     pub airpods_render_id: Option<String>,
     pub airpods_render_name: Option<String>,
+    pub airpods_render_mix: Option<(u16, u32)>,
+    pub airpods_has_distinct_stereo: bool,
     pub airpods_is_default_render: bool,
     pub airpods_hfp_render_default: bool,
     pub airpods_hfp_capture_default: bool,
     pub fallback_mic_id: Option<String>,
     pub fallback_mic_name: Option<String>,
     pub cable_capture_id: Option<String>,
+    pub cable_is_default_capture_all_roles: bool,
     pub default_capture_id: Option<String>,
     pub airpods_capture_id: Option<String>,
     pub volume_pct: Option<u8>,
@@ -234,7 +237,7 @@ unsafe fn endpoint_mix(dev: &IMMDevice) -> Option<(u16, u32)> {
 
 fn reconnect_airpods_audio_throttled() -> bool {
     if let Ok(mut last) = LAST_HFP_RECONNECT.lock() {
-        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
             return false;
         }
         *last = Some(Instant::now());
@@ -283,10 +286,12 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
         let def_render_media = get_default_id(&en, eRender, eMultimedia);
         let def_render_comms = get_default_id(&en, eRender, eCommunications);
         let def_capture_console = get_default_id(&en, eCapture, eConsole);
+        let def_capture_media = get_default_id(&en, eCapture, eMultimedia);
         let def_capture_comms = get_default_id(&en, eCapture, eCommunications);
         out.default_capture_id = def_capture_comms
             .clone()
-            .or_else(|| def_capture_console.clone());
+            .or_else(|| def_capture_console.clone())
+            .or_else(|| def_capture_media.clone());
 
         if let Ok(col) = en.EnumAudioEndpoints(eRender, DEVICE_STATE(DEVICE_STATE_ACTIVE.0)) {
             let count = col.GetCount().unwrap_or(0);
@@ -294,10 +299,16 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                 id: String,
                 name: String,
                 is_def: bool,
+                mix: Option<(u16, u32)>,
                 volume: Option<(u8, bool)>,
             }
+            struct HfpPick {
+                id: String,
+                name: String,
+                mix: Option<(u16, u32)>,
+            }
             let mut stereo: Option<StereoPick> = None;
-            let mut hfp: Option<(String, String)> = None;
+            let mut hfp: Option<HfpPick> = None;
             for i in 0..count {
                 let Ok(dev) = col.Item(i) else {
                     continue;
@@ -315,8 +326,9 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                     .or(def_render_console.as_deref())
                     == Some(id.as_str());
 
-                let mix_hfp = endpoint_mix(&dev)
-                    .is_some_and(|(channels, rate)| mix_looks_like_hfp(channels, rate));
+                let mix = endpoint_mix(&dev);
+                let mix_hfp =
+                    mix.is_some_and(|(channels, rate)| mix_looks_like_hfp(channels, rate));
                 if is_hfp_name(&lower) || mix_hfp {
                     if is_def
                         || def_render_comms.as_deref() == Some(id.as_str())
@@ -325,13 +337,14 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                         out.airpods_hfp_render_default = true;
                     }
                     if hfp.is_none() {
-                        hfp = Some((id, name));
+                        hfp = Some(HfpPick { id, name, mix });
                     }
                 } else if stereo.as_ref().is_none_or(|pick| !pick.is_def || is_def) {
                     stereo = Some(StereoPick {
                         id,
                         name,
                         is_def,
+                        mix,
                         volume: read_endpoint_volume(&dev),
                     });
                 }
@@ -341,20 +354,26 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                 id,
                 name,
                 is_def,
+                mix,
                 volume,
-            }) = stereo {
+            }) = stereo
+            {
                 out.airpods_render_id = Some(id);
                 out.airpods_render_name = Some(name);
+                out.airpods_render_mix = mix;
+                out.airpods_has_distinct_stereo = true;
                 out.airpods_is_default_render = is_def;
                 if let Some((pct, muted)) = volume {
                     out.volume_pct = Some(pct);
                     out.muted = muted;
                 }
-            } else if let Some((id, name)) = hfp {
+            } else if let Some(HfpPick { id, name, mix }) = hfp {
                 // Windows 11 keeps the Headphones name while the unified
                 // endpoint is in HFP. Still remember the id so A2DP can return.
                 out.airpods_render_id = Some(id);
                 out.airpods_render_name = Some(name);
+                out.airpods_render_mix = mix;
+                out.airpods_has_distinct_stereo = false;
             }
         }
 
@@ -370,10 +389,18 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                 };
                 let lower = name.to_lowercase();
                 let is_def = def_capture_console.as_deref() == Some(id.as_str())
+                    || def_capture_media.as_deref() == Some(id.as_str())
                     || def_capture_comms.as_deref() == Some(id.as_str());
 
                 if lower.contains("cable output") {
                     out.cable_capture_id = Some(id.clone());
+                    out.cable_is_default_capture_all_roles = [
+                        def_capture_console.as_deref(),
+                        def_capture_media.as_deref(),
+                        def_capture_comms.as_deref(),
+                    ]
+                    .iter()
+                    .all(|d| *d == Some(id.as_str()));
                 }
                 // Windows 11 names the AirPods mic "Микрофон (AirPods)" without
                 // Hands-Free. Any AirPods capture endpoint can pull the radio into HFP.
@@ -534,33 +561,63 @@ pub fn enforce_hd_mic_route(status: &AudioStatusSnapshot) -> bool {
     enforce_audio_route(status, true)
 }
 
-fn enforce_audio_route(status: &AudioStatusSnapshot, hd_mic: bool) -> bool {
-    let mut intervened = false;
+#[derive(Debug, PartialEq, Eq)]
+struct RoutePlan<'a> {
+    capture_target: Option<&'a str>,
+    stereo_render_target: Option<&'a str>,
+    reconnect_bt_audio: bool,
+}
+
+fn plan_audio_route(status: &AudioStatusSnapshot, hd_mic: bool) -> RoutePlan<'_> {
+    let capture_target = if hd_mic {
+        if let Some(cable_id) = status.cable_capture_id.as_deref() {
+            (!status.cable_is_default_capture_all_roles || status.airpods_hfp_capture_default)
+                .then_some(cable_id)
+        } else if status.airpods_hfp_capture_default {
+            status.fallback_mic_id.as_deref()
+        } else {
+            None
+        }
+    } else if status.airpods_hfp_capture_default {
+        status.fallback_mic_id.as_deref()
+    } else {
+        None
+    };
 
     let hfp_active = status.airpods_hfp_render_default || status.airpods_hfp_capture_default;
-    if hfp_active {
-        if let Some(stereo_id) = status.airpods_render_id.as_deref()
-            && !status.airpods_is_default_render
-            && set_default_endpoint_all_roles(stereo_id).is_ok()
-        {
-            intervened = true;
-        }
-        if reconnect_airpods_audio_throttled() {
-            intervened = true;
-        }
-    }
+    let stereo_render_target = (hfp_active
+        && status.airpods_has_distinct_stereo
+        && !status.airpods_is_default_render)
+        .then_some(status.airpods_render_id.as_deref())
+        .flatten();
 
-    if hd_mic {
-        if let Some(cable_id) = status.cable_capture_id.as_deref()
-            && status.default_capture_id.as_deref() != Some(cable_id)
-            && set_default_endpoint_all_roles(cable_id).is_ok()
-        {
-            intervened = true;
-        }
-    } else if status.airpods_hfp_capture_default
-        && let Some(mic_id) = status.fallback_mic_id.as_deref()
+    RoutePlan {
+        capture_target,
+        stereo_render_target,
+        reconnect_bt_audio: status.airpods_hfp_render_default,
+    }
+}
+
+fn enforce_audio_route(status: &AudioStatusSnapshot, hd_mic: bool) -> bool {
+    let plan = plan_audio_route(status, hd_mic);
+    let mut intervened = false;
+
+    // 1. Switch capture off AirPods Hands-Free first so Windows stops holding SCO open.
+    if let Some(mic_id) = plan.capture_target
         && set_default_endpoint_all_roles(mic_id).is_ok()
     {
+        intervened = true;
+    }
+
+    // 2. Restore a distinct stereo A2DP endpoint (never loop SetDefaultEndpoint on unified HFP).
+    if let Some(stereo_id) = plan.stereo_render_target
+        && set_default_endpoint_all_roles(stereo_id).is_ok()
+    {
+        intervened = true;
+    }
+
+    // 3. Reconnect BT audio only when render itself is stuck in HFP.
+    if plan.reconnect_bt_audio && reconnect_airpods_audio_throttled() {
         intervened = true;
     }
 
@@ -761,5 +818,68 @@ mod tests {
         }
         let chosen = stereo.map(|(id, _)| id).or(hfp);
         assert_eq!(chosen, Some("stereo"));
+    }
+
+    #[test]
+    fn hd_mic_switches_capture_when_only_one_role_is_cable() {
+        let status = AudioStatusSnapshot {
+            cable_capture_id: Some("cable".into()),
+            default_capture_id: Some("cable".into()),
+            cable_is_default_capture_all_roles: false,
+            airpods_hfp_capture_default: true,
+            airpods_hfp_render_default: false,
+            airpods_has_distinct_stereo: true,
+            airpods_is_default_render: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_audio_route(&status, true),
+            RoutePlan {
+                capture_target: Some("cable"),
+                stereo_render_target: None,
+                reconnect_bt_audio: false,
+            }
+        );
+    }
+
+    #[test]
+    fn unified_win11_hfp_endpoint_does_not_loop_set_default_render() {
+        let status = AudioStatusSnapshot {
+            airpods_render_id: Some("unified".into()),
+            airpods_has_distinct_stereo: false,
+            airpods_is_default_render: false,
+            airpods_hfp_render_default: true,
+            airpods_hfp_capture_default: false,
+            cable_capture_id: Some("cable".into()),
+            cable_is_default_capture_all_roles: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_audio_route(&status, true),
+            RoutePlan {
+                capture_target: None,
+                stereo_render_target: None,
+                reconnect_bt_audio: true,
+            }
+        );
+    }
+
+    #[test]
+    fn hd_mic_falls_back_from_airpods_capture_when_cable_missing() {
+        let status = AudioStatusSnapshot {
+            cable_capture_id: None,
+            fallback_mic_id: Some("desk-mic".into()),
+            airpods_hfp_capture_default: true,
+            airpods_hfp_render_default: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_audio_route(&status, true),
+            RoutePlan {
+                capture_target: Some("desk-mic"),
+                stereo_render_target: None,
+                reconnect_bt_audio: false,
+            }
+        );
     }
 }
