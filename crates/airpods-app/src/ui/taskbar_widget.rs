@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -37,15 +38,17 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
+    TreeScope_Descendants, UIA_AutomationIdPropertyId,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
-    FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, HWND_TOP, HWND_TOPMOST, IDC_HAND, IsWindow, IsWindowVisible,
-    LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetSystemMetrics,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOP, HWND_TOPMOST, IDC_HAND, IsWindow,
+    IsWindowVisible, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SM_MAXIMUMTOUCHES,
+    SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     ULW_ALPHA, UpdateLayeredWindow, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED,
@@ -55,6 +58,108 @@ use windows::core::{Interface, PCWSTR, VARIANT, w};
 
 const WIDGET_GAP_DIP: f32 = 4.0;
 const WIDGET_DETAILED_WIDTH_DIP: f32 = 136.0;
+const TABLET_FRAME_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct TaskbarFrameCache {
+    automation: Option<IUIAutomation>,
+    condition: Option<IUIAutomationCondition>,
+    cached_tray: Option<HWND>,
+    cached_element: Option<IUIAutomationElement>,
+    cached_window: RECT,
+    cached_work: RECT,
+    cached_frame: Option<RECT>,
+    last_queried: Option<Instant>,
+}
+
+impl TaskbarFrameCache {
+    fn reset_tray(&mut self) {
+        self.cached_tray = None;
+        self.cached_element = None;
+        self.cached_window = RECT::default();
+        self.cached_work = RECT::default();
+        self.cached_frame = None;
+        self.last_queried = None;
+    }
+
+    fn visible_rect(
+        &mut self,
+        shell_tray: HWND,
+        window_rc: RECT,
+        work_rc: RECT,
+        mon_rc: RECT,
+    ) -> RECT {
+        let max_touches = unsafe { GetSystemMetrics(SM_MAXIMUMTOUCHES) };
+        if !should_query_tablet_taskbar_frame(window_rc, work_rc, mon_rc, max_touches) {
+            if self.cached_tray.is_some() {
+                self.reset_tray();
+            }
+            return window_rc;
+        }
+
+        if self.cached_tray == Some(shell_tray)
+            && self.cached_window == window_rc
+            && self.cached_work == work_rc
+            && self
+                .last_queried
+                .is_some_and(|t| t.elapsed() < TABLET_FRAME_POLL_INTERVAL)
+        {
+            return self
+                .cached_frame
+                .and_then(|f| clip_visible_taskbar_rect(window_rc, f, mon_rc))
+                .unwrap_or(window_rc);
+        }
+
+        if self.cached_tray != Some(shell_tray) {
+            self.cached_element = None;
+        }
+
+        let mut frame = self.read_cached_element_rect();
+        if frame.is_none() {
+            frame = self.find_and_read_frame_rect(shell_tray);
+        }
+
+        self.cached_tray = Some(shell_tray);
+        self.cached_window = window_rc;
+        self.cached_work = work_rc;
+        self.cached_frame = frame;
+        self.last_queried = Some(Instant::now());
+
+        frame
+            .and_then(|f| clip_visible_taskbar_rect(window_rc, f, mon_rc))
+            .unwrap_or(window_rc)
+    }
+
+    fn read_cached_element_rect(&self) -> Option<RECT> {
+        let el = self.cached_element.as_ref()?;
+        let rc = unsafe { el.CurrentBoundingRectangle().ok()? };
+        (rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
+    }
+
+    fn find_and_read_frame_rect(&mut self, shell_tray: HWND) -> Option<RECT> {
+        unsafe {
+            if self.automation.is_none() {
+                self.automation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+            }
+            let automation = self.automation.as_ref()?;
+            if self.condition.is_none() {
+                self.condition = automation
+                    .CreatePropertyCondition(
+                        UIA_AutomationIdPropertyId,
+                        &VARIANT::from("TaskbarFrame"),
+                    )
+                    .ok();
+            }
+            let condition = self.condition.as_ref()?;
+            let root = automation.ElementFromHandle(shell_tray).ok()?;
+            let frame = root.FindFirst(TreeScope_Descendants, condition).ok()?;
+            let rc = frame.CurrentBoundingRectangle().ok()?;
+            self.cached_element = Some(frame);
+            (rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
+        }
+    }
+}
 
 struct WidgetProcState {
     host_hwnd: HWND,
@@ -216,6 +321,7 @@ pub struct TaskbarWidget {
     desired_width_dip: f32,
     last_rect: Option<RECT>,
     last_render_key: Option<WidgetRenderKey>,
+    frame_cache: TaskbarFrameCache,
     visible: bool,
     docked: bool,
     hovered: Arc<AtomicBool>,
@@ -306,7 +412,7 @@ impl TaskbarWidget {
 
         // Explorer moves its taskbar into a higher window band while Start is
         // open. A top-level overlay cannot follow it, even with HWND_TOPMOST.
-        let attempted_tray = locate_taskbar().map(|bar| bar.hwnd);
+        let attempted_tray = locate_taskbar_raw().map(|bar| bar.hwnd);
         let mut parent = attempted_tray;
         let create_window = |parent: Option<HWND>| unsafe {
             let child = parent.is_some();
@@ -356,6 +462,7 @@ impl TaskbarWidget {
             desired_width_dip: 120.0,
             last_rect: None,
             last_render_key: None,
+            frame_cache: TaskbarFrameCache::default(),
             visible: false,
             docked: false,
             hovered,
@@ -393,7 +500,7 @@ impl TaskbarWidget {
         slot_offset_dip: i32,
         own_windows: &[HWND],
     ) -> (bool, bool) {
-        let located = locate_taskbar();
+        let located = locate_taskbar_raw();
         let fs_active = if let Some(bar) = located.as_ref() {
             is_fullscreen_active(own_windows, bar.monitor)
         } else {
@@ -416,7 +523,6 @@ impl TaskbarWidget {
         let shell_tray = bar.hwnd;
         let notify_rc = bar.notify;
         let window_rc = bar.window;
-        let tb_rc = bar.visible;
         let mon_rc = bar.monitor;
 
         // Recreate once for each new Explorer instance, including login
@@ -431,6 +537,10 @@ impl TaskbarWidget {
             *self = replacement;
         }
         self.docked = true;
+
+        let tb_rc = self
+            .frame_cache
+            .visible_rect(shell_tray, window_rc, bar.work, mon_rc);
 
         let tb_hidden = !unsafe { IsWindowVisible(shell_tray).as_bool() }
             || tb_rc.top >= mon_rc.bottom - 4
@@ -458,7 +568,8 @@ impl TaskbarWidget {
 
         // Smart docking: avoid AirPulseTaskbarWidgetClass and any other sibling taskbar widgets.
         let mut right_anchor = notify_rc.left;
-        if let Some(sibling_left) = find_leftmost_sibling_widget_left(own_windows, tb_rc, notify_rc)
+        if let Some(sibling_left) =
+            find_leftmost_sibling_widget_left(shell_tray, own_windows, tb_rc, notify_rc)
         {
             right_anchor = right_anchor.min(sibling_left);
         }
@@ -525,7 +636,6 @@ impl TaskbarWidget {
     // only wake the UI thread when the relative order actually changes.
     pub fn watch_shell_order(&self, host: HWND, message: u32) -> std::sync::mpsc::SyncSender<()> {
         use std::sync::mpsc::{TryRecvError, sync_channel};
-        use std::time::{Duration, Instant};
         let (tx, rx) = sync_channel(1);
         if self.parent.is_some() {
             return tx;
@@ -535,7 +645,7 @@ impl TaskbarWidget {
         std::thread::spawn(move || {
             let widget = HWND(widget as _);
             while rx.recv().is_ok() {
-                let Some(tray) = locate_taskbar().map(|bar| bar.hwnd) else {
+                let Some(tray) = locate_taskbar_raw().map(|bar| bar.hwnd) else {
                     continue;
                 };
                 let mut end = Instant::now() + Duration::from_millis(220);
@@ -568,7 +678,7 @@ impl TaskbarWidget {
     pub fn recheck_taskbar_order(&self) {
         if self.visible
             && self.parent.is_none()
-            && let Some(tray) = locate_taskbar().map(|bar| bar.hwnd)
+            && let Some(tray) = locate_taskbar_raw().map(|bar| bar.hwnd)
         {
             self.ensure_above(tray);
         }
@@ -1095,6 +1205,13 @@ fn widget_visual_state(state: &AirPodsSnapshot) -> WidgetVisualState {
     }
 }
 
+fn active_pods_out_of_ear(state: &AirPodsSnapshot) -> bool {
+    state.aap_connected
+        && !state.any_in_ear()
+        && (state.left.ear_state == EarState::OutOfEar
+            || state.right.ear_state == EarState::OutOfEar)
+}
+
 fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (String, String) {
     let s = tr(lang);
     let ru = lang == Language::Ru;
@@ -1118,6 +1235,11 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
 
     let l = state.left.level.as_percent();
     let r = state.right.level.as_percent();
+    let out_of_ear_off = active_pods_out_of_ear(state)
+        && matches!(
+            state.listening_mode,
+            ListeningMode::Off | ListeningMode::Unknown
+        );
     if state.model.capabilities().is_over_ear {
         let pct = l.into_iter().chain(r).max();
         let charging = state.left.charging || state.right.charging;
@@ -1129,7 +1251,13 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
             None if state.classic_connected => "AirPods".to_string(),
             None => "AirPods · --".to_string(),
         };
-        let bot = if state.listening_mode != ListeningMode::Unknown {
+        let bot = if out_of_ear_off {
+            if ru {
+                "Вне уха".to_string()
+            } else {
+                "Out of ear".to_string()
+            }
+        } else if state.listening_mode != ListeningMode::Unknown {
             listening_mode_short_label(lang, state.listening_mode).to_string()
         } else if state.classic_connected {
             if state.aap_connected {
@@ -1179,6 +1307,19 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
             "В кейсе".to_string()
         } else {
             "In Case".to_string()
+        }
+    } else if out_of_ear_off {
+        if let Some(case_p) = state.case_level.as_percent() {
+            let cc = if state.case_charging { "⚡" } else { "" };
+            format!(
+                "{} · {} {case_p}%{cc}",
+                if ru { "Вне уха" } else { "Out" },
+                s.case_label
+            )
+        } else if ru {
+            "Вне уха".to_string()
+        } else {
+            "Out of ear".to_string()
         }
     } else if let Some(case_p) = state.case_level.as_percent() {
         let cc = if state.case_charging { "⚡" } else { "" };
@@ -1323,7 +1464,7 @@ struct TaskbarLocation {
     hwnd: HWND,
     notify: RECT,
     window: RECT,
-    visible: RECT,
+    work: RECT,
     monitor: RECT,
 }
 
@@ -1355,7 +1496,7 @@ fn locate_tray_window(shell_tray: HWND) -> Option<TaskbarLocation> {
             hwnd: shell_tray,
             notify: notify_rc,
             window: window_rc,
-            visible: visible_taskbar_rect(shell_tray, window_rc, mi.rcMonitor),
+            work: mi.rcWork,
             monitor: mi.rcMonitor,
         })
     }
@@ -1363,10 +1504,10 @@ fn locate_tray_window(shell_tray: HWND) -> Option<TaskbarLocation> {
 
 fn tray_is_usable(bar: &TaskbarLocation) -> bool {
     let visible = unsafe { IsWindowVisible(bar.hwnd).as_bool() };
-    visible && bar.visible.bottom > bar.visible.top && bar.visible.right > bar.visible.left
+    visible && bar.window.bottom > bar.window.top && bar.window.right > bar.window.left
 }
 
-fn locate_taskbar() -> Option<TaskbarLocation> {
+fn locate_taskbar_raw() -> Option<TaskbarLocation> {
     unsafe {
         let mut trays = Vec::new();
         if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
@@ -1401,20 +1542,28 @@ fn locate_taskbar() -> Option<TaskbarLocation> {
 }
 
 pub(super) fn taskbar_notify_rect() -> Option<RECT> {
-    locate_taskbar().map(|bar| bar.notify)
+    locate_taskbar_raw().map(|bar| bar.notify)
 }
 
 pub(super) fn taskbar_anchor_hwnd() -> Option<HWND> {
-    locate_taskbar().map(|bar| bar.hwnd)
+    locate_taskbar_raw().map(|bar| bar.hwnd)
 }
 
-/// Tablet-optimized taskbars can collapse without shrinking `Shell_TrayWnd`.
-/// `TaskbarFrame` is the XAML surface that actually changes height.
-fn visible_taskbar_rect(shell_tray: HWND, window_rc: RECT, mon_rc: RECT) -> RECT {
-    let Some(frame) = taskbar_frame_rect(shell_tray) else {
-        return window_rc;
-    };
-    clip_visible_taskbar_rect(window_rc, frame, mon_rc).unwrap_or(window_rc)
+/// Only query UIA `TaskbarFrame` on touch devices or when `rcWork` partially
+/// overlaps `Shell_TrayWnd` (Windows 11 tablet-optimized collapsed taskbar).
+/// On normal non-touch desktops this avoids cross-process UIA calls into Explorer.
+fn should_query_tablet_taskbar_frame(
+    window_rc: RECT,
+    work_rc: RECT,
+    mon_rc: RECT,
+    max_touches: i32,
+) -> bool {
+    if max_touches > 0 {
+        return true;
+    }
+    let bottom_overlap = work_rc.bottom > window_rc.top + 2 && work_rc.bottom < mon_rc.bottom - 2;
+    let top_overlap = work_rc.top < window_rc.bottom - 2 && work_rc.top > mon_rc.top + 2;
+    bottom_overlap || top_overlap
 }
 
 fn clip_visible_taskbar_rect(window_rc: RECT, frame: RECT, mon_rc: RECT) -> Option<RECT> {
@@ -1433,20 +1582,6 @@ fn clip_visible_taskbar_rect(window_rc: RECT, frame: RECT, mon_rc: RECT) -> Opti
     }
 }
 
-fn taskbar_frame_rect(shell_tray: HWND) -> Option<RECT> {
-    unsafe {
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let root = automation.ElementFromHandle(shell_tray).ok()?;
-        let condition = automation
-            .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("TaskbarFrame"))
-            .ok()?;
-        let frame = root.FindFirst(TreeScope_Descendants, &condition).ok()?;
-        let rc = frame.CurrentBoundingRectangle().ok()?;
-        (rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
-    }
-}
-
 struct SiblingScanCtx<'a> {
     own_windows: &'a [HWND],
     tb_rc: RECT,
@@ -1458,6 +1593,7 @@ struct SiblingScanCtx<'a> {
 /// Finds the left edge of `AirPulseTaskbarWidgetClass` or any other visible layered taskbar
 /// widget sitting between the center of the taskbar and `TrayNotifyWnd` (`^`).
 fn find_leftmost_sibling_widget_left(
+    shell_tray: HWND,
     own_windows: &[HWND],
     tb_rc: RECT,
     notify_rc: RECT,
@@ -1472,9 +1608,6 @@ fn find_leftmost_sibling_widget_left(
 
     // Fast path: explicit check for AirPulse widget first
     unsafe {
-        let shell_tray = locate_taskbar()
-            .map(|bar| bar.hwnd)
-            .unwrap_or_default();
         let ap_hwnd = FindWindowW(w!("AirPulseTaskbarWidgetClass"), PCWSTR::null())
             .ok()
             .filter(|hwnd| !hwnd.0.is_null())
@@ -1774,6 +1907,106 @@ mod tests {
             format_compact_lines_for_lang(&s, Language::Ru).1,
             "Кейс 55%"
         );
+    }
+
+    #[test]
+    fn desktop_taskbar_skips_tablet_uia_query_while_touch_or_overlap_enables_it() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let desktop_bar = RECT {
+            left: 0,
+            top: 1392,
+            right: 2560,
+            bottom: 1440,
+        };
+        let desktop_work = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1392,
+        };
+        assert!(!should_query_tablet_taskbar_frame(
+            desktop_bar,
+            desktop_work,
+            mon,
+            0
+        ));
+        assert!(!should_query_tablet_taskbar_frame(desktop_bar, mon, mon, 0));
+        assert!(should_query_tablet_taskbar_frame(
+            desktop_bar,
+            desktop_work,
+            mon,
+            10
+        ));
+        let tablet_bar = RECT {
+            left: 0,
+            top: 1344,
+            right: 2560,
+            bottom: 1440,
+        };
+        let tablet_work = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1400,
+        };
+        assert!(should_query_tablet_taskbar_frame(
+            tablet_bar,
+            tablet_work,
+            mon,
+            0
+        ));
+    }
+
+    #[test]
+    fn out_of_ear_single_bud_shows_out_of_ear_instead_of_off() {
+        let mut s = AirPodsSnapshot {
+            classic_connected: true,
+            aap_connected: true,
+            left: PodBattery {
+                level: BatteryLevel::Unknown,
+                charging: false,
+                level_cached: false,
+                ear_state: EarState::InCase,
+            },
+            right: PodBattery {
+                level: BatteryLevel::Percent(63),
+                charging: false,
+                level_cached: false,
+                ear_state: EarState::OutOfEar,
+            },
+            case_level: BatteryLevel::Unknown,
+            listening_mode: ListeningMode::Off,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru),
+            ("R 63%".to_string(), "Вне уха".to_string())
+        );
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::En),
+            ("R 63%".to_string(), "Out of ear".to_string())
+        );
+
+        s.case_level = BatteryLevel::Percent(50);
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::Ru).1,
+            "Вне уха · Кейс 50%"
+        );
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::En).1,
+            "Out · Case 50%"
+        );
+
+        s.case_level = BatteryLevel::Unknown;
+        s.right.ear_state = EarState::InEar;
+        assert_eq!(format_compact_lines_for_lang(&s, Language::Ru).1, "Выкл");
+        assert_eq!(format_compact_lines_for_lang(&s, Language::En).1, "OFF");
     }
 
     #[test]
