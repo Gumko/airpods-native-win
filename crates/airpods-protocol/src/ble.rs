@@ -386,6 +386,29 @@ mod tests {
     }
 
     #[test]
+    fn max_2_is_one_headset_with_h2_controls_and_a_digital_crown() {
+        // Synthetic advertisement: PID 0x202D, live battery at 80%, unused side zero.
+        let pkt = parse_proximity_pairing(&[1, 0x2d, 0x20, 0x02, 0x80, 0, 8, 0]).unwrap();
+        assert_eq!(pkt.model, AirPodsModel::AirPodsMax2);
+        assert_eq!(pkt.model.product_id(), 0x202d);
+        assert_eq!(pkt.model.display_name(), "AirPods Max 2");
+        let caps = pkt.model.capabilities();
+        assert!(caps.is_over_ear && !caps.has_case && !caps.has_case_speaker);
+        assert!(caps.has_anc && caps.has_transparency && caps.has_adaptive_audio);
+        assert!(caps.has_conversation_awareness && caps.has_personalized_volume);
+        assert!(caps.has_head_gestures && !caps.has_swipe_volume);
+        assert_eq!(pkt.left_battery, BatteryLevel::Percent(80));
+        assert_eq!(pkt.right_battery, pkt.left_battery);
+        assert_eq!(pkt.case_battery, BatteryLevel::Unknown);
+        for pid in [0x200a, 0x201f] {
+            let max = AirPodsModel::from_product_id(pid);
+            assert_eq!(max.product_id(), pid);
+            assert!(max.capabilities().is_over_ear);
+            assert!(!max.capabilities().has_adaptive_audio);
+        }
+    }
+
+    #[test]
     fn airpods_max_uses_the_live_headset_nibble_instead_of_zero() {
         // Lightning Max 0x200A: live side 100% (0xA), unused side 0.
         let zero_side = parse_proximity_pairing(&[1, 0x0A, 0x20, 0x02, 0xA0, 0x00, 0x08, 0])

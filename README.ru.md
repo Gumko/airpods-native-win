@@ -136,6 +136,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 | **AirPods Pro (1st gen)** | `0x200E` | ✅ | Заряд, датчик уха, ANC / Прозрачность |
 | **AirPods (1 / 2 / 3 gen)** | `0x2002` / `0x200F` / `0x2013` | ✅ | Заряд, датчик уха, автопауза, попап |
 | **AirPods Max (USB-C / Lightning)** | `0x201F` / `0x200A` | Вектор | Заряд, датчик уха, ANC / Прозрачность |
+| **AirPods Max 2** | `0x202D` | Вектор | Единый заряд наушников, ANC / Прозрачность, адаптивное аудио |
 
 ---
 

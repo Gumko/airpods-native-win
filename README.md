@@ -136,6 +136,7 @@ Preview the UI and animated case popup without AirPods connected:
 | **AirPods Pro (1st gen)** | `0x200E` | ✅ | Battery, Ear Detection, ANC / Transparency |
 | **AirPods (1st / 2nd / 3rd gen)** | `0x2002` / `0x200F` / `0x2013` | ✅ | Battery, Ear Detection, Auto-Pause, Popup |
 | **AirPods Max (USB-C / Lightning)** | `0x201F` / `0x200A` | Vector glyph | Battery, Ear Detection, ANC / Transparency |
+| **AirPods Max 2** | `0x202D` | Vector glyph | Single headset battery, ANC / Transparency, Adaptive Audio |
 
 ---
 
