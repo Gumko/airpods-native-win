@@ -640,7 +640,13 @@ impl FlyoutRenderer {
                     if snap.left.level_cached && snap.right.level_cached {
                         format!("({})", s.cached)
                     } else {
-                        wear_state_label(cfg.language, snap.left.ear_state, true).to_string()
+                        let wear = wear_state_label(cfg.language, snap.left.ear_state, true);
+                        if snap.headset_ble_estimate && headset_level.as_percent().is_some() {
+                            let step = if cfg.language == Language::Ru { "шаг 10%" } else { "10% steps" };
+                            format!("{wear} · BLE · {step}")
+                        } else {
+                            wear.to_string()
+                        }
                     }
                 } else if snap.left.level_cached {
                     s.in_case_cached.to_string()
@@ -707,6 +713,10 @@ impl FlyoutRenderer {
                 );
 
                 let pct_txt = match level.as_percent() {
+                    Some(p) if caps.is_over_ear => {
+                        let bolt = if *chg { "⚡" } else { "" };
+                        format!("{}{bolt}", super::headset_percent(p, snap.headset_ble_estimate))
+                    }
                     Some(p) if *chg => format!("{p}%⚡"),
                     Some(p) => format!("{p}%"),
                     None => "--".to_string(),

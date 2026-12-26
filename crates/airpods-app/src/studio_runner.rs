@@ -355,8 +355,33 @@ impl Drop for PipeGuard {
 fn begin_audio_repair() -> Result<thread::JoinHandle<bool>, String> {
     thread::Builder::new()
         .name("studio-a2dp".into())
-        .spawn(reset_a2dp_after_mic)
+        .spawn(restore_stereo_after_stop)
         .map_err(|e| e.to_string())
+}
+
+// Keep the Windows mix format separate from the negotiated Bluetooth codec.
+// Neither the endpoint names/IDs nor any voice samples belong in the log.
+fn describe_mic_route(status: &airpods_audio::AudioStatusSnapshot) -> String {
+    let mix = status.airpods_render_mix.map_or_else(
+        || "unknown".to_string(),
+        |(channels, hz)| format!("{channels}ch/{hz}Hz"),
+    );
+    format!(
+        "mix={mix} render_default={} hfp_render={} hfp_capture={} cable_default={}",
+        status.airpods_is_default_render,
+        status.airpods_hfp_render_default,
+        status.airpods_hfp_capture_default,
+        status.cable_is_default_capture_all_roles,
+    )
+}
+
+fn restore_stereo_after_stop() -> bool {
+    let ok = reset_a2dp_after_mic();
+    crate::log_line(&format!(
+        "Studio HD Mic: A2DP reset after 0x58 stop -> {ok}, {}",
+        describe_mic_route(&query_audio_status())
+    ));
+    ok
 }
 
 const A2DP_START_RESET_WAIT: Duration = Duration::from_millis(450);
@@ -378,7 +403,10 @@ fn begin_start_audio_repair(cancel: Arc<AtomicBool>) -> Result<thread::JoinHandl
                 return true;
             }
             let ok = reset_a2dp_after_mic();
-            crate::log_line(&format!("Studio HD Mic: A2DP reset after 0x58 start -> {ok}"));
+            crate::log_line(&format!(
+                "Studio HD Mic: A2DP reset after 0x58 start -> {ok}, {}",
+                describe_mic_route(&query_audio_status())
+            ));
             ok
         })
         .map_err(|e| e.to_string())
@@ -393,7 +421,7 @@ fn begin_audio_repair_after(prev: Option<StartRepair>) -> Result<thread::JoinHan
         .name("studio-a2dp".into())
         .spawn(move || {
             let _ = handle.join();
-            reset_a2dp_after_mic()
+            restore_stereo_after_stop()
         })
         .map_err(|e| e.to_string())
 }
@@ -560,8 +588,12 @@ fn run_studio_session(
                     })() {
                         Ok(()) => {
                             active_mic = true;
-                            crate::log_line("Studio HD Mic started (0x58 sent, CABLE Input open)");
-                            let _ = enforce_hd_mic_route(&query_audio_status());
+                            let status = query_audio_status();
+                            crate::log_line(&format!(
+                                "Studio HD Mic requested (0x58, CABLE Input open), {}",
+                                describe_mic_route(&status)
+                            ));
+                            let _ = enforce_hd_mic_route(&status);
 
                             let cancel = Arc::new(AtomicBool::new(false));
                             start_repair = Some((
@@ -851,6 +883,11 @@ fn run_studio_session(
                                     voice_dsp.process_into(&pcm_48k, voice_ring);
                                 }
                                 if dec.good_frames > before {
+                                    if before == 0 {
+                                        crate::log_line(
+                                            "Studio HD Mic started (first decoded AAC-ELD frame)",
+                                        );
+                                    }
                                     last_sound = Instant::now();
                                 }
                             }
@@ -1004,7 +1041,7 @@ fn run_studio_session(
         let _ = job.join();
     }
     if active_mic {
-        let _ = reset_a2dp_after_mic();
+        let _ = restore_stereo_after_stop();
     }
 
     session_result
@@ -1013,6 +1050,22 @@ fn run_studio_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hd_mic_route_summary_excludes_endpoint_names_and_ids() {
+        let status = airpods_audio::AudioStatusSnapshot {
+            airpods_render_name: Some("private device name".into()),
+            airpods_render_id: Some("private ID".into()),
+            airpods_render_mix: Some((2, 48_000)),
+            airpods_is_default_render: true,
+            airpods_hfp_capture_default: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            describe_mic_route(&status),
+            "mix=2ch/48000Hz render_default=true hfp_render=false hfp_capture=true cable_default=false"
+        );
+    }
 
     #[test]
     fn start_audio_repair_cancels_promptly_before_reset() {

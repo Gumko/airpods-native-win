@@ -137,6 +137,8 @@ Preview the UI and animated case popup without AirPods connected:
 | **AirPods (1st / 2nd / 3rd gen)** | `0x2002` / `0x200F` / `0x2013` | ✅ | Battery, Ear Detection, Auto-Pause, Popup |
 | **AirPods Max (USB-C / Lightning)** | `0x201F` / `0x200A` | Vector glyph | Battery, Ear Detection, ANC / Transparency |
 
+**AirPods Max battery.** BLE reports charge in 10% steps. The widget marks coarse readings with ≈ and keeps the reported value. Once an AAP battery sample arrives, the widget shows it in 1% steps without ≈.
+
 ---
 
 <a id="roadmap"></a>

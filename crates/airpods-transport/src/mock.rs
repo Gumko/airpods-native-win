@@ -32,6 +32,7 @@ impl MockTransport {
             last_wear_signal_at: None,
             last_case_signal_at: None,
             case_charging: true,
+            headset_ble_estimate: false,
             case_level_cached: false,
             lid_open: false,
             ble_lid_closed_confirmed: false,

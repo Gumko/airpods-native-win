@@ -66,6 +66,8 @@ const WIDGET_DETAILED_WIDTH_DIP: f32 = 136.0;
 const WIDGET_MIN_WIDTH_DIP: u32 = 66;
 const WIDGET_DETAILED_MIN_DIP: f32 = 116.0;
 const WIDGET_COMPACT_MIN_DIP: f32 = 86.0;
+// Two clipped text rows need room for the 11 DIP and 9.5 DIP fonts plus padding.
+const WIDGET_TWO_ROWS_MIN_DIP: f32 = 26.0;
 const PROTOCOL_WIDGET_ID: &str = "gumko.airpods-native";
 const TABLET_FRAME_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -141,10 +143,18 @@ impl Drop for ProtocolWorker {
     }
 }
 
-fn effective_widget_mode(configured: WidgetMode, width_dip: f32) -> WidgetMode {
+fn device_widget_mode(mode: WidgetMode, state: &AirPodsSnapshot) -> WidgetMode {
+    if mode == WidgetMode::Detailed && state.model.capabilities().is_over_ear {
+        WidgetMode::Compact
+    } else {
+        mode
+    }
+}
+
+fn effective_widget_mode(configured: WidgetMode, width_dip: f32, height_dip: f32) -> WidgetMode {
     match configured {
         WidgetMode::Detailed => {
-            if width_dip >= WIDGET_DETAILED_MIN_DIP {
+            if width_dip >= WIDGET_DETAILED_MIN_DIP && height_dip >= WIDGET_TWO_ROWS_MIN_DIP {
                 WidgetMode::Detailed
             } else if width_dip >= WIDGET_COMPACT_MIN_DIP {
                 WidgetMode::Compact
@@ -331,17 +341,16 @@ impl TaskbarFrameCache {
                 .last_queried
                 .is_some_and(|t| t.elapsed() < TABLET_FRAME_POLL_INTERVAL)
         {
-            return self
-                .cached_frame
-                .and_then(|f| clip_visible_taskbar_rect(window_rc, f, mon_rc))
-                .unwrap_or(window_rc);
+            return visible_taskbar_rect(window_rc, work_rc, mon_rc, self.cached_frame);
         }
 
         if self.cached_tray != Some(shell_tray) {
             self.cached_element = None;
         }
 
-        let mut frame = self.read_cached_element_rect();
+        let mut frame = self
+            .read_cached_element_rect()
+            .filter(|&f| clip_visible_taskbar_rect(window_rc, f, mon_rc).is_some());
         if frame.is_none() {
             frame = self.find_and_read_frame_rect(shell_tray);
         }
@@ -352,9 +361,7 @@ impl TaskbarFrameCache {
         self.cached_frame = frame;
         self.last_queried = Some(Instant::now());
 
-        frame
-            .and_then(|f| clip_visible_taskbar_rect(window_rc, f, mon_rc))
-            .unwrap_or(window_rc)
+        visible_taskbar_rect(window_rc, work_rc, mon_rc, frame)
     }
 
     fn read_cached_element_rect(&self) -> Option<RECT> {
@@ -486,6 +493,7 @@ struct WidgetRenderKey {
     aap_connected: bool,
     classic_connected: bool,
     is_over_ear: bool,
+    headset_ble_estimate: bool,
     rssi_dbm: Option<i16>,
 }
 
@@ -532,6 +540,7 @@ impl WidgetRenderKey {
             aap_connected: state.aap_connected,
             classic_connected: state.classic_connected,
             is_over_ear: state.model.capabilities().is_over_ear,
+            headset_ble_estimate: state.headset_ble_estimate,
             rssi_dbm: state.rssi_dbm,
         }
     }
@@ -973,7 +982,7 @@ impl TaskbarWidget {
     }
 
     pub fn update_target_width(&mut self, state: &AirPodsSnapshot, cfg: &AppConfig) -> bool {
-        let new_w = match cfg.widget_mode {
+        let new_w = match device_widget_mode(cfg.widget_mode, state) {
             WidgetMode::Detailed => WIDGET_DETAILED_WIDTH_DIP,
             WidgetMode::Compact => {
                 let (l1, l2) = format_compact_lines_for_lang(state, cfg.language);
@@ -1040,7 +1049,7 @@ impl TaskbarWidget {
         let scale = dpi as f32 / 96.0;
         let w_dip = w as f32 / scale;
         let h_dip = h as f32 / scale;
-        let effective_mode = effective_widget_mode(cfg.widget_mode, w_dip);
+        let effective_mode = effective_widget_mode(device_widget_mode(cfg.widget_mode, state), w_dip, h_dip);
         let hovered = self.hovered.load(Ordering::Relaxed);
         let key = WidgetRenderKey::from(
             w,
@@ -1205,7 +1214,7 @@ impl TaskbarWidget {
                 dc_rt.CreateSolidColorBrush(&detail_bg, None),
                 dc_rt.cast::<ID2D1RenderTarget>(),
             ) {
-                let icon_sz = (h_dip - 10.0).clamp(16.0, 22.0);
+                let icon_sz = (h_dip - 10.0).clamp(16.0, 22.0).min(h_dip);
                 let icon_y = (h_dip - icon_sz) * 0.5;
                 draw_device_glyph(&rt_base, 7.0, icon_y, icon_sz, is_over_ear, &lb, &rb, &db);
             }
@@ -1214,6 +1223,23 @@ impl TaskbarWidget {
             let text_right = (w_dip - 6.0).max(text_x + 12.0);
 
             match effective_mode {
+                WidgetMode::Compact if h_dip < WIDGET_TWO_ROWS_MIN_DIP => {
+                    // A 40 px tablet strip at 200% leaves only 18 DIP after padding.
+                    // Keep the battery line and restore both rows when the bar expands.
+                    let (top, bot) = format_compact_lines_for_lang(state, cfg.language);
+                    draw_text(
+                        dc_rt,
+                        &self.fmt_top,
+                        if dimmed { &bot } else { &top },
+                        D2D_RECT_F {
+                            left: text_x,
+                            top: 0.0,
+                            right: text_right,
+                            bottom: h_dip,
+                        },
+                        if dimmed { fg_secondary } else { fg_primary },
+                    );
+                }
                 WidgetMode::Compact => {
                     let (top, bot) = format_compact_lines_for_lang(state, cfg.language);
                     let top_col = if dimmed { fg_secondary } else { fg_primary };
@@ -1544,7 +1570,7 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
         let top = match pct {
             Some(p) => {
                 let bolt = if charging { "⚡" } else { "" };
-                format!("{p}%{bolt}")
+                format!("{}{bolt}", super::headset_percent(p, state.headset_ble_estimate))
             }
             None if state.classic_connected => "AirPods".to_string(),
             None => "AirPods · --".to_string(),
@@ -1656,7 +1682,7 @@ fn format_minimal_text(state: &AirPodsSnapshot) -> String {
         return "--".to_string();
     }
     match state.min_pod_percent() {
-        Some(p) => format!("{p}%"),
+        Some(p) => super::headset_percent(p, state.headset_ble_estimate),
         None => "ON".to_string(),
     }
 }
@@ -1862,6 +1888,28 @@ fn should_query_tablet_taskbar_frame(
     let bottom_overlap = work_rc.bottom > window_rc.top + 2 && work_rc.bottom < mon_rc.bottom - 2;
     let top_overlap = work_rc.top < window_rc.bottom - 2 && work_rc.top > mon_rc.top + 2;
     bottom_overlap || top_overlap
+}
+
+fn visible_taskbar_rect(window: RECT, work: RECT, mon: RECT, frame: Option<RECT>) -> RECT {
+    if let Some(visible) = frame.and_then(|f| clip_visible_taskbar_rect(window, f, mon)) {
+        return visible;
+    }
+    // Explorer can temporarily lose its UIA element during a tablet transition.
+    // Only use a reserved work-area strip on the edge occupied by the taskbar.
+    let strip = if window.bottom >= mon.bottom && work.bottom > window.top + 2 {
+        RECT {
+            top: work.bottom,
+            ..mon
+        }
+    } else if window.top <= mon.top && work.top < window.bottom - 2 {
+        RECT {
+            bottom: work.top,
+            ..mon
+        }
+    } else {
+        return window;
+    };
+    clip_visible_taskbar_rect(window, strip, mon).unwrap_or(window)
 }
 
 fn clip_visible_taskbar_rect(window_rc: RECT, frame: RECT, mon_rc: RECT) -> Option<RECT> {
@@ -2103,6 +2151,39 @@ mod tests {
         assert_eq!(visible.bottom, 1440);
         assert_eq!(visible.bottom - visible.top, 40);
         assert!(clip_visible_taskbar_rect(window, RECT::default(), monitor).is_none());
+        let work = RECT {
+            bottom: 1400,
+            ..monitor
+        };
+        assert_eq!(visible_taskbar_rect(window, work, monitor, None), frame);
+        assert_eq!(
+            visible_taskbar_rect(window, work, monitor, Some(RECT::default())),
+            frame
+        );
+        // A live UIA frame wins even when the work area is still collapsed.
+        assert_eq!(
+            visible_taskbar_rect(window, work, monitor, Some(window)),
+            window
+        );
+        // Auto-hide reserves no strip at all.
+        assert_eq!(visible_taskbar_rect(window, monitor, monitor, None), window);
+    }
+
+    #[test]
+    fn collapsed_tablet_widget_fits_one_line_and_restores_layout_on_expansion() {
+        let collapsed = 40.0 / 2.0 - 2.0;
+        let expanded = 96.0 / 2.0 - 8.0;
+        for configured in [WidgetMode::Detailed, WidgetMode::Compact] {
+            assert_eq!(
+                effective_widget_mode(configured, 136.0, collapsed),
+                WidgetMode::Compact
+            );
+            assert_eq!(effective_widget_mode(configured, 136.0, expanded), configured);
+            assert_eq!(
+                effective_widget_mode(configured, 70.0, collapsed),
+                WidgetMode::Minimal
+            );
+        }
     }
 
     fn linked_in_case_snap() -> AirPodsSnapshot {
@@ -2402,29 +2483,47 @@ mod tests {
     }
 
     #[test]
+    fn max_shows_one_estimate_in_every_mode_and_preserves_aap_precision() {
+        let mut s = AirPodsSnapshot {
+            model: airpods_protocol::AirPodsModel::AirPodsMaxLightning,
+            classic_connected: true,
+            headset_ble_estimate: true,
+            ..Default::default()
+        };
+        s.left.level = airpods_protocol::BatteryLevel::Percent(90);
+        s.right.level = s.left.level;
+        assert_eq!(device_widget_mode(WidgetMode::Detailed, &s), WidgetMode::Compact);
+        assert_eq!(format_compact_lines_for_lang(&s, Language::Ru).0, "≈90%");
+        assert_eq!(format_minimal_text(&s), "≈90%");
+        s.headset_ble_estimate = false;
+        assert_eq!(format_minimal_text(&s), "90%");
+        assert_eq!(super::super::headset_percent(100, true), "100%");
+    }
+
+    #[test]
     fn effective_widget_mode_shrinks_gracefully_with_available_width() {
         assert_eq!(
-            effective_widget_mode(WidgetMode::Detailed, 136.0),
+            effective_widget_mode(WidgetMode::Detailed, 136.0, 40.0),
             WidgetMode::Detailed
         );
         assert_eq!(
-            effective_widget_mode(WidgetMode::Detailed, 100.0),
+            effective_widget_mode(WidgetMode::Detailed, 100.0, 40.0),
             WidgetMode::Compact
         );
         assert_eq!(
-            effective_widget_mode(WidgetMode::Detailed, 70.0),
+            effective_widget_mode(WidgetMode::Detailed, 70.0, 40.0),
             WidgetMode::Minimal
         );
         assert_eq!(
-            effective_widget_mode(WidgetMode::Compact, 96.0),
+            effective_widget_mode(WidgetMode::Compact, 96.0, 40.0),
             WidgetMode::Compact
         );
         assert_eq!(
-            effective_widget_mode(WidgetMode::Compact, 70.0),
+            effective_widget_mode(WidgetMode::Compact, 70.0, 40.0),
             WidgetMode::Minimal
         );
         assert_eq!(
-            effective_widget_mode(WidgetMode::Minimal, 136.0),
+            effective_widget_mode(WidgetMode::Minimal, 136.0, 40.0),
             WidgetMode::Minimal
         );
     }

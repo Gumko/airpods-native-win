@@ -503,3 +503,12 @@ pub unsafe fn draw_device_glyph(
         unsafe { draw_airpods_glyph(rt, x, y, size, left_brush, right_brush, detail_brush) };
     }
 }
+
+// Keep the protocol value. A rounded BLE value must not look like a 1% AAP sample.
+pub(crate) fn headset_percent(pct: u8, ble: bool) -> String {
+    if ble && pct < 100 {
+        format!("≈{pct}%")
+    } else {
+        format!("{pct}%")
+    }
+}
