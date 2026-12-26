@@ -864,7 +864,8 @@ fn run_studio_session(
                                         known_sensor_id = id;
                                         discovery = None;
                                     }
-                                    if let MotionRecord::Sample { service, xyz } = rec
+                                    if let (MotionRecord::Sample { service, xyz }
+                                    | MotionRecord::CompactSample { service, xyz }) = rec
                                         && active_motion != 0
                                         && service == active_motion
                                         && let Some(a) = tracker.update(xyz)

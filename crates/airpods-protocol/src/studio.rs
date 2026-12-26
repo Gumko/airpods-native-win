@@ -5,6 +5,8 @@ pub const AAP_MIC_HEADER: [u8; 8] = [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x01, 0
 pub const AAP_RTBUDDY_PREFIX: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00];
 pub const AAC_ELD_ASC: [u8; 4] = [0xF8, 0xE6, 0x30, 0x00];
 pub const OPENTRACK_DEFAULT_ADDR: &str = "127.0.0.1:4242";
+pub const MAX2_MOTION_SERVICE: u8 = 6;
+pub const MAX2_MOTION_POLL: [u8; 6] = [4, 0, 4, 0, 0x56, 0];
 
 const DEVMOTION6_MARKER: &[u8] = b"AccessoryService\x0a\x00\x00\x09devmotion6";
 const MAX_STEP_DEG: f64 = 65.0;
@@ -15,6 +17,11 @@ const SWAP_CONFIRM_FRAMES: u32 = 5;
 pub enum MotionRecord {
     CatalogService(u8),
     Sample { service: u8, xyz: [i16; 3] },
+    /// Field 3 contains the service word and one bare input report.
+    CompactSample {
+        service: u8,
+        xyz: [i16; 3],
+    },
 }
 
 enum ProtoVal<'a> {
@@ -69,7 +76,18 @@ fn parse_proto_fields(buf: &[u8]) -> Option<Vec<(u64, ProtoVal<'_>)>> {
     Some(out)
 }
 
-/// Parses an AAP RTBuddy `0x17` packet for `devmotion6` catalog IDs (field 5) and Q15 attitude samples (field 7).
+fn attitude(report: &[u8]) -> Option<[i16; 3]> {
+    if report.len() != 58 || report[0] != 1 || report[20..32].iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some([
+        i16::from_le_bytes([report[20], report[21]]),
+        i16::from_le_bytes([report[22], report[23]]),
+        i16::from_le_bytes([report[24], report[25]]),
+    ])
+}
+
+/// Parses devmotion6 catalog IDs (field 5) and normal (7) or compact (3) Q15 reports.
 pub fn parse_rtbuddy_motion_records(packet: &[u8]) -> Vec<MotionRecord> {
     if packet.len() < 12 || !packet.starts_with(&AAP_RTBUDDY_PREFIX) {
         return Vec::new();
@@ -86,6 +104,17 @@ pub fn parse_rtbuddy_motion_records(packet: &[u8]) -> Vec<MotionRecord> {
         let ProtoVal::Bytes(body) = val else {
             continue;
         };
+        if kind == 3 {
+            if let [MAX2_MOTION_SERVICE, 0, report @ ..] = body
+                && let Some(xyz) = attitude(report)
+            {
+                out.push(MotionRecord::CompactSample {
+                    service: MAX2_MOTION_SERVICE,
+                    xyz,
+                });
+            }
+            continue;
+        }
         if kind != 5 && kind != 7 {
             continue;
         }
@@ -97,7 +126,11 @@ pub fn parse_rtbuddy_motion_records(packet: &[u8]) -> Vec<MotionRecord> {
         let mut payload: Option<&[u8]> = None;
         for (f, v) in rec {
             match (f, v) {
-                (1, ProtoVal::Varint(n)) if (14..=16).contains(&n) => service = Some(n as u8),
+                (1, ProtoVal::Varint(n))
+                    if n == u64::from(MAX2_MOTION_SERVICE) || (14..=16).contains(&n) =>
+                {
+                    service = Some(n as u8)
+                }
                 (2, ProtoVal::Bytes(b)) => meta = Some(b),
                 (3, ProtoVal::Bytes(b)) => payload = Some(b),
                 _ => {}
@@ -113,18 +146,9 @@ pub fn parse_rtbuddy_motion_records(packet: &[u8]) -> Vec<MotionRecord> {
             out.push(MotionRecord::CatalogService(svc));
         }
         if kind == 7
-            && let Some(p) = payload
-            && p.len() == 58
-            && p[0] == 1
-            && p[20..32].iter().any(|&b| b != 0)
+            && let Some(xyz) = payload.and_then(attitude)
         {
-            let x = i16::from_le_bytes([p[20], p[21]]);
-            let y = i16::from_le_bytes([p[22], p[23]]);
-            let z = i16::from_le_bytes([p[24], p[25]]);
-            out.push(MotionRecord::Sample {
-                service: svc,
-                xyz: [x, y, z],
-            });
+            out.push(MotionRecord::Sample { service: svc, xyz });
         }
     }
     out
@@ -409,6 +433,60 @@ mod tests {
         let mut out = encode_varint(field << 3);
         out.extend_from_slice(&encode_varint(val));
         out
+    }
+
+    #[test]
+    fn parses_max2_catalog_and_both_motion_formats() {
+        let mut catalog = pb_field_varint(1, 6);
+        catalog.extend(pb_field_bytes(2, DEVMOTION6_MARKER));
+        let mut report = [0u8; 58];
+        report[0] = 1;
+        report[20..26].copy_from_slice(&[0, 4, 0, 0xf8, 0, 0x20]);
+        let mut regular = pb_field_varint(1, 6);
+        regular.extend(pb_field_bytes(3, &report));
+        let mut body = pb_field_bytes(5, &catalog);
+        body.extend(pb_field_bytes(7, &regular));
+        let compact = [&[6, 0][..], &report].concat();
+        body.extend(pb_field_bytes(3, &compact));
+        body.extend(pb_field_bytes(3, &compact));
+        let mut packet = AAP_RTBUDDY_PREFIX.to_vec();
+        packet.extend((body.len() as u16).to_le_bytes());
+        packet.extend(body);
+        let xyz = [1024, -2048, 8192];
+        assert_eq!(
+            parse_rtbuddy_motion_records(&packet),
+            [
+                MotionRecord::CatalogService(6),
+                MotionRecord::Sample { service: 6, xyz },
+                MotionRecord::CompactSample { service: 6, xyz },
+                MotionRecord::CompactSample { service: 6, xyz },
+            ]
+        );
+        for len in 0..packet.len() {
+            assert!(parse_rtbuddy_motion_records(&packet[..len]).is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_and_malformed_compact_reports() {
+        for (id, format, len, data) in [
+            (7u16, 1, 60, 42),
+            (0x106, 1, 60, 42),
+            (6, 2, 60, 42),
+            (6, 1, 59, 42),
+            (6, 1, 61, 42),
+            (6, 1, 60, 0),
+        ] {
+            let mut report = vec![0; len];
+            report[..2].copy_from_slice(&id.to_le_bytes());
+            report[2] = format;
+            report[22] = data;
+            let body = pb_field_bytes(3, &report);
+            let mut packet = AAP_RTBUDDY_PREFIX.to_vec();
+            packet.extend((body.len() as u16).to_le_bytes());
+            packet.extend(body);
+            assert!(parse_rtbuddy_motion_records(&packet).is_empty());
+        }
     }
 
     #[test]
