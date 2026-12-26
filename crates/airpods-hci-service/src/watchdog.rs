@@ -846,6 +846,48 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
     Err("Could not verify BTHUSB on the saved adapter after driver restore".into())
 }
 
+// The variable-length HardwareID list shares the allocation with an aligned
+// SP_DRVINFO_DETAIL_DATA_W header. A plain byte array does not guarantee that alignment.
+#[repr(align(8))]
+struct DriverDetail([u16; 1024]);
+
+impl DriverDetail {
+    const ID_OFFSET: usize = std::mem::offset_of!(SP_DRVINFO_DETAIL_DATA_W, HardwareID) / 2;
+
+    fn hardware_id(&self) -> Option<String> {
+        let ids = &self.0[Self::ID_OFFSET..];
+        let end = ids.iter().position(|&c| c == 0)?;
+        (end != 0).then(|| wide_z_to_string(&ids[..end]))
+    }
+}
+
+unsafe fn driver_hardware_id(
+    dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    driver: &SP_DRVINFO_DATA_V2_W,
+) -> Option<String> {
+    const {
+        assert!(align_of::<DriverDetail>() >= align_of::<SP_DRVINFO_DETAIL_DATA_W>());
+        assert!(size_of::<DriverDetail>() >= size_of::<SP_DRVINFO_DETAIL_DATA_W>());
+    }
+    let mut buffer = DriverDetail([0; 1024]);
+    let detail = buffer.0.as_mut_ptr().cast::<SP_DRVINFO_DETAIL_DATA_W>();
+    // SAFETY: the caller owns the valid device set and enumerated driver. The
+    // fixed header size and the allocation size are distinct SetupAPI arguments.
+    unsafe {
+        (*detail).cbSize = size_of::<SP_DRVINFO_DETAIL_DATA_W>() as u32;
+        SetupDiGetDriverInfoDetailW(
+            dev_info,
+            None,
+            driver,
+            Some(detail),
+            size_of::<DriverDetail>() as u32,
+            None,
+        )
+        .ok()?;
+    }
+    buffer.hardware_id()
+}
+
 /// Read-only SetupAPI verification: confirms we can open the existing Bluetooth USB device and
 /// enumerate the Microsoft-signed inbox `C:\Windows\INF\winusb.inf` (`USB\MS_COMP_VMREDIR`)
 /// driver node without mutating any driver or registry state.
@@ -915,26 +957,9 @@ pub fn probe_inbox_winusb_driver_nodes(
                 }
                 drv_idx += 1;
 
-                let mut detail_buf = [0u8; 2048];
-                let detail = detail_buf.as_mut_ptr() as *mut SP_DRVINFO_DETAIL_DATA_W;
-                (*detail).cbSize = size_of::<SP_DRVINFO_DETAIL_DATA_W>() as u32;
-                let mut req = 0u32;
-                let _ = SetupDiGetDriverInfoDetailW(
-                    dev_info,
-                    None,
-                    &drv_data,
-                    Some(detail),
-                    detail_buf.len() as u32,
-                    Some(&mut req),
-                );
-                let hwid_ptr = &(*detail).HardwareID as *const u16;
-                let mut len = 0usize;
-                while len < 256 && *hwid_ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let hwid = OsString::from_wide(std::slice::from_raw_parts(hwid_ptr, len))
-                    .to_string_lossy()
-                    .into_owned();
+                let Some(hwid) = driver_hardware_id(dev_info, &drv_data) else {
+                    continue;
+                };
                 let desc = wide_z_to_string(&drv_data.Description);
                 entries.push(format!("{hwid} -> {desc}"));
             }
@@ -1068,26 +1093,10 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
                 }
                 drv_idx += 1;
 
-                let mut detail_buf = [0u8; 2048];
-                let detail = detail_buf.as_mut_ptr() as *mut SP_DRVINFO_DETAIL_DATA_W;
-                (*detail).cbSize = size_of::<SP_DRVINFO_DETAIL_DATA_W>() as u32;
-                let mut req = 0u32;
-                let _ = SetupDiGetDriverInfoDetailW(
-                    dev_info,
-                    None,
-                    &drv_data,
-                    Some(detail),
-                    detail_buf.len() as u32,
-                    Some(&mut req),
-                );
-                let hwid_ptr = &(*detail).HardwareID as *const u16;
-                let mut len = 0usize;
-                while len < 256 && *hwid_ptr.add(len) != 0 {
-                    len += 1;
-                }
-                let hwid = OsString::from_wide(std::slice::from_raw_parts(hwid_ptr, len))
-                    .to_string_lossy()
-                    .to_ascii_uppercase();
+                let Some(hwid) = driver_hardware_id(dev_info, &drv_data) else {
+                    continue;
+                };
+                let hwid = hwid.to_ascii_uppercase();
 
                 if hwid == "USB\\MS_COMP_VMREDIR" {
                     selected = Some(drv_data);
@@ -1236,6 +1245,18 @@ pub fn disable_virtual_bt_selective_suspend(vid: u16, pid: u16, physical_instanc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_detail_reads_only_the_first_terminated_id() {
+        let mut buffer = DriverDetail([0; 1024]);
+        assert_eq!(buffer.hardware_id(), None);
+        let ids = &mut buffer.0[DriverDetail::ID_OFFSET..];
+        ids.fill(1);
+        assert_eq!(buffer.hardware_id(), None);
+        let list = "USB\\MS_COMP_WINUSB\0other\0\0".encode_utf16().collect::<Vec<_>>();
+        buffer.0[DriverDetail::ID_OFFSET..][..list.len()].copy_from_slice(&list);
+        assert_eq!(buffer.hardware_id().as_deref(), Some(r"USB\MS_COMP_WINUSB"));
+    }
 
     fn sample_adapter(instance_id: &str, service: &str) -> DetectedUsbBtAdapter {
         DetectedUsbBtAdapter {
