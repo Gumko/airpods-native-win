@@ -386,8 +386,8 @@ impl HeadTracker {
         }
 
         self.spike_streak = 0;
-        for i in 0..3 {
-            self.angles[i] = wrap_deg(self.angles[i] + 0.45 * diff[i]);
+        for (angle, delta) in self.angles.iter_mut().zip(diff) {
+            *angle = wrap_deg(*angle + 0.45 * delta);
         }
         Some(self.angles)
     }
