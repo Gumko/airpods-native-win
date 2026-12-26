@@ -863,6 +863,7 @@ impl DriverDetail {
 
 unsafe fn driver_hardware_id(
     dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    device: Option<*const SP_DEVINFO_DATA>,
     driver: &SP_DRVINFO_DATA_V2_W,
 ) -> Option<String> {
     const {
@@ -877,7 +878,7 @@ unsafe fn driver_hardware_id(
         (*detail).cbSize = size_of::<SP_DRVINFO_DETAIL_DATA_W>() as u32;
         SetupDiGetDriverInfoDetailW(
             dev_info,
-            None,
+            device,
             driver,
             Some(detail),
             size_of::<DriverDetail>() as u32,
@@ -957,7 +958,7 @@ pub fn probe_inbox_winusb_driver_nodes(
                 }
                 drv_idx += 1;
 
-                let Some(hwid) = driver_hardware_id(dev_info, &drv_data) else {
+                let Some(hwid) = driver_hardware_id(dev_info, None, &drv_data) else {
                     continue;
                 };
                 let desc = wide_z_to_string(&drv_data.Description);
@@ -1020,9 +1021,9 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
     }
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    // 4. Enumerate Microsoft's inbox `C:\Windows\INF\winusb.inf` at the device-info-set level
-    //    (`None`, matching `probe_inbox_winusb_driver_nodes`) so Class_E0 adapters without an
-    //    MS OS compatible ID still expose `USB\MS_COMP_VMREDIR`, then install onto `&dev_data`.
+    // 4. After the NULL driver cleared the Bluetooth class, build the list for this
+    // device. DiInstallDevice can reject nodes from the global preflight list with
+    // ERROR_INVALID_PARAMETER even when the same INF and hardware ID are available.
     let install_result = unsafe {
         let dev_info = SetupDiCreateDeviceInfoList(None, None)
             .map_err(|e| format!("SetupDiCreateDeviceInfoList(None) failed: {e}"))?;
@@ -1055,8 +1056,8 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
                 cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
                 ..Default::default()
             };
-            SetupDiGetDeviceInstallParamsW(dev_info, None, &mut params)
-                .map_err(|e| format!("SetupDiGetDeviceInstallParamsW(set) failed: {e}"))?;
+            SetupDiGetDeviceInstallParamsW(dev_info, Some(&dev_data), &mut params)
+                .map_err(|e| format!("SetupDiGetDeviceInstallParamsW(device) failed: {e}"))?;
             params.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
             params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
             let inf_path = r"C:\Windows\INF\winusb.inf";
@@ -1065,11 +1066,11 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
             let copy_len = inf_w.len().min(params.DriverPath.len() - 1);
             params.DriverPath[..copy_len].copy_from_slice(&inf_w[..copy_len]);
 
-            SetupDiSetDeviceInstallParamsW(dev_info, None, &params)
-                .map_err(|e| format!("SetupDiSetDeviceInstallParamsW(set) failed: {e}"))?;
+            SetupDiSetDeviceInstallParamsW(dev_info, Some(&dev_data), &params)
+                .map_err(|e| format!("SetupDiSetDeviceInstallParamsW(device) failed: {e}"))?;
 
-            SetupDiBuildDriverInfoList(dev_info, None, SPDIT_CLASSDRIVER)
-                .map_err(|e| format!("SetupDiBuildDriverInfoList(set, winusb.inf) failed: {e}"))?;
+            SetupDiBuildDriverInfoList(dev_info, Some(&mut dev_data), SPDIT_CLASSDRIVER)
+                .map_err(|e| format!("SetupDiBuildDriverInfoList(device, winusb.inf) failed: {e}"))?;
 
             let mut selected: Option<SP_DRVINFO_DATA_V2_W> = None;
             let mut fallback: Option<SP_DRVINFO_DATA_V2_W> = None;
@@ -1082,7 +1083,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
                 };
                 if SetupDiEnumDriverInfoW(
                     dev_info,
-                    None,
+                    Some(&dev_data),
                     SPDIT_CLASSDRIVER,
                     drv_idx,
                     &mut drv_data,
@@ -1093,7 +1094,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
                 }
                 drv_idx += 1;
 
-                let Some(hwid) = driver_hardware_id(dev_info, &drv_data) else {
+                let Some(hwid) = driver_hardware_id(dev_info, Some(&dev_data), &drv_data) else {
                     continue;
                 };
                 let hwid = hwid.to_ascii_uppercase();
@@ -1121,7 +1122,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
                 DIINSTALLDEVICE_FLAGS(0),
                 Some(&mut need_reboot),
             );
-            let _ = SetupDiDestroyDriverInfoList(dev_info, None, SPDIT_CLASSDRIVER);
+            let _ = SetupDiDestroyDriverInfoList(dev_info, Some(&dev_data), SPDIT_CLASSDRIVER);
 
             install_res.map_err(|e| {
                 format!("DiInstallDevice(inbox winusb.inf) failed (run as Administrator): {e}")
