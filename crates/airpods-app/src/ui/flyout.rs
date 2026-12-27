@@ -28,8 +28,8 @@ use airpods_audio::{
     restore_default_capture, set_airpods_default_render,
 };
 use airpods_protocol::{
-    AirPodsEvent, AirPodsSnapshot, ClickSpeed, EarState, FusionConfig, HoldDuration, ListeningMode,
-    MicMode,
+    AirPodsEvent, AirPodsModel, AirPodsSnapshot, ClickSpeed, EarState, FusionConfig, HoldDuration,
+    ListeningMode, MicMode,
 };
 use airpods_transport::ble_watcher::BleWatcherTransport;
 use airpods_transport::mock::MockTransport;
@@ -974,7 +974,20 @@ impl AppHost {
         self.ui.status_toast = None;
         match action {
             UiAction::SelectTab(tab) => {
-                self.ui.tab = tab;
+                let tab = if tab == FlyoutTab::Studio
+                    && self.snapshot().model == AirPodsModel::BeatsSolo4
+                {
+                    FlyoutTab::Home
+                } else {
+                    tab
+                };
+                self.ui.tab = if tab == FlyoutTab::Settings
+                    && self.ui.tab == FlyoutTab::Settings
+                {
+                    FlyoutTab::Home
+                } else {
+                    tab
+                };
                 self.ui.hovered_index = None;
             }
             UiAction::ToggleConnect => {
@@ -1110,6 +1123,9 @@ impl AppHost {
                 }
             }
             UiAction::CycleAutoPause => {
+                if !self.snapshot().model.capabilities().has_ear_detection {
+                    return;
+                }
                 self.config.auto_pause = match self.config.auto_pause {
                     AutoPauseMode::AllRemoved => AutoPauseMode::OneRemoved,
                     AutoPauseMode::OneRemoved => AutoPauseMode::Off,
@@ -1171,6 +1187,10 @@ impl AppHost {
                 self.ui.active_chime = self.chime.active_side();
             }
             UiAction::ToggleCycleModeBit(bit) => {
+                let caps = self.snapshot().model.capabilities();
+                if !caps.has_anc || !caps.has_stem_controls {
+                    return;
+                }
                 let cur = self
                     .snapshot()
                     .listening_mode_cycle
@@ -1193,6 +1213,9 @@ impl AppHost {
                 }
             }
             UiAction::CycleClickSpeed => {
+                if !self.snapshot().model.capabilities().has_stem_controls {
+                    return;
+                }
                 let next = self
                     .snapshot()
                     .click_speed
@@ -1206,6 +1229,9 @@ impl AppHost {
                 }
             }
             UiAction::CycleHoldDuration => {
+                if !self.snapshot().model.capabilities().has_stem_controls {
+                    return;
+                }
                 let next = self
                     .snapshot()
                     .hold_duration
@@ -1219,6 +1245,9 @@ impl AppHost {
                 }
             }
             UiAction::SetToneVolume(pct) => {
+                if !self.snapshot().model.capabilities().has_tone_volume {
+                    return;
+                }
                 if let Err(err) = self
                     .transport
                     .send_aap_command(AapCommand::SetToneVolume(pct))
@@ -1244,6 +1273,9 @@ impl AppHost {
                 self.sync_taskbar_and_tray();
             }
             UiAction::ToggleMuteOnRemove => {
+                if !self.snapshot().model.capabilities().has_ear_detection {
+                    return;
+                }
                 self.config.mute_on_remove = match self.config.mute_on_remove {
                     AutoPauseMode::Off => AutoPauseMode::AllRemoved,
                     AutoPauseMode::AllRemoved => AutoPauseMode::OneRemoved,
@@ -1371,11 +1403,18 @@ impl AppHost {
                 }
             }
             UiAction::OpenStudio => {
-                self.ui.tab = FlyoutTab::Studio;
+                self.ui.tab = if self.snapshot().model == AirPodsModel::BeatsSolo4 {
+                    FlyoutTab::Home
+                } else {
+                    FlyoutTab::Studio
+                };
                 self.ui.hovered_index = None;
                 self.show_flyout();
             }
             UiAction::StudioToggleMic => {
+                if !self.snapshot().model.capabilities().has_hd_mic {
+                    return;
+                }
                 if self.studio.is_running() {
                     self.studio.update_desired(|d| {
                         d.mic = !d.mic;
@@ -1445,9 +1484,11 @@ impl AppHost {
                 if self.studio.is_active() {
                     self.studio.request_stop();
                 } else {
+                    let snap = self.snapshot();
                     self.studio.start(
                         self.config.studio_clean,
                         self.config.studio_spatial_width_pct,
+                        snap.model,
                     );
                 }
             }
