@@ -791,12 +791,17 @@ mod session_tests {
         let mut compact = [0; 60];
         compact[0] = 6;
         compact[2] = 1;
-        compact[22] = 42;
+        compact[23] = 32;
         s.observe_motion(&wrap(26, &compact), due);
         assert_eq!(s.next_poll, Some(due + Duration::from_millis(20)));
         let mut regular = vec![8, 6, 26, 58];
         regular.extend(&compact[2..]);
+        let mut invalid = regular.clone();
+        invalid[24..26].copy_from_slice(&42i16.to_le_bytes());
+        s.observe_motion(&wrap(58, &invalid), due);
+        assert_eq!(s.next_poll, Some(due + Duration::from_millis(20)));
         s.observe_motion(&wrap(58, &regular), due);
+        assert_eq!(s.next_poll, Some(due + Duration::from_millis(160)));
         s.poll_motion(1, due + Duration::from_millis(20), &tx);
         assert!(rx.try_recv().is_err());
         s.stream(1, &frames, &tx, false, 0);

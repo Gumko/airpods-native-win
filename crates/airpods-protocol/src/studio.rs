@@ -76,15 +76,24 @@ fn parse_proto_fields(buf: &[u8]) -> Option<Vec<(u64, ProtoVal<'_>)>> {
     Some(out)
 }
 
+// Only samples that can advance tracker calibration count as stream activity.
+fn q15_vector(xyz: [i16; 3]) -> Option<([f64; 3], f64)> {
+    let v = xyz.map(|n| f64::from(n) / 32768.0);
+    let norm = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    (0.01 < norm && norm < 1.01).then_some((v, norm))
+}
+
 fn attitude(report: &[u8]) -> Option<[i16; 3]> {
-    if report.len() != 58 || report[0] != 1 || report[20..32].iter().all(|&b| b == 0) {
+    if report.len() != 58 || report[0] != 1 {
         return None;
     }
-    Some([
+    let xyz = [
         i16::from_le_bytes([report[20], report[21]]),
         i16::from_le_bytes([report[22], report[23]]),
         i16::from_le_bytes([report[24], report[25]]),
-    ])
+    ];
+    q15_vector(xyz)?;
+    Some(xyz)
 }
 
 /// Parses devmotion6 catalog IDs (field 5) and normal (7) or compact (3) Q15 reports.
@@ -328,13 +337,7 @@ impl HeadTracker {
 
     /// Feeds one Q15 XYZ sample. Returns `Some([yaw, pitch, roll])` in degrees once calibrated.
     pub fn update(&mut self, xyz: [i16; 3]) -> Option<[f64; 3]> {
-        let vx = xyz[0] as f64 / 32768.0;
-        let vy = xyz[1] as f64 / 32768.0;
-        let vz = xyz[2] as f64 / 32768.0;
-        let norm = vx * vx + vy * vy + vz * vz;
-        if !(0.01 < norm && norm < 1.01) {
-            return None;
-        }
+        let ([vx, vy, vz], norm) = q15_vector(xyz)?;
         let orientation = Quat {
             x: vx,
             y: vy,
@@ -468,6 +471,24 @@ mod tests {
     }
 
     #[test]
+    fn invalid_q15_vectors_cannot_keep_motion_alive() {
+        for xyz in [[42i16, 0, 0], [0, 0, 0], [32767, 32767, 0]] {
+            let mut report = [0u8; 58];
+            report[0] = 1;
+            report[20..26].copy_from_slice(xyz.map(i16::to_le_bytes).as_flattened());
+            report[26] = 1;
+            let mut regular = pb_field_varint(1, 6);
+            regular.extend(pb_field_bytes(3, &report));
+            let mut body = pb_field_bytes(7, &regular);
+            body.extend(pb_field_bytes(3, &[&[6, 0][..], &report].concat()));
+            let mut packet = AAP_RTBUDDY_PREFIX.to_vec();
+            packet.extend((body.len() as u16).to_le_bytes());
+            packet.extend(body);
+            assert!(parse_rtbuddy_motion_records(&packet).is_empty());
+        }
+    }
+
+    #[test]
     fn rejects_unrelated_and_malformed_compact_reports() {
         for (id, format, len, data) in [
             (7u16, 1, 60, 42),
@@ -480,7 +501,7 @@ mod tests {
             let mut report = vec![0; len];
             report[..2].copy_from_slice(&id.to_le_bytes());
             report[2] = format;
-            report[22] = data;
+            report[23] = data;
             let body = pb_field_bytes(3, &report);
             let mut packet = AAP_RTBUDDY_PREFIX.to_vec();
             packet.extend((body.len() as u16).to_le_bytes());

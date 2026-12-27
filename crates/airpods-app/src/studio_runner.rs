@@ -465,7 +465,7 @@ fn run_studio_session(
         let mut angles: Option<[f32; 3]> = None;
         let mut pcm_48k = Vec::<f32>::with_capacity(360);
         let mut last_sound = Instant::now();
-        let mut last_pose = Instant::now();
+        let mut last_motion_sample = Instant::now();
         let mut last_ui = Instant::now();
 
         let publish_state = |snap: &Arc<Mutex<StudioSnapshot>>,
@@ -654,7 +654,7 @@ fn run_studio_session(
                             tracker.reset();
                             angles = None;
                             spatial_params.set_yaw(0.0);
-                            last_pose = Instant::now();
+                            last_motion_sample = Instant::now();
                             publish_state(
                                 snap,
                                 active_mic,
@@ -868,9 +868,12 @@ fn run_studio_session(
                                         | MotionRecord::CompactSample { service, xyz } = rec
                                         && active_motion != 0
                                         && service == active_motion
-                                        && let Some(a) = tracker.update(xyz)
                                     {
-                                        last_pose = Instant::now();
+                                        // Valid samples keep a slow stream alive during calibration.
+                                        last_motion_sample = Instant::now();
+                                        let Some(a) = tracker.update(xyz) else {
+                                            continue;
+                                        };
                                         angles = Some([a[0] as f32, a[1] as f32, a[2] as f32]);
                                         spatial_params.set_yaw(a[0] as f32);
                                         if let Some(sock) = udp.as_ref() {
@@ -912,7 +915,8 @@ fn run_studio_session(
                     Some("Нет сигнала микрофона. Проверьте AirPods.".to_string()),
                 );
             }
-            if active_motion != 0 && now.duration_since(last_pose) > Duration::from_secs(3) {
+            if active_motion != 0 && now.duration_since(last_motion_sample) > Duration::from_secs(3)
+            {
                 drop(spatial_out.take());
                 drop(spatial_cap.take());
                 udp = None;
