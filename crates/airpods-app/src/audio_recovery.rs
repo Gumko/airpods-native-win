@@ -19,6 +19,13 @@ struct Attempts {
     background: bool,
 }
 
+impl Attempts {
+    fn expired(&self, now: Instant) -> bool {
+        let age = now.saturating_duration_since(self.start).as_secs();
+        self.offsets.last().is_none_or(|last| age > last + 6)
+    }
+}
+
 #[derive(Default)]
 pub struct AudioRecovery {
     attempts: Option<Attempts>,
@@ -64,7 +71,7 @@ impl AudioRecovery {
         if self.manual_disconnect || self.waiting_for_unplug || self.ready {
             return;
         }
-        if self.attempts.as_ref().is_none_or(|p| p.background) {
+        if self.attempts.as_ref().is_none_or(|p| p.background || p.expired(now)) {
             self.attempts = Some(Attempts {
                 start: now + Duration::from_millis(1200),
                 offsets: FRESH,
@@ -84,7 +91,7 @@ impl AudioRecovery {
         let recent_incoming = self
             .last_incoming_acl_at
             .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2));
-        if self.attempts.as_ref().is_none_or(|p| p.background) {
+        if self.attempts.as_ref().is_none_or(|p| p.background || p.expired(now)) {
             self.attempts = Some(Attempts {
                 start: if gesture && !recent_incoming {
                     now
@@ -184,9 +191,15 @@ impl AudioRecovery {
             }
             return None;
         }
+        // The ACL request may arrive after the lid event already armed paging.
+        if self.last_incoming_acl_at.is_some_and(|t| {
+            now.saturating_duration_since(t) < Duration::from_millis(1200)
+        }) {
+            return None;
+        }
         let plan = self.attempts.as_mut()?;
         let age = now.checked_duration_since(plan.start)?.as_secs();
-        if age > plan.offsets.last().copied()? + 6 {
+        if plan.expired(now) {
             self.attempts = None;
             return None;
         }
@@ -390,4 +403,26 @@ mod tests {
             Some(Action::Connect)
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn gesture_replaces_expired_plan() {
+    let now = Instant::now();
+    let mut r = AudioRecovery::default();
+    r.wake(now, true);
+    let after_sleep = now + Duration::from_secs(60);
+    r.wake(after_sleep, true);
+    assert_eq!(r.next(after_sleep, true), Some(Action::Connect));
+}
+
+#[cfg(test)]
+#[test]
+fn incoming_acl_delays_pending_page() {
+    let now = Instant::now();
+    let mut r = AudioRecovery::default();
+    r.wake(now, true);
+    r.on_incoming_acl(now);
+    assert_eq!(r.next(now, true), None);
+    assert_eq!(r.next(now + Duration::from_millis(1200), true), Some(Action::Connect));
 }

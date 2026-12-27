@@ -33,7 +33,7 @@ pub fn visit_proximity(event: &[u8], mut emit: impl FnMut(i16, &[u8])) {
             }
             _ => return,
         };
-        if complete && rssi != 0x7f {
+        if complete && (-127..=20).contains(&(rssi as i8)) {
             visit_ad_data(data, |tlv| emit(rssi as i8 as i16, tlv));
         }
     }
@@ -73,7 +73,7 @@ mod tests {
 
     const TLV: &[u8] = &[7, 8, 1, 0x30, 0x20, 0x73, 0x99, 0x32, 1, 0];
 
-    fn event(extended: bool) -> Vec<u8> {
+    pub(super) fn event(extended: bool) -> Vec<u8> {
         let mut data = vec![2, 1, 6, 16, 0xff, 0x4c, 0, 0x10, 1, 0];
         data.extend_from_slice(TLV);
         let mut ev = vec![0x3e, 0, if extended { 13 } else { 2 }, 2];
@@ -148,4 +148,14 @@ mod tests {
             visit_proximity(&ev[..len], |_, _| panic!("invalid advertisement"));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ignores_reserved_rssi_values() {
+    let mut ev = tests::event(true);
+    ev[4 + 13] = 126;
+    let mut seen = Vec::new();
+    visit_proximity(&ev, |dbm, _| seen.push(dbm));
+    assert_eq!(seen, [-51]);
 }

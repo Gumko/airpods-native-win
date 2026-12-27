@@ -65,7 +65,9 @@ impl PcapNgWriter {
         self.out
             .write_all(&LINKTYPE_BLUETOOTH_HCI_H4_WITH_PHDR.to_le_bytes())?;
         self.out.write_all(&0u16.to_le_bytes())?; // Reserved
-        self.out.write_all(&65535u32.to_le_bytes())?; // SnapLen
+        // Maximum ACL data plus ACL header, H4 type and direction pseudo-header.
+        let snaplen = u32::from(u16::MAX) + 4 + 1 + 4;
+        self.out.write_all(&snaplen.to_le_bytes())?; // SnapLen
         self.out.write_all(&block_len.to_le_bytes())?;
         Ok(())
     }
@@ -124,4 +126,20 @@ mod tests {
         assert_eq!(&data[28..32], &0x0000_0001u32.to_le_bytes()); // IDB
         assert_eq!(&data[48..52], &0x0000_0006u32.to_le_bytes()); // EPB
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pcap_snaplen_covers_full_acl_frame() {
+    let file = std::env::temp_dir().join(format!("airpods-acl-{}.pcapng", std::process::id()));
+    let mut packet = vec![0; 4 + u16::MAX as usize];
+    packet[..4].copy_from_slice(&[1, 0, 0xff, 0xff]);
+    let mut writer = PcapNgWriter::create(&file).unwrap();
+    writer.write_hci_packet(HciDirection::Received, H4PacketType::AclData, &packet).unwrap();
+    drop(writer);
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(file).unwrap();
+    let snaplen = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+    let captured = u32::from_le_bytes(bytes[68..72].try_into().unwrap());
+    assert!(captured <= snaplen);
 }

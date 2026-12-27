@@ -27,6 +27,9 @@ fn parse_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     for shift in (0..64).step_by(7) {
         let byte = *buf.get(*pos)?;
         *pos += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         val |= ((byte & 0x7F) as u64) << shift;
         if byte < 0x80 {
             return Some(val);
@@ -356,6 +359,8 @@ impl HeadTracker {
                 let lateral = orientation.rotate_vec([0.0, 0.0, 1.0]);
                 self.basis = Quat::from_z_rotation((-lateral[0]).atan2(lateral[1]));
                 self.home = Some(orientation);
+                // Old angles no longer refer to this basis and can trip the spike gate forever.
+                self.angles = [0.0; 3];
                 self.spike_streak = 0;
             }
             return Some(self.angles);
@@ -487,4 +492,30 @@ mod tests {
         assert_eq!(f64::from_le_bytes(udp[32..40].try_into().unwrap()), -3.25);
         assert_eq!(f64::from_le_bytes(udp[40..48].try_into().unwrap()), 1.0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn motion_varint_rejects_overflow() {
+    let mut bytes = [0xff; 10];
+    bytes[9] = 1;
+    assert_eq!(parse_varint(&bytes, &mut 0), Some(u64::MAX));
+    bytes[9] = 2;
+    assert_eq!(parse_varint(&bytes, &mut 0), None);
+}
+
+#[cfg(test)]
+#[test]
+fn tracker_rehomes_after_large_turn() {
+    let mut tracker = HeadTracker::new();
+    for z in [8000, 19000, 28000] {
+        for _ in 0..40 {
+            tracker.update([0, 0, z]);
+        }
+    }
+    assert!(tracker.angles[0].abs() > MAX_STEP_DEG);
+    for _ in 0..10 {
+        tracker.update([0, 0, -28000]);
+    }
+    assert!(tracker.angles[0].abs() < 1.0);
 }

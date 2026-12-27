@@ -80,10 +80,7 @@ pub fn parse_apple_manufacturer_data(raw: &[u8]) -> Vec<ContinuityTlv<'_>> {
             });
             idx = value_end;
         } else {
-            out.push(ContinuityTlv {
-                msg_type,
-                value: &raw[value_start..],
-            });
+            // Keep earlier records but never publish a partial proximity update.
             break;
         }
     }
@@ -471,4 +468,13 @@ fn max_missing_and_padding_are_not_zero_percent() {
         assert_eq!(pkt.left_battery, BatteryLevel::Unknown);
         assert_eq!(pkt.right_battery, BatteryLevel::Unknown);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn drops_partial_continuity_tail() {
+    let raw = [0x10, 1, 0, 7, 25, 1, 0x30, 0x20, 0x73, 0x99, 0x32, 1, 0];
+    let records = parse_apple_manufacturer_data(&raw);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].msg_type, 0x10);
 }

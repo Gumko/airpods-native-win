@@ -50,7 +50,8 @@ impl FallbackPolicy {
         le_scan_enabled: Option<bool>,
         watcher_alive: bool,
     ) -> FallbackAction {
-        if le_scan_enabled == Some(true) {
+        // An unrelated LE scan does not mean our failed watcher recovered.
+        if watcher_alive && le_scan_enabled == Some(true) {
             self.scan_off_since = None;
             self.backoff_step = 0;
             self.retry_at = None;
@@ -334,4 +335,15 @@ mod tests {
         assert_eq!(p.backoff_step, 0);
         assert!(p.retry_at.is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unrelated_le_scan_preserves_watcher_backoff() {
+    let now = Instant::now();
+    let mut policy = FallbackPolicy::default();
+    policy.note_failure(now);
+    let retry = policy.retry_at.unwrap();
+    assert_eq!(policy.step(now, true, Some(true), false), FallbackAction::Keep);
+    assert_eq!(policy.step(retry, true, Some(true), false), FallbackAction::Start);
 }

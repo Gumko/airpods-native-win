@@ -177,6 +177,9 @@ fn is_airpods_name(name_lower: &str) -> bool {
 fn is_hfp_name(name_lower: &str) -> bool {
     [
         "hands-free",
+        "handsfree",
+        "hands‑free",
+        "hands‐free",
         "hands free",
         "головной телефон",
         "громкая связь",
@@ -882,4 +885,13 @@ mod tests {
             }
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn recognizes_handsfree_label_variants() {
+    for label in ["airpods handsfree", "airpods hands‑free", "airpods hands‐free"] {
+        assert!(is_hfp_name(label));
+    }
+    assert!(!is_hfp_name("airpods stereo"));
 }

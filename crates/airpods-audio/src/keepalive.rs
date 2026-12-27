@@ -120,7 +120,7 @@ fn mix_format_ready(mix: *const WAVEFORMATEX) -> bool {
     let format = unsafe { std::ptr::read_unaligned(mix) };
     let channels = format.nChannels;
     let rate = format.nSamplesPerSec;
-    channels > 0 && rate > 0
+    channels > 0 && rate > 0 && format.nBlockAlign > 0 && format.nAvgBytesPerSec > 0
 }
 
 impl SilentStream {
@@ -337,4 +337,16 @@ mod tests {
                 .reconnectable
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_unusable_mix_alignment() {
+    let mut format = WAVEFORMATEX {
+        wFormatTag: 1, nChannels: 2, nSamplesPerSec: 48000,
+        nAvgBytesPerSec: 192000, nBlockAlign: 0, wBitsPerSample: 16, cbSize: 0,
+    };
+    assert!(!mix_format_ready(&format));
+    format.nBlockAlign = 4;
+    assert!(mix_format_ready(&format));
 }
