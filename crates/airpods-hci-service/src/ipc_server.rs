@@ -1,5 +1,6 @@
 use airpods_protocol::studio::{
-    MAX2_MOTION_SERVICE, MotionRecord, motion_service_allowed, parse_rtbuddy_motion_records,
+    MAX2_MOTION_SERVICE, MotionRecord, motion_rate_hz, motion_service_allowed,
+    parse_rtbuddy_motion_records,
 };
 use airpods_protocol::{
     AAP_IPC_PIPE_NAME, ClientToService, ServiceToClient, decode_hex, encode_hex_compact,
@@ -53,6 +54,10 @@ struct StreamOwner {
     motion: u8,
 }
 
+fn motion_period_us(id: u8) -> u32 {
+    motion_rate_hz(id).map_or(0, |hz| 1_000_000 / hz)
+}
+
 fn motion_command(id: u8, enabled: bool) -> Vec<u8> {
     let mut packet = vec![
         4,
@@ -79,11 +84,7 @@ fn motion_command(id: u8, enabled: bool) -> Vec<u8> {
         5,
         1,
     ];
-    let period: u32 = match (enabled, id) {
-        (false, _) => 0,
-        (true, MAX2_MOTION_SERVICE) => 20_000,
-        (true, _) => 10_000,
-    };
+    let period = if enabled { motion_period_us(id) } else { 0 };
     packet.extend_from_slice(&period.to_le_bytes());
     packet
 }
@@ -216,8 +217,8 @@ impl Session {
             let _ = tx.send(IpcInboundCmd::PollMotion(Arc::downgrade(token)));
         }
         // Skip missed deadlines instead of sending a burst after a stalled client.
-        self.next_poll =
-            Some((due + Duration::from_millis(20)).max(now + Duration::from_millis(10)));
+        let period = Duration::from_micros(u64::from(motion_period_us(MAX2_MOTION_SERVICE)));
+        self.next_poll = Some((due + period).max(now + period / 2));
     }
 
     fn new() -> Self {
@@ -821,7 +822,9 @@ mod session_tests {
             panic!()
         };
         assert_eq!(&start[23..], &20_000u32.to_le_bytes());
-        assert_eq!(&motion_command(15, true)[23..], &10_000u32.to_le_bytes());
+        for id in 14..=16 {
+            assert_eq!(&motion_command(id, true)[23..], &10_000u32.to_le_bytes());
+        }
         let due = s.next_poll.unwrap();
         s.poll_motion(2, due, &tx);
         s.poll_motion(1, due - Duration::from_millis(1), &tx);

@@ -23,7 +23,7 @@
 
 **Ultra-lightweight 100% pure-Rust native integration for Apple AirPods on Windows 11** — built with native **Win32 + Direct2D + WASAPI + WinRT** (zero Electron, zero WebView2, zero Python, zero `explorer.exe` injection).
 
-AirPods Native brings a docked **taskbar widget left of the system tray (`^`)**, Win11 Acrylic flyout, iOS-style case popup, full bidirectional **Apple H2 AAP (`0x1001`)** control **with Secure Boot ON and no Test Mode**, and a built-in **AAC-ELD HD Microphone & 100 Hz Head Tracking Studio** into one fast native app.
+AirPods Native brings a docked **taskbar widget left of the system tray (`^`)**, Win11 Acrylic flyout, iOS-style case popup, full bidirectional **Apple H2 AAP (`0x1001`)** control **with Secure Boot ON and no Test Mode**, and a built-in **AAC-ELD HD Microphone & Head Tracking Studio** into one fast native app.
 
 ![AirPods Native for Windows — Overview, H2 Controls & Case Popup](docs/screenshot-showcase.png)
 
@@ -93,7 +93,7 @@ Preview the UI and animated case popup without AirPods connected:
   - **1-Click Safe / Game Mode:** cleanly closes the AAP L2CAP channel (BLE-only fallback) for strict kernel anti-cheats without dropping Bluetooth audio.
 - **Built-in AirPods Studio (Pure Rust, 0% Idle Battery Overhead):**
   - **AAC-ELD HD Microphone (`0x58`):** native `fdk-aac-rs` decoder keeping stereo A2DP playback alive (no muffled 16 kHz HFP!), with 95 Hz high-pass filter, adaptive noise gate, speech AGC, live VU meter, and instant Mute (via VB-CABLE).
-  - **100 Hz Head Tracking & Spatial Stereo (`0x17`):** Apple RTBuddy IMU streaming to **OpenTrack** (`UDP 127.0.0.1:4242`) or built-in head-tracked **Spatial Stereo** (ITD/ILD with live `50%–150%` stage width and Recenter).
+  - **Head Tracking & Spatial Stereo (`0x17`).** Studio requests 50 Hz on AirPods Max 2 (RTBuddy service 6) and 100 Hz on services 14–16. It sends head angles to **OpenTrack** (`UDP 127.0.0.1:4242`) or uses them for **Spatial Stereo** (ITD/ILD with live `50%–150%` stage width and Recenter).
 
 ![AirPods Studio & Settings](docs/screenshot-studio-settings.png)
 
@@ -115,7 +115,7 @@ Preview the UI and animated case popup without AirPods connected:
 | **Secure Boot ON & No Test Mode** | ✅ | ⚠️ Driver caveats | ✅ | ✅ | ❌ Test Mode |
 | **Docked Taskbar Widget (left of `^`)** | ✅ | ❌ Tray only | ❌ Tray only | ❌ Tray only | ❌ Tray only |
 | **Full H2 AAP (`0x1001` ANC / Adaptive / Stem)** | ✅ | ✅ Paid / closed | ✅ | ❌ BLE only | ✅ |
-| **Built-in AAC-ELD HD Mic + 100 Hz IMU Studio** | ✅ | ❌ | ⚠️ Mic only | ❌ | ⚠️ Mic only |
+| **Built-in AAC-ELD HD Mic + head tracking** | ✅ | ❌ | ⚠️ Mic only | ❌ | ⚠️ Mic only |
 | **100% Pure Rust + Native Direct2D (Zero Electron/Qt)** | ✅ | ❌ C#/UWP | ❌ C#/.NET | ❌ C++/Qt | ❌ C++ |
 | **1-Click Safe / Anti-Cheat Mode + 3-Strike Watchdog** | ✅ | ❌ | ⚠️ Basic | N/A | ❌ |
 | **100% Free & Open Source** | ✅ MIT | ❌ Paid parts | ✅ | ✅ | ✅ |
@@ -136,7 +136,7 @@ Preview the UI and animated case popup without AirPods connected:
 | **AirPods Pro (1st gen)** | `0x200E` | ✅ | Battery, Ear Detection, ANC / Transparency |
 | **AirPods (1st / 2nd / 3rd gen)** | `0x2002` / `0x200F` / `0x2013` | ✅ | Battery, Ear Detection, Auto-Pause, Popup |
 | **AirPods Max (USB-C / Lightning)** | `0x201F` / `0x200A` | Vector glyph | Battery, Ear Detection, ANC / Transparency |
-| **AirPods Max 2** | `0x202D` | Vector glyph | Single headset battery, ANC / Transparency, Adaptive Audio |
+| **AirPods Max 2** | `0x202D` | Vector glyph | Single headset battery, wear detection, ANC / Transparency, Adaptive Audio, 50 Hz head tracking |
 
 **AirPods Max battery.** BLE reports charge in 10% steps. The widget marks coarse readings with ≈ and keeps the reported value. Once an AAP battery sample arrives, the widget shows it in 1% steps without ≈.
 
@@ -148,7 +148,7 @@ Preview the UI and animated case popup without AirPods connected:
 - [x] Tier 0 BLE Continuity `0x07` + PnP + CoreAudio Anti-HFP + SMTC Auto-Pause + Native Taskbar Widget
 - [x] Tier 1 Secure-Boot-safe AAP L2CAP `0x1001` (`WinUSB` + `usbip-win2` Windows SCM service with 3-Strike Watchdog)
 - [x] Full Apple H2 controls (ANC, Adaptive Noise Level, Conversation Awareness, Swipe, Stem Cycle `0x1A`, Speed `0x17`, Hold `0x18`, Tone Volume `0x1F`, Case Sounds `0x31`, Rename `0x001A`, Serials `0x1D`)
-- [x] Built-in 100% Rust AirPods Studio (AAC-ELD HD Mic `fdk-aac-rs`, 100 Hz RTBuddy IMU, OpenTrack UDP `:4242`, Spatial Stereo)
+- [x] Built-in 100% Rust AirPods Studio (AAC-ELD HD Mic `fdk-aac-rs`, RTBuddy IMU at 50 or 100 Hz, OpenTrack UDP `:4242`, Spatial Stereo)
 - [x] Find My Earbud (`L`/`R`) WASAPI chime, Low-Battery Windows notifications, independent Mute-on-removal, Inno Setup installer & CI
 - [ ] Optional Custom Transparency / Ambient Noise Reduction DSP tuning (`Headphone Accommodations`)
 - [ ] Configurable custom global hotkeys in Settings
@@ -188,7 +188,7 @@ flowchart LR
   SVC <-->|"Multiplexed AAP L2CAP 0x1001<br/>Named Pipe IPC (SDDL)"| APP["airpods.exe<br/>(Win32 + Direct2D UI)"]
   APP --> UI["Taskbar Widget · Flyout · iOS Popup"]
   APP --> AUD["WASAPI · SMTC · Anti-HFP · Find My"]
-  APP --> STU["AirPods Studio<br/>(AAC-ELD Mic · RTBuddy 100 Hz · Spatial)"]
+  APP --> STU["AirPods Studio<br/>(AAC-ELD Mic · RTBuddy 50/100 Hz · Spatial)"]
 ```
 
 1. **Tier 0 (`BleOnly` — zero drivers):** Works standalone using WinRT BLE Continuity `0x07`, Windows PnP, CoreAudio, and SMTC.

@@ -8,9 +8,18 @@ pub const OPENTRACK_DEFAULT_ADDR: &str = "127.0.0.1:4242";
 pub const MAX2_MOTION_SERVICE: u8 = 6;
 pub const MAX2_MOTION_POLL: [u8; 6] = [4, 0, 4, 0, 0x56, 0];
 
+/// Nominal rate requested from each supported RTBuddy service.
+pub const fn motion_rate_hz(id: u8) -> Option<u32> {
+    match id {
+        MAX2_MOTION_SERVICE => Some(50),
+        14..=16 => Some(100),
+        _ => None,
+    }
+}
+
 /// Only a proxy that verified both the Max 2 PID and its catalog can enable service 6.
 pub const fn motion_service_allowed(id: u8, max2_motion: bool) -> bool {
-    matches!(id, 14..=16) || (max2_motion && id == MAX2_MOTION_SERVICE)
+    motion_rate_hz(id).is_some() && (id != MAX2_MOTION_SERVICE || max2_motion)
 }
 
 const DEVMOTION6_MARKER: &[u8] = b"AccessoryService\x0a\x00\x00\x09devmotion6";
@@ -149,10 +158,8 @@ pub fn parse_rtbuddy_motion_records(packet: &[u8]) -> Vec<MotionRecord> {
         let mut payload: Option<&[u8]> = None;
         for (f, v) in rec {
             match (f, v) {
-                (1, ProtoVal::Varint(n))
-                    if n == u64::from(MAX2_MOTION_SERVICE) || (14..=16).contains(&n) =>
-                {
-                    service = Some(n as u8)
+                (1, ProtoVal::Varint(n)) => {
+                    service = u8::try_from(n).ok().filter(|&id| motion_rate_hz(id).is_some());
                 }
                 (2, ProtoVal::Bytes(b)) => meta = Some(b),
                 (3, ProtoVal::Bytes(b)) => payload = Some(b),
@@ -450,6 +457,21 @@ mod tests {
         let mut out = encode_varint(field << 3);
         out.extend_from_slice(&encode_varint(val));
         out
+    }
+
+    #[test]
+    fn motion_rates_do_not_authorize_unknown_or_unverified_services() {
+        assert_eq!(motion_rate_hz(6), Some(50));
+        assert!(!motion_service_allowed(6, false));
+        assert!(motion_service_allowed(6, true));
+        for id in 14..=16 {
+            assert_eq!(motion_rate_hz(id), Some(100));
+            assert!(motion_service_allowed(id, false));
+        }
+        for id in [0, 7, 13, 17, 255] {
+            assert_eq!(motion_rate_hz(id), None);
+            assert!(!motion_service_allowed(id, true));
+        }
     }
 
     #[test]

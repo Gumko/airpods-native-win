@@ -23,7 +23,7 @@
 
 **Сверхлёгкая нативная интеграция Apple AirPods на 100% чистом Rust под Windows 11** — на базе нативного **Win32 + Direct2D + WASAPI + WinRT** (без Electron, без WebView2, без Python и без DLL-инъекций в `explorer.exe`).
 
-AirPods Native объединяет виджет прямо на **панели задач левее системного трея (`^`)**, Acrylic-флайаут Windows 11, iOS-попап открытия кейса, полное двустороннее управление **Apple H2 AAP (`0x1001`) без Test Mode и с включённым Secure Boot**, а также встроенную вкладку **Studio** (AAC-ELD HD-микрофон и отслеживание головы 100 Гц).
+AirPods Native объединяет виджет прямо на **панели задач левее системного трея (`^`)**, Acrylic-флайаут Windows 11, iOS-попап открытия кейса, полное двустороннее управление **Apple H2 AAP (`0x1001`) без Test Mode и с включённым Secure Boot**, а также встроенную вкладку **Studio** (AAC-ELD HD-микрофон и отслеживание движений головы).
 
 ![AirPods Native для Windows — Главная, вкладка H2 и попап кейса](docs/screenshot-showcase-ru.png)
 
@@ -93,7 +93,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   - **1-клик Безопасный / Игровой режим:** чисто закрывает канал AAP L2CAP (переход на пассивный BLE) для жёстких kernel-античитов без разрыва звука Bluetooth.
 - **Встроенный AirPods Studio (чистый Rust, 0% нагрузки в простое):**
   - **HD-микрофон AAC-ELD (`0x58`):** нативный декодер `fdk-aac-rs` без сброса стерео A2DP в глухой 16 кГц HFP, с фильтром 95 Гц, адаптивным шумодавом, AGC, живым уровнем сигнала и мгновенным Mute (через VB-CABLE).
-  - **Отслеживание головы 100 Гц и Spatial Stereo (`0x17`):** гироскоп Apple RTBuddy с отправкой в **OpenTrack** (`UDP 127.0.0.1:4242`) и встроенным пространственным стерео (ITD/ILD, ширина сцены `50%–150%`, сброс центра).
+  - **Отслеживание движений головы и Spatial Stereo (`0x17`).** Для AirPods Max 2 (служба RTBuddy 6) Studio запрашивает частоту 50 Гц, а для служб 14–16 — 100 Гц. Данные о положении головы передаются в **OpenTrack** (`UDP 127.0.0.1:4242`) или используются для **Spatial Stereo** (ITD/ILD, ширина сцены `50%–150%`, сброс центра).
 
 ![AirPods Studio и Настройки](docs/screenshot-studio-settings-ru.png)
 
@@ -115,7 +115,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 | **Secure Boot ON и без Test Mode** | ✅ | ⚠️ Нюансы драйвера | ✅ | ✅ | ❌ Test Mode |
 | **Виджет на панели задач левее `^`** | ✅ | ❌ Только трей | ❌ Только трей | ❌ Только трей | ❌ Только трей |
 | **Полный H2 AAP (`0x1001` ANC / Адаптив / Ножка)** | ✅ | ✅ Платно / закрыто | ✅ | ❌ Только BLE | ✅ |
-| **Встроенный AAC-ELD HD-мик + IMU 100 Гц Studio** | ✅ | ❌ | ⚠️ Только мик | ❌ | ⚠️ Только мик |
+| **Встроенный AAC-ELD HD-мик + отслеживание движений головы** | ✅ | ❌ | ⚠️ Только мик | ❌ | ⚠️ Только мик |
 | **100% чистый Rust + Direct2D (без Electron/Qt)** | ✅ | ❌ C#/UWP | ❌ C#/.NET | ❌ C++/Qt | ❌ C++ |
 | **1-клик Игровой режим + 3-Strike Watchdog** | ✅ | ❌ | ⚠️ Базовый | N/A | ❌ |
 | **100% бесплатный Open Source** | ✅ MIT | ❌ Платные модули | ✅ | ✅ | ✅ |
@@ -136,7 +136,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 | **AirPods Pro (1st gen)** | `0x200E` | ✅ | Заряд, датчик уха, ANC / Прозрачность |
 | **AirPods (1 / 2 / 3 gen)** | `0x2002` / `0x200F` / `0x2013` | ✅ | Заряд, датчик уха, автопауза, попап |
 | **AirPods Max (USB-C / Lightning)** | `0x201F` / `0x200A` | Вектор | Заряд, датчик уха, ANC / Прозрачность |
-| **AirPods Max 2** | `0x202D` | Вектор | Единый заряд наушников, ANC / Прозрачность, адаптивное аудио |
+| **AirPods Max 2** | `0x202D` | Вектор | Заряд гарнитуры, датчик ношения, ANC / Прозрачность, адаптивное аудио, отслеживание движений головы (50 Гц) |
 
 **Заряд AirPods Max.** В режиме BLE гарнитура передаёт заряд с шагом 10%. Виджет помечает приблизительное значение знаком ≈ и показывает переданный процент без округления вверх (например, ≈90%). После получения пакета заряда по AAP значение показывается с точностью до 1% без знака ≈.
 
@@ -148,7 +148,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 - [x] Tier 0 BLE Continuity `0x07` + PnP + CoreAudio Anti-HFP + SMTC автопауза + виджет панели задач
 - [x] Tier 1 AAP L2CAP `0x1001` без Test Mode (служба Windows SCM `WinUSB` + `usbip-win2` с 3-Strike Watchdog)
 - [x] Полный контроль H2 (ANC, Adaptive Noise Level, Распознавание речи, Свайп, Цикл ножки `0x1A`, Скорость `0x17`, Удержание `0x18`, Громкость звуков `0x1F`, Звуки кейса `0x31`, Переименование `0x001A`, Серийники `0x1D`)
-- [x] Встроенный AirPods Studio на чистом Rust (AAC-ELD HD-мик `fdk-aac-rs`, RTBuddy 100 Гц, OpenTrack UDP `:4242`, Spatial Stereo)
+- [x] Встроенный AirPods Studio на чистом Rust (AAC-ELD HD-мик `fdk-aac-rs`, RTBuddy 50 или 100 Гц, OpenTrack UDP `:4242`, Spatial Stereo)
 - [x] Поиск наушника (`L`/`R`), уведомления о низком заряде, независимый Mute при снятии, установщик Inno Setup и CI
 - [ ] Опциональная настройка «Своей прозрачности» (Headphone Accommodations DSP)
 - [ ] Настраиваемые глобальные горячие клавиши в Настройках
@@ -188,7 +188,7 @@ flowchart LR
   SVC <-->|"Канал AAP L2CAP 0x1001<br/>Named Pipe IPC (SDDL)"| APP["airpods.exe<br/>(Win32 + Direct2D UI)"]
   APP --> UI["Виджет · Панель · iOS Попап"]
   APP --> AUD["WASAPI · SMTC · Anti-HFP · Поиск L/R"]
-  APP --> STU["AirPods Studio<br/>(AAC-ELD Мик · RTBuddy 100 Гц · Spatial)"]
+  APP --> STU["AirPods Studio<br/>(AAC-ELD Мик · RTBuddy 50/100 Гц · Spatial)"]
 ```
 
 1. **Tier 0 (`BleOnly` — без драйверов):** работает сразу через WinRT BLE Continuity `0x07`, Windows PnP, CoreAudio и SMTC.
