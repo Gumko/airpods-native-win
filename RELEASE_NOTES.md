@@ -1,25 +1,15 @@
-# AirPods Native for Windows v0.4.17
+# AirPods Native for Windows v0.4.18
 
-### AirPods Max 2
-- Recognize Max 2 (0x202D) as one headset. Display one battery level and expose supported H2 controls.
-- Request 50 Hz head tracking on verified RTBuddy service 6. Services 14–16 retain their 100 Hz rate. Studio displays the requested rate.
-- Thanks to [@SakuzyPeng](https://github.com/SakuzyPeng) for implementing and testing Max 2 support in [PR #6](https://github.com/Gumko/airpods-native-win/pull/6).
+### Studio head tracking and IPC responsiveness
+- Retry late RTBuddy directory discovery once after 2.5 seconds on the same pipe, with a fixed 5 second deadline for all models.
+- On AirPods Pro 3 (services 14–16), reassert the requested motion rate after 1.25 seconds without a valid Q15 sample during the first 5 seconds; stop and link loss cancel recovery.
+- Wake the owning Studio Named Pipe writer immediately after a non-blocking media enqueue (`Thread::unpark`), cutting IPC wake-up jitter while keeping Max 2 service 6 on its 50 Hz timed poll schedule.
+- Thanks to [@SakuzyPeng](https://github.com/SakuzyPeng) for [PR #7](https://github.com/Gumko/airpods-native-win/pull/7).
 
-### Bluetooth and playback
-- Show the popup immediately but defer the audio connection request until the first earbud leaves a fully seated, disconnected pair.
-- Keep the auto-pause session when both earbuds go into the case and disconnect. Resume only on the same pair within the original time limit.
-- Show a pending listening mode while waiting for the first settings report. Allow up to 35 seconds on initial sync and require a fresh response after switching modes.
-- Prefer a connected, recognized headset over an offline pair. Ignore unrelated Apple peripherals and avoid mixing telemetry when Windows identifies the model late.
-- Keep case charge visible in the tray when an earbud is unavailable. Ignore unknown wear and battery records instead of triggering playback changes or announcing readiness.
-- Avoid competing connection requests when opening the case and recover from expired retries after sleep.
-- Improve headset wear detection, ignore incomplete battery reports and keep the last valid ANC and H2 settings when a response is malformed.
-- Keep case readings separate for identically named pairs when Windows provides device identifiers. Preserve live charging indications.
-- Improve hands-free endpoint detection and avoid resuming a media session when its application cannot be identified.
-
-### Studio and diagnostics
-- Clear the voice filter when toggling cleanup and prevent invalid loopback samples from silencing subsequent spatial audio.
-- Fix silence when a Studio audio buffer contains exactly the requested frames. Recover head tracking after switching earbuds during a large turn.
-- Improve Bluetooth adapter matching, codec diagnostics and service shutdown. Limit incomplete IPC messages and ignore invalid sensor readings.
+### Spatial Stereo WASAPI latency
+- On fast shared-mode endpoints (default device period <= 10 ms), target 20 ms of queued Spatial Stereo audio (capped at buffer capacity) instead of refilling the full 40 ms allocation, so head-pose changes reach the output sooner.
+- Retain the original buffer allocation and silent prefill; if the queue ever drains (`padding == 0`), automatically fall back to full buffer depth for the rest of the stream. Voice mode and slower endpoints remain unchanged.
+- Thanks to [@SakuzyPeng](https://github.com/SakuzyPeng) for [PR #8](https://github.com/Gumko/airpods-native-win/pull/8).
 
 ### Upgrade and known limitations
 - Exit the tray widget before upgrading. Full mode requires usbip-win2 and can temporarily disconnect Bluetooth devices. BLE-only mode keeps the native driver.
