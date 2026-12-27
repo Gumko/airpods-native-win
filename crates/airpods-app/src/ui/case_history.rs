@@ -9,14 +9,28 @@ pub(super) struct CaseHistory(Option<Sample>);
 #[derive(Debug, Serialize, Deserialize)]
 struct Sample {
     name: String,
+    #[serde(default)]
+    device_key: Option<u64>,
     pid: u16,
     percent: u8,
     measured: u64,
 }
 
+// This local cache may safely miss if the standard library changes its hash.
+fn device_key(snap: &AirPodsSnapshot) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    snap.container.map(|id| {
+        let mut h = DefaultHasher::new();
+        id.hash(&mut h);
+        h.finish()
+    })
+}
+
 impl Sample {
     fn matches(&self, snap: &AirPodsSnapshot) -> bool {
-        self.pid == snap.model.product_id() && self.name == snap.device_name
+        self.pid == snap.model.product_id()
+            && self.name == snap.device_name
+            && self.device_key == device_key(snap)
     }
 }
 
@@ -53,6 +67,7 @@ impl CaseHistory {
         }
         self.0 = Some(Sample {
             name: snap.device_name.clone(),
+            device_key: device_key(snap),
             pid: snap.model.product_id(),
             percent,
             measured,
@@ -156,6 +171,7 @@ mod tests {
         };
         let history = CaseHistory(Some(Sample {
             name: snap.device_name.clone(),
+            device_key: device_key(&snap),
             pid: 0x2030,
             percent: 7,
             measured: 100,
@@ -203,6 +219,7 @@ fn cached_case_never_cancels_charging() {
     };
     let history = CaseHistory(Some(Sample {
         name: snap.device_name.clone(),
+        device_key: device_key(&snap),
         pid: snap.model.product_id(),
         percent: 7,
         measured: 100,
@@ -210,4 +227,24 @@ fn cached_case_never_cancels_charging() {
     let display = history.popup_snapshot(&snap, UNIX_EPOCH + std::time::Duration::from_secs(110));
     assert!(display.case_charging);
     assert!(!display.case_level_cached);
+}
+
+#[cfg(test)]
+#[test]
+fn case_history_separates_same_named_pairs() {
+    let mut snap = AirPodsSnapshot {
+        model: airpods_protocol::AirPodsModel::AirPods5Wireless,
+        container: Some([1; 16]),
+        ..Default::default()
+    };
+    let sample = Sample {
+        name: snap.device_name.clone(),
+        device_key: device_key(&snap),
+        pid: snap.model.product_id(),
+        percent: 42,
+        measured: 1,
+    };
+    assert!(sample.matches(&snap));
+    snap.container = Some([2; 16]);
+    assert!(!sample.matches(&snap));
 }

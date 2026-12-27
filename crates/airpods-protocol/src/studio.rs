@@ -39,6 +39,13 @@ pub enum MotionRecord {
 }
 
 impl MotionRecord {
+    pub fn preferred_catalog(records: &[Self], max2_motion: bool) -> Option<u8> {
+        if max2_motion && records.contains(&Self::CatalogService(MAX2_MOTION_SERVICE)) {
+            return Some(MAX2_MOTION_SERVICE);
+        }
+        records.iter().find_map(|r| r.catalog_service(max2_motion))
+    }
+
     pub fn catalog_service(self, max2_motion: bool) -> Option<u8> {
         match self {
             Self::CatalogService(id) if motion_service_allowed(id, max2_motion) => Some(id),
@@ -673,4 +680,14 @@ fn tracker_rehomes_after_large_turn() {
         tracker.update([0, 0, -28000]);
     }
     assert!(tracker.angles[0].abs() < 1.0);
+}
+
+#[cfg(test)]
+#[test]
+fn verified_max2_prefers_its_catalog_entry() {
+    use MotionRecord::CatalogService;
+    let records = [CatalogService(14), CatalogService(6)];
+    assert_eq!(MotionRecord::preferred_catalog(&records, true), Some(6));
+    assert_eq!(MotionRecord::preferred_catalog(&records, false), Some(14));
+    assert_eq!(MotionRecord::preferred_catalog(&records[1..], false), None);
 }

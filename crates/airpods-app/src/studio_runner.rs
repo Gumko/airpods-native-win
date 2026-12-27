@@ -892,13 +892,14 @@ fn run_studio_session(
                                 }
                             }
                             if active_motion != 0 || discovery.is_some() {
-                                for rec in parse_rtbuddy_motion_records(&raw) {
-                                    if discovery.is_some()
-                                        && let Some(id) = rec.catalog_service(max2_motion)
-                                    {
-                                        known_sensor_id = id;
-                                        discovery = None;
-                                    }
+                                let records = parse_rtbuddy_motion_records(&raw);
+                                if discovery.is_some()
+                                    && let Some(id) = MotionRecord::preferred_catalog(&records, max2_motion)
+                                {
+                                    known_sensor_id = id;
+                                    discovery = None;
+                                }
+                                for rec in records {
                                     if let MotionRecord::Sample { service, xyz }
                                         | MotionRecord::CompactSample { service, xyz } = rec
                                         && active_motion != 0

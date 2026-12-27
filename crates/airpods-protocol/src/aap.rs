@@ -443,28 +443,32 @@ pub fn decode_aap_packet(raw: &[u8]) -> Option<AapEvent> {
             let id = payload[0];
             let val = payload[1];
             match id {
+                CTRL_CASE_SOUNDS | CTRL_CONVERSATION_AWARENESS | CTRL_PERSONALIZED_VOLUME
+                | CTRL_ONE_BUD_ANC | CTRL_SWIPE_VOLUME if !matches!(val, 1 | 2) => None,
                 CTRL_LISTENING_MODE => {
                     let mode = match val {
                         0x01 => ListeningMode::Off,
                         0x02 => ListeningMode::NoiseCancellation,
                         0x03 => ListeningMode::Transparency,
                         0x04 => ListeningMode::Adaptive,
-                        _ => ListeningMode::Unknown,
+                        _ => return None,
                     };
                     Some(AapEvent::ListeningMode(mode))
                 }
                 CTRL_CLICK_SPEED => ClickSpeed::from_aap_byte(val).map(AapEvent::ClickSpeed),
                 CTRL_HOLD_DURATION => HoldDuration::from_aap_byte(val).map(AapEvent::HoldDuration),
                 CTRL_LISTENING_MODE_CYCLE => {
-                    Some(AapEvent::ListeningModeCycle(val & CYCLE_ALL_MASK))
+                    let mask = val & CYCLE_ALL_MASK;
+                    (mask.count_ones() >= 2).then_some(AapEvent::ListeningModeCycle(mask))
                 }
-                CTRL_TONE_VOLUME => Some(AapEvent::ToneVolume(val.min(100))),
+                CTRL_TONE_VOLUME | CTRL_ADAPTIVE_NOISE_LEVEL if val > 100 => None,
+                CTRL_TONE_VOLUME => Some(AapEvent::ToneVolume(val)),
                 CTRL_CASE_SOUNDS => Some(AapEvent::CaseSoundsConfig(val == 0x01)),
                 CTRL_CONVERSATION_AWARENESS => {
                     Some(AapEvent::ConversationAwarenessConfig(val == 0x01))
                 }
                 CTRL_PERSONALIZED_VOLUME => Some(AapEvent::PersonalizedVolumeConfig(val == 0x01)),
-                CTRL_ADAPTIVE_NOISE_LEVEL => Some(AapEvent::AdaptiveNoiseLevel(val.min(100))),
+                CTRL_ADAPTIVE_NOISE_LEVEL => Some(AapEvent::AdaptiveNoiseLevel(val)),
                 CTRL_ONE_BUD_ANC => Some(AapEvent::OneBudAncConfig(val == 0x01)),
                 CTRL_SWIPE_VOLUME => Some(AapEvent::SwipeVolumeConfig(val == 0x01)),
                 CTRL_MIC_MODE => MicMode::from_aap_byte(val).map(AapEvent::MicMode),
@@ -504,10 +508,11 @@ pub fn decode_aap_packet(raw: &[u8]) -> Option<AapEvent> {
                 .split(|&b| b == 0)
                 .filter_map(|chunk| std::str::from_utf8(chunk).ok())
                 .map(str::trim)
-                .filter(|s| s.len() >= 2 && s.chars().all(|c| !c.is_control()))
+                .filter(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
                 .map(ToString::to_string)
-                .collect();
-            Some(AapEvent::Metadata { strings })
+                .collect::<Vec<_>>();
+            // Empty metadata must not evict the last usable frame on service replay.
+            (!strings.is_empty()).then_some(AapEvent::Metadata { strings })
         }
         _ => Some(AapEvent::Unknown {
             opcode,
@@ -677,4 +682,53 @@ mod tests {
 fn unknown_speech_event_does_not_restore_volume() {
     let unknown = [4, 0, 4, 0, 0x4B, 0, 2, 0, 1, 0xFF];
     assert!(decode_aap_packet(&unknown).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_mode_cannot_replace_known_anc() {
+    let invalid = encode_control_command(CTRL_LISTENING_MODE, 0xff, 0, 0, 0);
+    assert!(decode_aap_packet(&invalid).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_boolean_does_not_disable_h2() {
+    for id in [CTRL_CASE_SOUNDS, CTRL_CONVERSATION_AWARENESS, CTRL_PERSONALIZED_VOLUME,
+               CTRL_ONE_BUD_ANC, CTRL_SWIPE_VOLUME] {
+        assert!(decode_aap_packet(&encode_control_command(id, 255, 0, 0, 0)).is_none());
+        assert!(decode_aap_packet(&encode_control_command(id, 2, 0, 0, 0)).is_some());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_percent_is_not_full_scale() {
+    for id in [CTRL_ADAPTIVE_NOISE_LEVEL, CTRL_TONE_VOLUME] {
+        assert!(decode_aap_packet(&encode_control_command(id, 255, 0, 0, 0)).is_none());
+        assert!(decode_aap_packet(&encode_control_command(id, 100, 0, 0, 0)).is_some());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_keeps_single_letter_name() {
+    let raw = b"\x04\0\x04\0\x1d\0X\0A3439\0";
+    let Some(AapEvent::Metadata { strings }) = decode_aap_packet(raw) else { panic!() };
+    assert_eq!(strings, ["X", "A3439"]);
+}
+
+#[cfg(test)]
+#[test]
+fn empty_metadata_cannot_evict_cached_frame() {
+    assert!(decode_aap_packet(&[4, 0, 4, 0, 0x1d, 0, 0, 255, 0]).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn cycle_requires_two_known_modes() {
+    for mask in [0, 1, 2, 4, 8, 0x81] {
+        let raw = encode_control_command(CTRL_LISTENING_MODE_CYCLE, mask, 0, 0, 0);
+        assert!(decode_aap_packet(&raw).is_none());
+    }
 }

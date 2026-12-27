@@ -262,7 +262,9 @@ fn ipc_client_loop(
                 if !ok || got == 0 {
                     break;
                 }
-                read_buf.extend_from_slice(&chunk[..got as usize]);
+                if !append_chunk(&mut read_buf, &chunk[..got as usize]) {
+                    break;
+                }
 
                 while let Some(pos) = read_buf.iter().position(|&b| b == b'\n') {
                     let line_bytes: Vec<u8> = read_buf.drain(..=pos).collect();
@@ -374,4 +376,31 @@ fn ipc_client_loop(
         log("AAP IPC: disconnected from airpods-hci-service (fallback to Tier 0 BLE)".to_string());
         thread::sleep(Duration::from_millis(1000));
     }
+}
+
+fn append_chunk(buf: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    // A full 16-bit AAP payload is hex encoded in JSON. Bound each line,
+    // allowing a read to contain the end of one frame and the next frame.
+    const MAX_LINE: usize = 256 * 1024;
+    let mut pending = buf.len();
+    for &byte in chunk {
+        if byte == b'\n' {
+            pending = 0;
+        } else if pending >= MAX_LINE {
+            return false;
+        } else {
+            pending += 1;
+        }
+    }
+    buf.extend_from_slice(chunk);
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_pipe_line_allows_coalesced_frames() {
+    let mut buf = vec![b'x'; 256 * 1024];
+    assert!(!append_chunk(&mut buf, b"x"));
+    assert_eq!(buf.len(), 256 * 1024);
+    assert!(append_chunk(&mut buf, b"\n{}\n"));
 }

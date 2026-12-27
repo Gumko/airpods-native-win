@@ -1290,7 +1290,7 @@ impl TelemetryFusion {
                         s.len() >= 5
                             && *s != "1.0.0"
                             && s.chars().filter(|&c| c == '.').count() >= 2
-                            && s.chars().all(|c| c.is_ascii_digit() || c == '.')
+                            && s.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
                     })
                     .or_else(|| {
                         strings.iter().find(|s| {
@@ -2391,4 +2391,14 @@ fn max_battery_does_not_invent_removal() {
     let battery = crate::aap::decode_aap_packet(&[4, 0, 4, 0, 4, 0, 1, 1, 1, 85, 2, 1]).unwrap();
     f.ingest_aap_event(&battery, now);
     assert_eq!(f.snapshot(now).left.ear_state, EarState::Unknown);
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_numeric_firmware_does_not_hide_build() {
+    let mut f = TelemetryFusion::new(FusionConfig::default());
+    f.ingest_aap_event(&AapEvent::Metadata {
+        strings: vec!["Pods".into(), "1..23".into(), "7B21".into()],
+    }, Instant::now());
+    assert_eq!(f.snapshot.firmware_version.as_deref(), Some("7B21"));
 }
