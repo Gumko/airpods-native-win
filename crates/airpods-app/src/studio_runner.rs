@@ -836,7 +836,7 @@ fn run_studio_session(
                         } if !aap_connected || safe_mode => {
                             return Err("Связь AAP потеряна".to_string());
                         }
-                        ServiceToClient::AapFrame { hex } => {
+                        ServiceToClient::AapFrame { hex, max2_motion } => {
                             let Some(raw) = decode_hex(&hex) else {
                                 continue;
                             };
@@ -857,9 +857,7 @@ fn run_studio_session(
                             if active_motion != 0 || discovery.is_some() {
                                 for rec in parse_rtbuddy_motion_records(&raw) {
                                     if discovery.is_some()
-                                        && let MotionRecord::CatalogService(id) = rec
-                                        && id != 0
-                                        && id != 255
+                                        && let Some(id) = rec.catalog_service(max2_motion)
                                     {
                                         known_sensor_id = id;
                                         discovery = None;

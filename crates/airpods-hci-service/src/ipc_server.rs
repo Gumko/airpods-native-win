@@ -1,5 +1,6 @@
 use airpods_protocol::studio::{
-    MAX2_MOTION_POLL, MAX2_MOTION_SERVICE, MotionRecord, parse_rtbuddy_motion_records,
+    MAX2_MOTION_POLL, MAX2_MOTION_SERVICE, MotionRecord, motion_service_allowed,
+    parse_rtbuddy_motion_records,
 };
 use airpods_protocol::{
     AAP_IPC_PIPE_NAME, ClientToService, ServiceToClient, decode_hex, encode_hex_compact,
@@ -99,6 +100,10 @@ struct Session {
 }
 
 impl Session {
+    fn max2_motion(&self) -> bool {
+        self.max2 && self.max2_catalogued
+    }
+
     fn stream(
         &mut self,
         client: usize,
@@ -108,8 +113,7 @@ impl Session {
         motion: u8,
     ) {
         if Self::active_handle(&self.status).is_none()
-            || !(matches!(motion, 0 | 14..=16 | 255)
-                || (motion == MAX2_MOTION_SERVICE && self.max2 && self.max2_catalogued))
+            || !(matches!(motion, 0 | 255) || motion_service_allowed(motion, self.max2_motion()))
             || self.studio.as_ref().is_some_and(|s| s.client != client)
         {
             return;
@@ -121,7 +125,7 @@ impl Session {
             .studio
             .as_ref()
             .map_or((false, 0), |s| (s.mic, s.motion));
-        if old_motion != motion && matches!(old_motion, MAX2_MOTION_SERVICE | 14..=16) {
+        if old_motion != motion && !matches!(old_motion, 0 | 255) {
             send(motion_command(old_motion, false));
         }
         if old_motion != motion {
@@ -149,6 +153,21 @@ impl Session {
             mic,
             motion,
         });
+    }
+
+    fn forward_private(&mut self, raw: &[u8]) {
+        if raw[4] == 0x17 {
+            self.observe_motion(raw, Instant::now());
+        }
+        if let Some(owner) = &self.studio
+            && ((raw[4] == 0x58 && owner.mic) || (raw[4] == 0x17 && owner.motion != 0))
+        {
+            let max2_motion = raw[4] == 0x17 && owner.motion == 255 && self.max2_motion();
+            let _ = owner.frames.try_send(ServiceToClient::AapFrame {
+                hex: encode_hex_compact(raw),
+                max2_motion,
+            });
+        }
     }
 
     fn observe_motion(&mut self, raw: &[u8], now: Instant) {
@@ -315,21 +334,15 @@ impl IpcServer {
     }
 
     pub fn broadcast_aap_frame(&self, raw: &[u8]) {
-        let msg = ServiceToClient::AapFrame {
-            hex: encode_hex_compact(raw),
-        };
         if let Ok(mut session) = self.last_status.lock() {
             if private_frame(raw) {
-                if raw[4] == 0x17 {
-                    session.observe_motion(raw, Instant::now());
-                }
-                if let Some(owner) = &session.studio
-                    && ((raw[4] == 0x58 && owner.mic) || (raw[4] == 0x17 && owner.motion != 0))
-                {
-                    let _ = owner.frames.try_send(msg);
-                }
+                session.forward_private(raw);
                 return;
             }
+            let msg = ServiceToClient::AapFrame {
+                hex: encode_hex_compact(raw),
+                max2_motion: false,
+            };
             session.remember(raw, &msg);
             self.broadcast(msg);
         }
@@ -707,7 +720,11 @@ fn serve_pipe_client_with_timeout(
                                 if (is_cacheable_ctrl || is_rename)
                                     && let Ok(mut state) = session.lock()
                                 {
-                                    state.remember(&raw, &ServiceToClient::AapFrame { hex });
+                                    let msg = ServiceToClient::AapFrame {
+                                        hex,
+                                        max2_motion: false,
+                                    };
+                                    state.remember(&raw, &msg);
                                 }
                                 let _ = cmd_tx.send(IpcInboundCmd::SendAap(raw));
                             }
@@ -754,7 +771,7 @@ mod session_tests {
         }
         s.update(status);
         let (tx, rx) = mpsc::channel();
-        let (frames, _reader) = mpsc::sync_channel(1);
+        let (frames, reader) = mpsc::sync_channel(1);
         s.stream(1, &frames, &tx, false, 6);
         assert!(rx.try_recv().is_err());
         s.max2 = true;
@@ -771,7 +788,20 @@ mod session_tests {
         let marker = b"AccessoryService\x0a\x00\x00\x09devmotion6";
         let mut record = vec![8, 6, 18, marker.len() as u8];
         record.extend(marker);
-        s.observe_motion(&wrap(42, &record), Instant::now());
+        let catalog = wrap(42, &record);
+        s.max2 = false;
+        s.forward_private(&catalog);
+        assert!(matches!(
+            reader.try_recv().unwrap(),
+            ServiceToClient::AapFrame { max2_motion: false, .. }
+        ));
+        assert!(!s.max2_catalogued);
+        s.max2 = true;
+        s.forward_private(&catalog);
+        assert!(matches!(
+            reader.try_recv().unwrap(),
+            ServiceToClient::AapFrame { max2_motion: true, .. }
+        ));
         s.stream(1, &frames, &tx, false, 6);
         let IpcInboundCmd::SendAap(start) = rx.try_recv().unwrap() else {
             panic!()
@@ -864,6 +894,7 @@ mod session_tests {
         session.update(status.clone());
         let frame = |raw: &[u8]| ServiceToClient::AapFrame {
             hex: encode_hex_compact(raw),
+            max2_motion: false,
         };
         let latest = [4, 0, 4, 0, 9, 0, 13, 2, 0, 0, 0];
         let h2 = [4, 0, 4, 0, 9, 0, 37, 1, 0, 0, 0];
@@ -985,6 +1016,7 @@ mod session_tests {
         for _ in 0..8 {
             let _ = srv_tx.send(ServiceToClient::AapFrame {
                 hex: payload.clone(),
+                max2_motion: false,
             });
         }
 

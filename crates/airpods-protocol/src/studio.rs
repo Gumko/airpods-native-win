@@ -8,6 +8,11 @@ pub const OPENTRACK_DEFAULT_ADDR: &str = "127.0.0.1:4242";
 pub const MAX2_MOTION_SERVICE: u8 = 6;
 pub const MAX2_MOTION_POLL: [u8; 6] = [4, 0, 4, 0, 0x56, 0];
 
+/// Only a proxy that verified both the Max 2 PID and its catalog can enable service 6.
+pub const fn motion_service_allowed(id: u8, max2_motion: bool) -> bool {
+    matches!(id, 14..=16) || (max2_motion && id == MAX2_MOTION_SERVICE)
+}
+
 const DEVMOTION6_MARKER: &[u8] = b"AccessoryService\x0a\x00\x00\x09devmotion6";
 const MAX_STEP_DEG: f64 = 65.0;
 const SWAP_CONFIRM_FRAMES: u32 = 5;
@@ -22,6 +27,15 @@ pub enum MotionRecord {
         service: u8,
         xyz: [i16; 3],
     },
+}
+
+impl MotionRecord {
+    pub fn catalog_service(self, max2_motion: bool) -> Option<u8> {
+        match self {
+            Self::CatalogService(id) if motion_service_allowed(id, max2_motion) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 enum ProtoVal<'a> {
@@ -436,6 +450,26 @@ mod tests {
         let mut out = encode_varint(field << 3);
         out.extend_from_slice(&encode_varint(val));
         out
+    }
+
+    #[test]
+    fn discovery_skips_unapproved_max2_service_in_a_mixed_catalog() {
+        let mut body = Vec::new();
+        for id in [6, 15] {
+            let mut catalog = pb_field_varint(1, id);
+            catalog.extend(pb_field_bytes(2, DEVMOTION6_MARKER));
+            body.extend(pb_field_bytes(5, &catalog));
+        }
+        let mut packet = AAP_RTBUDDY_PREFIX.to_vec();
+        packet.extend((body.len() as u16).to_le_bytes());
+        packet.extend(body);
+        let select = |approved| {
+            parse_rtbuddy_motion_records(&packet)
+                .into_iter()
+                .find_map(|rec| rec.catalog_service(approved))
+        };
+        assert_eq!(select(false), Some(15));
+        assert_eq!(select(true), Some(6));
     }
 
     #[test]
