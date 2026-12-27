@@ -1,6 +1,5 @@
 use airpods_protocol::studio::{
-    MAX2_MOTION_POLL, MAX2_MOTION_SERVICE, MotionRecord, motion_service_allowed,
-    parse_rtbuddy_motion_records,
+    MAX2_MOTION_SERVICE, MotionRecord, motion_service_allowed, parse_rtbuddy_motion_records,
 };
 use airpods_protocol::{
     AAP_IPC_PIPE_NAME, ClientToService, ServiceToClient, decode_hex, encode_hex_compact,
@@ -8,7 +7,7 @@ use airpods_protocol::{
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
@@ -39,6 +38,7 @@ const PIPE_IO_TIMEOUT_MS: u32 = 1500;
 #[derive(Debug, Clone)]
 pub enum IpcInboundCmd {
     SendAap(Vec<u8>),
+    PollMotion(Weak<()>),
     SetSafeMode(bool),
 }
 
@@ -94,6 +94,8 @@ struct Session {
     max2: bool,
     max2_catalogued: bool,
     next_poll: Option<Instant>,
+    // Dropping the sole strong reference cancels a request anywhere before Bulk OUT.
+    poll_token: Option<Arc<()>>,
     studio: Option<StreamOwner>,
     status: ServiceToClient,
     settings: std::collections::BTreeMap<u8, ServiceToClient>,
@@ -125,10 +127,11 @@ impl Session {
             .studio
             .as_ref()
             .map_or((false, 0), |s| (s.mic, s.motion));
-        if old_motion != motion && !matches!(old_motion, 0 | 255) {
-            send(motion_command(old_motion, false));
-        }
         if old_motion != motion {
+            self.poll_token = None;
+            if !matches!(old_motion, 0 | 255) {
+                send(motion_command(old_motion, false));
+            }
             self.next_poll = (motion == MAX2_MOTION_SERVICE)
                 .then(|| Instant::now() + Duration::from_millis(200));
         }
@@ -188,6 +191,7 @@ impl Session {
                     service: MAX2_MOTION_SERVICE,
                     ..
                 } if self.next_poll.is_some() => {
+                    self.poll_token = None;
                     self.next_poll = Some(now + Duration::from_millis(160));
                 }
                 _ => {}
@@ -205,7 +209,12 @@ impl Session {
         {
             return;
         }
-        let _ = tx.send(IpcInboundCmd::SendAap(MAX2_MOTION_POLL.to_vec()));
+        // Only this session (under the lock) creates weak references. The request
+        // owns one until the dispatcher and USB worker have finished with it.
+        let token = self.poll_token.get_or_insert_with(Arc::default);
+        if Arc::weak_count(token) == 0 {
+            let _ = tx.send(IpcInboundCmd::PollMotion(Arc::downgrade(token)));
+        }
         // Skip missed deadlines instead of sending a burst after a stalled client.
         self.next_poll =
             Some((due + Duration::from_millis(20)).max(now + Duration::from_millis(10)));
@@ -230,6 +239,7 @@ impl Session {
             max2: false,
             max2_catalogued: false,
             next_poll: None,
+            poll_token: None,
             studio: None,
             status,
             settings: Default::default(),
@@ -254,6 +264,7 @@ impl Session {
             self.studio = None;
             self.max2_catalogued = false;
             self.next_poll = None;
+            self.poll_token = None;
         }
         self.status = status;
     }
@@ -813,11 +824,10 @@ mod session_tests {
         s.poll_motion(1, due - Duration::from_millis(1), &tx);
         assert!(rx.try_recv().is_err());
         s.poll_motion(1, due, &tx);
-        let IpcInboundCmd::SendAap(poll) = rx.try_recv().unwrap() else {
+        let IpcInboundCmd::PollMotion(poll) = rx.try_recv().unwrap() else {
             panic!()
         };
-        assert_eq!(poll, [4, 0, 4, 0, 0x56, 0]);
-        assert!(private_frame(&poll));
+        assert!(private_frame(&airpods_protocol::studio::MAX2_MOTION_POLL));
         let mut compact = [0; 60];
         compact[0] = 6;
         compact[2] = 1;
@@ -830,7 +840,9 @@ mod session_tests {
         invalid[24..26].copy_from_slice(&42i16.to_le_bytes());
         s.observe_motion(&wrap(58, &invalid), due);
         assert_eq!(s.next_poll, Some(due + Duration::from_millis(20)));
+        assert!(poll.upgrade().is_some());
         s.observe_motion(&wrap(58, &regular), due);
+        assert!(poll.upgrade().is_none());
         assert_eq!(s.next_poll, Some(due + Duration::from_millis(160)));
         s.poll_motion(1, due + Duration::from_millis(20), &tx);
         assert!(rx.try_recv().is_err());
@@ -844,6 +856,44 @@ mod session_tests {
         assert!(s.next_poll.is_some());
         s.update(Session::new().status);
         assert!(s.studio.is_none() && !s.max2_catalogued && s.next_poll.is_none());
+    }
+
+    #[test]
+    fn blocked_polls_coalesce_and_cannot_survive_a_stop_or_reconnect() {
+        let mut s = Session::new();
+        if let ServiceToClient::Status { aap_connected, acl_handle, .. } = &mut s.status {
+            *aap_connected = true;
+            *acl_handle = Some(42);
+        }
+        s.max2 = true;
+        s.max2_catalogued = true;
+        let (tx, rx) = mpsc::channel();
+        let (frames, _reader) = mpsc::sync_channel(1);
+        let take_poll = || {
+            let IpcInboundCmd::PollMotion(request) = rx.try_recv().unwrap() else {
+                panic!("expected poll")
+            };
+            request
+        };
+        s.stream(1, &frames, &tx, false, 6);
+        assert_eq!(rx.try_iter().count(), 1);
+        let due = s.next_poll.unwrap();
+        for tick in 0..50 {
+            s.poll_motion(1, due + Duration::from_millis(tick * 20), &tx);
+        }
+        let pending = take_poll();
+        assert!(rx.try_recv().is_err());
+        s.stream(1, &frames, &tx, false, 0);
+        assert!(pending.upgrade().is_none());
+        s.stream(1, &frames, &tx, false, 6);
+        assert_eq!(rx.try_iter().count(), 2);
+        assert!(pending.upgrade().is_none());
+        s.poll_motion(1, s.next_poll.unwrap(), &tx);
+        drop(take_poll()); // USB worker consumed it. The next period can request another.
+        s.poll_motion(1, s.next_poll.unwrap(), &tx);
+        let pending = take_poll();
+        s.update(Session::new().status);
+        assert!(pending.upgrade().is_none());
     }
 
     #[test]
