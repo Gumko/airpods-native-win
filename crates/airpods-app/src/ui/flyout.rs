@@ -412,6 +412,16 @@ impl AppHost {
             self.ui.case_history.observe(&snap);
         }
         update_last_both_in_case(&mut self.last_both_in_case_at, &snap, Instant::now());
+        // OutOfEar precedes InEar and does not itself emit WearStateChanged.
+        if snap.ble_lid_closed_confirmed {
+            self.recovery.case_closed();
+        } else if (matches!(snap.left.ear_state, EarState::OutOfEar | EarState::InEar)
+            || matches!(snap.right.ear_state, EarState::OutOfEar | EarState::InEar))
+            && self.recovery.bud_removed(Instant::now())
+        {
+            crate::log_line("First bud out of case, checking playback");
+            self.sync_audio();
+        }
         if snap.ble_lid_closed_confirmed && !self.was_lid_closed {
             self.case_popup_shown = false;
             crate::log_line(&format!(
@@ -779,6 +789,7 @@ impl AppHost {
                     self.sync_audio();
                 }
                 AirPodsEvent::CaseLidClosed => {
+                    self.recovery.case_closed();
                     self.case_popup_shown = false;
                     self.popup.dismiss_fast();
                     self.popup.reset_cooldown();
@@ -791,8 +802,15 @@ impl AppHost {
                     }
                     self.case_popup_shown = false;
                     self.popup.reset_cooldown();
-                    crate::log_line("Case open, checking playback");
-                    self.recovery.wake(Instant::now(), true);
+                    let defer = !snap.classic_connected
+                        && snap.left.ear_state == EarState::InCase
+                        && snap.right.ear_state == EarState::InCase;
+                    crate::log_line(if defer {
+                        "Case open, waiting for first bud removal before audio connect"
+                    } else {
+                        "Case open, checking playback"
+                    });
+                    self.recovery.case_opened(Instant::now(), defer);
                     self.show_animated_popup(&snap, PopupReason::CaseOpened);
                     self.sync_audio();
                 }

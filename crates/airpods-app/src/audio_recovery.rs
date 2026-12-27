@@ -28,6 +28,7 @@ impl Attempts {
 
 #[derive(Default)]
 pub struct AudioRecovery {
+    awaiting_removal: bool,
     attempts: Option<Attempts>,
     last_request: Option<Instant>,
     last_incoming_acl_at: Option<Instant>,
@@ -43,6 +44,27 @@ pub struct AudioRecovery {
 }
 
 impl AudioRecovery {
+    /// Opening a full case is enough for the BLE popup. Paging both seated
+    /// buds can route audio to the bud that disconnects on primary handover.
+    pub fn case_opened(&mut self, now: Instant, both_seated: bool) {
+        self.awaiting_removal = both_seated;
+        if !both_seated {
+            self.wake(now, true);
+        }
+    }
+
+    pub fn case_closed(&mut self) {
+        self.awaiting_removal = false;
+    }
+
+    pub fn bud_removed(&mut self, now: Instant) -> bool {
+        if !std::mem::take(&mut self.awaiting_removal) {
+            return false;
+        }
+        self.wake(now, true);
+        true
+    }
+
     pub fn ready(&self) -> bool {
         self.ready
     }
@@ -83,6 +105,7 @@ impl AudioRecovery {
     /// Only a new physical gesture or an explicit Connect overrides Disconnect.
     pub fn wake(&mut self, now: Instant, gesture: bool) {
         if gesture {
+            self.awaiting_removal = false;
             self.manual_disconnect = false;
         }
         if self.manual_disconnect || self.waiting_for_unplug || self.ready {
@@ -108,6 +131,7 @@ impl AudioRecovery {
     }
 
     pub fn manual(&mut self, now: Instant, connect: bool) {
+        self.awaiting_removal = false;
         self.manual_disconnect = !connect;
         self.waiting_for_unplug = false;
         self.last_incoming_acl_at = None;
@@ -258,6 +282,41 @@ mod tests {
             panic!("expected probe")
         };
         generation
+    }
+
+    #[test]
+    fn full_case_waits_for_removal_without_spending_a_connect_attempt() {
+        let t = Instant::now();
+        let mut r = AudioRecovery::default();
+        r.case_opened(t, true);
+        for i in 0..=4 {
+            assert_eq!(r.next(t + sec(i), false), None);
+        }
+        assert!(r.bud_removed(t + sec(4)));
+        assert_eq!(r.next(t + sec(4), false), Some(Action::Connect));
+        assert!(!r.bud_removed(t + sec(5)));
+        assert_eq!(r.next(t + sec(5), true), None);
+    }
+
+    #[test]
+    fn case_wait_respects_close_manual_disconnect_and_incoming_acl() {
+        let t = Instant::now();
+        let mut r = AudioRecovery::default();
+        r.case_opened(t, true);
+        r.case_closed();
+        assert!(!r.bud_removed(t));
+        r.case_opened(t, true);
+        r.manual(t, false);
+        assert!(!r.bud_removed(t));
+        assert_eq!(r.next(t, false), None);
+        r.case_opened(t, false);
+        assert_eq!(r.next(t, false), Some(Action::Connect));
+        let mut r = AudioRecovery::default();
+        r.case_opened(t, true);
+        r.on_incoming_acl(t);
+        assert!(r.bud_removed(t));
+        assert_eq!(r.next(t, false), None);
+        assert_eq!(r.next(t + sec(2), false), Some(Action::Connect));
     }
 
     #[test]
