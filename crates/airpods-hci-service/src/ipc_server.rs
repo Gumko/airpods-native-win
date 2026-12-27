@@ -50,6 +50,7 @@ fn private_frame(raw: &[u8]) -> bool {
 struct StreamOwner {
     client: usize,
     frames: mpsc::SyncSender<ServiceToClient>,
+    writer: Option<thread::Thread>,
     mic: bool,
     motion: u8,
     startup: Option<MotionStartup>,
@@ -173,6 +174,8 @@ impl Session {
         self.studio = (mic || motion != 0).then(|| StreamOwner {
             client,
             frames: frames.clone(),
+            // Max 2 needs the regular timer to generate its own motion polls.
+            writer: (motion != MAX2_MOTION_SERVICE).then(thread::current),
             mic,
             motion,
             startup,
@@ -187,10 +190,17 @@ impl Session {
             && ((raw[4] == 0x58 && owner.mic) || (raw[4] == 0x17 && owner.motion != 0))
         {
             let max2_motion = raw[4] == 0x17 && owner.motion == 255 && self.max2_motion();
-            let _ = owner.frames.try_send(ServiceToClient::AapFrame {
+            let frame = ServiceToClient::AapFrame {
                 hex: encode_hex_compact(raw),
                 max2_motion,
-            });
+            };
+            if owner.frames.try_send(frame).is_ok()
+                && let Some(writer) = &owner.writer
+            {
+                // Wake only this pipe's writer. The USB reader must never wait
+                // for a slow consumer or write to a pipe itself.
+                writer.unpark();
+            }
         }
     }
 
@@ -720,8 +730,13 @@ fn serve_pipe_client_with_timeout(
             break;
         }
 
+        let mut wait_for_media = false;
         if studio_allowed && let Ok(mut state) = session.lock() {
             state.poll_motion(client, Instant::now(), &cmd_tx);
+            wait_for_media = state
+                .studio
+                .as_ref()
+                .is_some_and(|s| s.client == client && s.writer.is_some());
         }
         // 2. Peek and read inbound commands from UI client
         let mut avail = 0u32;
@@ -785,7 +800,12 @@ fn serve_pipe_client_with_timeout(
                     }
                 }
             }
+        } else if wait_for_media {
+            // An unpark between draining the channel and parking is retained.
+            // The timeout still services commands when no samples arrive.
+            thread::park_timeout(Duration::from_millis(8));
         } else {
+            // Preserve the high-resolution sleep for the 50 Hz poll schedule.
             thread::sleep(Duration::from_millis(8));
         }
     }
@@ -818,7 +838,9 @@ mod session_tests {
         assert!(s.studio.as_ref().unwrap().startup.is_none());
         s.stream(1, &frames, &tx, false, 16);
         assert_eq!(rx.try_iter().count(), 3);
-        let startup = s.studio.as_ref().unwrap().startup.unwrap();
+        let owner = s.studio.as_ref().unwrap();
+        assert_eq!(owner.writer.as_ref().unwrap().id(), thread::current().id());
+        let startup = owner.startup.unwrap();
         let due = startup.retry_at;
         let report = |id, x: i16| {
             let mut raw = airpods_protocol::studio::AAP_RTBUDDY_PREFIX.to_vec();
@@ -923,6 +945,7 @@ mod session_tests {
             ServiceToClient::AapFrame { max2_motion: true, .. }
         ));
         s.stream(1, &frames, &tx, false, 6);
+        assert!(s.studio.as_ref().unwrap().writer.is_none());
         let IpcInboundCmd::SendAap(start) = rx.try_recv().unwrap() else {
             panic!()
         };
