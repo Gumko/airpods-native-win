@@ -461,15 +461,28 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                 "Attaching usbip-win2 virtual adapter -> 127.0.0.1:{}",
                 usbip_server::USBIP_PORT
             );
-            let out = watchdog::bounded_output(Command::new(&usbip_attach)
-                .args([
-                    "attach",
-                    "--once",
-                    "-r",
-                    "127.0.0.1",
-                    "-b",
-                    usbip_server::USBIP_BUSID,
-                ]), Duration::from_secs(12));
+            let mut args = vec!["attach", "--once"];
+            // usbip-win2 0.9.8.x zero-copy receive can complete an IN transfer while its
+            // buffer pages are still locked. If the upper driver frees that buffer, Windows
+            // bugchecks with PFN_LIST_CORRUPT (0x4E / 0x9A). Low-latency receive copies the
+            // payload instead, avoiding the locked-buffer lifetime bug.
+            // Root cause reported/analyzed by fcs61 in vadimgrn/usbip-win2#209:
+            // https://github.com/vadimgrn/usbip-win2/issues/209
+            // Same workaround as FPNDev/wpods commit ab64181:
+            // https://github.com/FPNDev/wpods/commit/ab64181d00b1f4766d73139fcc55bd262b576a33
+            if usbip_supports_low_latency(&usbip_attach) {
+                args.extend(["--receive-mode", "low-latency"]);
+            }
+            args.extend([
+                "-r",
+                "127.0.0.1",
+                "-b",
+                usbip_server::USBIP_BUSID,
+            ]);
+            let out = watchdog::bounded_output(
+                Command::new(&usbip_attach).args(&args),
+                Duration::from_secs(12),
+            );
             match out {
                 Ok(o) if o.status.success() => {
                     println!("usbip attach succeeded. Waiting for Bluetooth command completion.");
@@ -702,9 +715,41 @@ fn main() {
     }
 }
 
+fn parse_usbip_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let version = raw
+        .split_whitespace()
+        .find(|token| token.starts_with(|c: char| c.is_ascii_digit()))?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split(['-', '+']).next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn usbip_supports_low_latency(exe: &std::path::Path) -> bool {
+    let Ok(out) = watchdog::bounded_output(
+        Command::new(exe).arg("--version"),
+        Duration::from_secs(2),
+    ) else {
+        return false;
+    };
+    out.status.success()
+        && parse_usbip_version(&String::from_utf8_lossy(&out.stdout))
+            .is_some_and(|version| version >= (0, 9, 8))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usbip_low_latency_mode_requires_0_9_8() {
+        assert!(parse_usbip_version("0.9.8.1\n").is_some_and(|v| v >= (0, 9, 8)));
+        assert!(parse_usbip_version("0.9.8").is_some_and(|v| v >= (0, 9, 8)));
+        assert!(parse_usbip_version("1.0.0").is_some_and(|v| v >= (0, 9, 8)));
+        assert!(parse_usbip_version("0.9.7.9").is_some_and(|v| v < (0, 9, 8)));
+        assert_eq!(parse_usbip_version("not a version"), None);
+    }
 
     #[test]
     fn healthy_s0ix_detach_resets_failure_counter_without_tripping_rollback() {
