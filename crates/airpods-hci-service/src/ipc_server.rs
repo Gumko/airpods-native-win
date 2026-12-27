@@ -473,7 +473,7 @@ fn create_secure_pipe_instance_named(name: &str, buf_size: u32) -> Option<HANDLE
     }
 }
 
-fn is_active_console_client(pipe: HANDLE) -> bool {
+fn client_in_session(pipe: HANDLE, active_session: u32) -> bool {
     unsafe {
         let mut pid = 0u32;
         if GetNamedPipeClientProcessId(pipe, &mut pid).is_err() || pid == 0 {
@@ -483,7 +483,6 @@ fn is_active_console_client(pipe: HANDLE) -> bool {
         if ProcessIdToSessionId(pid, &mut client_session).is_err() {
             return false;
         }
-        let active_session = WTSGetActiveConsoleSessionId();
         active_session != u32::MAX && client_session == active_session
     }
 }
@@ -642,7 +641,10 @@ fn serve_pipe_client(
     running: Arc<AtomicBool>,
     session: Arc<Mutex<Session>>,
 ) {
-    serve_pipe_client_with_timeout(pipe, rx, cmd_tx, running, session, PIPE_IO_TIMEOUT_MS);
+    let active_session = unsafe { WTSGetActiveConsoleSessionId() };
+    serve_pipe_client_with_timeout(
+        pipe, rx, cmd_tx, running, session, active_session, PIPE_IO_TIMEOUT_MS,
+    );
 }
 
 fn serve_pipe_client_with_timeout(
@@ -651,6 +653,7 @@ fn serve_pipe_client_with_timeout(
     cmd_tx: Sender<IpcInboundCmd>,
     running: Arc<AtomicBool>,
     session: Arc<Mutex<Session>>,
+    active_session: u32,
     io_timeout_ms: u32,
 ) {
     let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
@@ -660,7 +663,7 @@ fn serve_pipe_client_with_timeout(
         }
         return;
     };
-    let studio_allowed = is_active_console_client(pipe);
+    let studio_allowed = client_in_session(pipe, active_session);
     let (frames, media) = mpsc::sync_channel(24);
     let client = pipe.0 as usize;
     let mut read_buf = Vec::<u8>::with_capacity(2048);
@@ -1026,7 +1029,12 @@ mod session_tests {
         let server_thread = thread::spawn(move || {
             let p = HANDLE(pipe_raw as *mut c_void);
             assert!(connect_pipe_overlapped(p, &run_srv));
-            serve_pipe_client_with_timeout(p, srv_rx, cmd_tx, run_srv, sess_srv, 200);
+            // Both ends live in this test process, even on a headless CI/SSH worker.
+            let mut test_session = 0;
+            unsafe { ProcessIdToSessionId(std::process::id(), &mut test_session) }.unwrap();
+            assert!(!client_in_session(p, u32::MAX));
+            assert!(!client_in_session(p, test_session ^ 1));
+            serve_pipe_client_with_timeout(p, srv_rx, cmd_tx, run_srv, sess_srv, test_session, 200);
         });
 
         // Connect client, claim Studio {mic:true, motion:15}, then intentionally NEVER read.
