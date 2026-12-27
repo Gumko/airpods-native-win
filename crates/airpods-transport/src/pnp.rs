@@ -52,12 +52,11 @@ fn wide_z_to_string(buf: &[u16]) -> String {
 
 fn extract_hex_after(haystack: &str, marker: &str) -> Option<u16> {
     let pos = haystack.find(marker)? + marker.len();
-    let hex: String = haystack[pos..]
-        .chars()
-        .take_while(|c| c.is_ascii_hexdigit())
-        .take(4)
-        .collect();
-    u16::from_str_radix(&hex, 16).ok()
+    let hex = haystack[pos..].split(['&', '_', '\\']).next()?;
+    if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(hex, 16).ok()
 }
 
 fn extract_bt_addr_from_instance(upper: &str) -> Option<u64> {
@@ -78,7 +77,7 @@ fn parse_apple_pnp_instance_id(instance_id: &str) -> Option<ApplePnpEntry> {
     }
     Some(ApplePnpEntry {
         bt_address: extract_bt_addr_from_instance(&upper),
-        product_id: extract_hex_after(&upper, "PID&"),
+        product_id: Some(extract_hex_after(&upper, &vid_tag)?),
         is_aap: upper.contains(AAP_SERVICE_UUID),
     })
 }
@@ -372,5 +371,14 @@ mod tests {
         assert_eq!(chosen.bt_address, 0xAABB_CCDD_EEFF);
         assert_eq!(chosen.product_id, Some(0x2030));
         assert!(chosen.aap_service_present);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pnp_rejects_malformed_product_ids() {
+    for pid in ["203", "20300", "2030Z"] {
+        let id = format!("BTHENUM\\VID&0001004C_PID&{pid}\\7&123456789ABC");
+        assert!(parse_apple_pnp_instance_id(&id).is_none());
     }
 }

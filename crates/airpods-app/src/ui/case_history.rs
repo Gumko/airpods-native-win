@@ -83,7 +83,7 @@ impl CaseHistory {
         now: SystemTime,
     ) -> std::borrow::Cow<'a, AirPodsSnapshot> {
         use std::borrow::Cow;
-        if snap.case_level.as_percent().is_some() {
+        if snap.case_charging || snap.case_level.as_percent().is_some() {
             return Cow::Borrowed(snap);
         }
         let Some(s) = self.0.as_ref() else {
@@ -191,4 +191,23 @@ mod tests {
         );
         assert!(read(&snap, 200).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cached_case_never_cancels_charging() {
+    let snap = AirPodsSnapshot {
+        model: airpods_protocol::AirPodsModel::AirPods5Wireless,
+        case_charging: true,
+        ..Default::default()
+    };
+    let history = CaseHistory(Some(Sample {
+        name: snap.device_name.clone(),
+        pid: snap.model.product_id(),
+        percent: 7,
+        measured: 100,
+    }));
+    let display = history.popup_snapshot(&snap, UNIX_EPOCH + std::time::Duration::from_secs(110));
+    assert!(display.case_charging);
+    assert!(!display.case_level_cached);
 }

@@ -103,7 +103,12 @@ impl AppConfig {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
+        if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+            // Keep scaled taskbar arithmetic safe even for hand-edited JSON.
+            if !(-32768..=32768).contains(&cfg.slot_offset_dip) {
+                cfg.slot_offset_dip = 0;
+            }
+            cfg.studio_spatial_width_pct = cfg.studio_spatial_width_pct.clamp(50, 150);
             return cfg;
         }
         let corrupt = path.with_extension("corrupt");
@@ -223,4 +228,16 @@ pub fn set_autostart_enabled(enabled: bool) -> bool {
         let _ = RegCloseKey(hkey);
         ok
     }
+}
+
+#[cfg(test)]
+#[test]
+fn config_bounds_manual_layout_and_width() {
+    let file = std::env::temp_dir().join(format!("airpods-limits-{}.json", std::process::id()));
+    fs::write(&file, r#"{"slot_offset_dip":-2147483648,"studio_spatial_width_pct":255,"keep_alive":false}"#).unwrap();
+    let cfg = AppConfig::load_from(&file);
+    fs::remove_file(file).unwrap();
+    assert_eq!(cfg.slot_offset_dip, 0);
+    assert_eq!(cfg.studio_spatial_width_pct, 150);
+    assert!(!cfg.keep_alive);
 }

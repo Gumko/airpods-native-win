@@ -127,7 +127,7 @@ impl DriftRingBuffer {
         let Ok(mut s) = self.inner.lock() else {
             return;
         };
-        if s.avail + n > self.capacity {
+        if data.len() > self.capacity || s.avail + n > self.capacity {
             let overflow = s.avail + n - self.capacity;
             s.read_idx = (s.read_idx + overflow) % self.capacity;
             s.read_frac = 0.0;
@@ -166,7 +166,8 @@ impl DriftRingBuffer {
             s.fill_ema = s.avail as f64;
         }
         let step = match rate_override {
-            Some(r) => r,
+            Some(r) if r.is_finite() && r > 0.0 => r,
+            Some(_) => 1.0,
             None => {
                 s.fill_ema += 0.02 * (s.avail as f64 - s.fill_ema);
                 let err = (s.fill_ema - self.target_fill as f64) / self.target_fill as f64;
@@ -174,9 +175,12 @@ impl DriftRingBuffer {
             }
         };
         s.last_rate = step;
-        let last_idx = (s.read_frac + (frames - 1) as f64 * step).floor() as usize;
-        let need = last_idx + 2;
-        if s.avail < need {
+        // An integral final position needs no lookahead sample.
+        let last = s.read_frac + (frames - 1) as f64 * step;
+        let need = (last.ceil() as usize).saturating_add(1);
+        let total = s.read_frac + frames as f64 * step;
+        let consume = total.floor() as usize;
+        if s.avail < need.max(consume) {
             s.primed = false;
             s.underruns += 1;
             out.fill([0.0; 2]);
@@ -189,13 +193,11 @@ impl DriftRingBuffer {
             let idx0 = (s.read_idx + i0) % self.capacity;
             let idx1 = (idx0 + 1) % self.capacity;
             let a = s.buf[idx0];
-            let b = s.buf[idx1];
+            let b = if frac == 0.0 { a } else { s.buf[idx1] };
             let inv = 1.0 - frac;
             dst[0] = a[0] * inv + b[0] * frac;
             dst[1] = a[1] * inv + b[1] * frac;
         }
-        let total = s.read_frac + frames as f64 * step;
-        let consume = total.floor() as usize;
         s.read_frac = total - consume as f64;
         s.read_idx = (s.read_idx + consume) % self.capacity;
         s.avail -= consume;
@@ -357,7 +359,7 @@ impl VoiceProcessor {
         if self.clean {
             let mut sum_sq = 0.0f64;
             for &x in mono_in {
-                let xd = x as f64;
+                let xd = if x.is_finite() { x as f64 } else { 0.0 };
                 // Direct Form II Transposed 2nd-order Butterworth 95 Hz high-pass
                 let y = self.b0 * xd + self.z1;
                 self.z1 = self.b1 * xd - self.a1 * y + self.z2;
@@ -479,7 +481,7 @@ impl SpatialProcessor {
     pub fn reset(&mut self, initial_yaw: f64) {
         self.previous = [[0.0; 2]; 32];
         self.lp_state = [[0.0; 2]; 2];
-        self.last_yaw = initial_yaw;
+        self.last_yaw = if initial_yaw.is_finite() { initial_yaw } else { 0.0 };
     }
 
     pub fn render(&mut self, input: &[[f32; 2]], out: &mut [[f32; 2]], target_yaw: f64, width: f64) {
@@ -488,6 +490,8 @@ impl SpatialProcessor {
         if n == 0 {
             return;
         }
+        // Ignore a bad tracking sample before it poisons yaw and filter history.
+        let target_yaw = if target_yaw.is_finite() { target_yaw } else { self.last_yaw };
         let delta = (target_yaw - self.last_yaw + 180.0).rem_euclid(360.0) - 180.0;
         let step = 1.0 - (-(n as f64) / (0.035 * self.samplerate)).exp();
         let end_yaw = self.last_yaw + delta * step;
@@ -500,7 +504,7 @@ impl SpatialProcessor {
         self.previous.copy_from_slice(&self.joined[self.joined.len() - 32..]);
 
         out.fill([0.0; 2]);
-        let spkr = 35.0 * width.clamp(0.5, 1.5);
+        let spkr = 35.0 * if width.is_finite() { width.clamp(0.5, 1.5) } else { 1.0 };
         let alpha = self.lp_alpha;
         let one_minus_alpha = 1.0 - alpha;
         let denom = if n > 1 { (n - 1) as f64 } else { 1.0 };
@@ -1078,4 +1082,48 @@ mod tests {
         let rms_r = (out.iter().map(|f| f[1] * f[1]).sum::<f32>() / 480.0).sqrt();
         assert!(rms_l > rms_r * 1.4, "rms_l={rms_l} rms_r={rms_r}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ring_plays_exact_fill_without_lookahead() {
+    let ring = DriftRingBuffer::new(8, 4);
+    ring.write(&[[0.25; 2]; 4]);
+    let mut out = [[0.; 2]; 4];
+    ring.read_into(&mut out, None);
+    assert_eq!(out, [[0.25; 2]; 4]);
+    assert_eq!(ring.stats().2, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn ring_counts_oversize_write_once() {
+    let ring = DriftRingBuffer::new(4, 2);
+    ring.write(&[[0.25; 2]; 6]);
+    assert_eq!(ring.stats().0, 4);
+    assert_eq!(ring.stats().1, 1);
+}
+
+#[cfg(test)]
+#[test]
+fn voice_filter_recovers_after_nonfinite_sample() {
+    let ring = DriftRingBuffer::new(128, 16);
+    let mut voice = VoiceProcessor::new(true);
+    voice.process_into(&[f32::NAN, 0.1], &ring);
+    voice.process_into(&[0.2; 48], &ring);
+    let mut out = [[0.; 2]; 32];
+    ring.read_into(&mut out, None);
+    assert!(out.iter().flatten().all(|v| v.is_finite()));
+}
+
+#[cfg(test)]
+#[test]
+fn spatial_tracking_recovers_after_invalid_yaw() {
+    let mut spatial = SpatialProcessor::new(48000.);
+    let mut out = [[0.; 2]; 128];
+    for yaw in [f64::NAN, 12.] {
+        spatial.render(&[[0.1; 2]; 128], &mut out, yaw, 1.);
+    }
+    assert!(spatial.last_yaw > 0. && spatial.last_yaw.is_finite());
+    assert!(out.iter().flatten().all(|v| v.is_finite()));
 }

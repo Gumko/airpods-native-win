@@ -85,6 +85,18 @@ fn begin_check(force: bool) {
 }
 
 fn version(raw: &str) -> Option<[u32; 3]> {
+    // Build metadata does not affect SemVer precedence.
+    let raw = match raw.split_once('+') {
+        Some((core, build)) => {
+            if build.split('.').any(|id| {
+                id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) {
+                return None;
+            }
+            core
+        }
+        None => raw,
+    };
     let mut parts = raw.strip_prefix('v').unwrap_or(raw).split('.');
     let mut v = [0; 3];
     for n in &mut v {
@@ -267,5 +279,16 @@ mod tests {
             "{:?}",
             classify(&fetch().unwrap(), env!("CARGO_PKG_VERSION")).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn update_ignores_valid_build_metadata() {
+    let body = br#"{"tag_name":"v0.4.17+win.1","draft":false,"prerelease":false}"#;
+    assert!(matches!(classify(body, "0.4.16+local"), Ok(Check::Available(_))));
+    assert!(matches!(classify(body, "0.4.17"), Ok(Check::Current)));
+    for bad in ["1.2.3+", "1.2.3+..", "1.2.3+a/b", "1.2.3+a+b"] {
+        assert!(version(bad).is_none());
     }
 }

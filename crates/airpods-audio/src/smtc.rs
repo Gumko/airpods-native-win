@@ -204,6 +204,10 @@ fn pause_active_session(
     PauseOutcome::NonePlaying
 }
 
+fn same_media_app(app_id: &str, target_app: &str) -> bool {
+    !target_app.trim().is_empty() && app_id == target_app
+}
+
 fn resume_session(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     target_app: &str,
@@ -221,7 +225,7 @@ fn resume_session(
             .SourceAppUserModelId()
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
-        if app_id != target_app {
+        if !same_media_app(&app_id, target_app) {
             continue;
         }
         let is_paused = session
@@ -246,4 +250,12 @@ fn is_playing(
         .GetPlaybackInfo()
         .and_then(|p| p.PlaybackStatus())
         .is_ok_and(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+}
+
+#[cfg(test)]
+#[test]
+fn missing_media_ids_never_match() {
+    assert!(!same_media_app("", ""));
+    assert!(same_media_app("Edge", "Edge"));
+    assert!(!same_media_app("Edge", "Player"));
 }

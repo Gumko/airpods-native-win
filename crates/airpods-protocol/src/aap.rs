@@ -479,7 +479,11 @@ pub fn decode_aap_packet(raw: &[u8]) -> Option<AapEvent> {
             // state 0x01/0x02 => user started speaking (duck audio)
             // state 0x08/0x09 => user stopped speaking (restore audio)
             let state_byte = payload.get(3).copied()?;
-            let speaking = matches!(state_byte, 0x01 | 0x02);
+            let speaking = match state_byte {
+                0x01 | 0x02 => true,
+                0x08 | 0x09 => false,
+                _ => return None,
+            };
             Some(AapEvent::ConversationAwarenessSpeech { speaking })
         }
         OPCODE_RENAME => {
@@ -666,4 +670,11 @@ mod tests {
             Some(AapEvent::HoldDuration(HoldDuration::Shortest))
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_speech_event_does_not_restore_volume() {
+    let unknown = [4, 0, 4, 0, 0x4B, 0, 2, 0, 1, 0xFF];
+    assert!(decode_aap_packet(&unknown).is_none());
 }
