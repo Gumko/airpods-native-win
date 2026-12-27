@@ -247,6 +247,8 @@ pub fn parse_proximity_pairing(value: &[u8]) -> Option<ProximityPairingPacket> {
 
 fn headset_battery(left: BatteryLevel, right: BatteryLevel) -> BatteryLevel {
     match (left.as_percent(), right.as_percent()) {
+        // A missing component and an unused zero slot are not a live 0% reading.
+        (Some(0), None) | (None, Some(0)) => BatteryLevel::Unknown,
         (Some(a), Some(b)) => BatteryLevel::Percent(a.max(b)),
         (Some(a), None) => BatteryLevel::Percent(a),
         (None, Some(b)) => BatteryLevel::Percent(b),
@@ -458,5 +460,15 @@ mod tests {
         assert!(caps.has_head_gestures);
         assert!(caps.has_case_speaker);
         assert!(!caps.is_over_ear);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn max_missing_and_padding_are_not_zero_percent() {
+    for value in [0xF0, 0x0F] {
+        let pkt = parse_proximity_pairing(&[1, 0x0A, 0x20, 2, value, 0, 8, 0]).unwrap();
+        assert_eq!(pkt.left_battery, BatteryLevel::Unknown);
+        assert_eq!(pkt.right_battery, BatteryLevel::Unknown);
     }
 }

@@ -79,7 +79,7 @@ pub fn encode_hex_compact(bytes: &[u8]) -> String {
 /// Decodes hex string (with or without spaces) back to raw bytes.
 pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if !clean.len().is_multiple_of(2) {
+    if !clean.len().is_multiple_of(2) || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
@@ -112,4 +112,11 @@ mod tests {
         let parsed: ClientToService = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, msg);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hex_rejects_signed_bytes() {
+    assert!(decode_hex("04 +1 00").is_none());
+    assert_eq!(decode_hex("04 01 00"), Some(vec![4, 1, 0]));
 }

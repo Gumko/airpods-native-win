@@ -104,17 +104,22 @@ fn looks_like_usbip_node(instance_id: &str, friendly_name: &str) -> bool {
 
 fn same_usb_vid_pid(left: &str, right: &str) -> bool {
     match (adapter_usb_id(left), adapter_usb_id(right)) {
-        (Some(a), Some(b)) => a == b,
+        (Some(a), Some(b)) => {
+            // Composite USB functions share VID/PID but can have unrelated drivers.
+            let interface = |id: &str| {
+                id.split('\\').nth(1)?.split('&')
+                    .find(|token| token.to_ascii_uppercase().starts_with("MI_"))
+                    .map(str::to_ascii_uppercase)
+            };
+            a == b && interface(left) == interface(right)
+        },
         _ => false,
     }
 }
 
 fn candidate_rank(adapter: &DetectedUsbBtAdapter, saved: Option<&BtAdapterBackup>) -> (u8, u8, u8) {
     let exact = saved.is_some_and(|b| b.instance_id.eq_ignore_ascii_case(&adapter.instance_id));
-    let same_chip = saved.is_some_and(|b| {
-        same_usb_vid_pid(&b.instance_id, &adapter.instance_id)
-            || same_usb_vid_pid(&b.hardware_id, &adapter.hardware_id)
-    });
+    let same_chip = saved.is_some_and(|b| backup_matches_adapter(b, adapter));
     let service = adapter.current_service.to_ascii_uppercase();
     let service_rank = match service.as_str() {
         "WINUSB" => 2,
@@ -134,12 +139,7 @@ fn select_physical_adapter(
         .filter(|adapter| {
             let service = adapter.current_service.to_ascii_uppercase();
             if let Some(backup) = saved {
-                let exact = backup
-                    .instance_id
-                    .eq_ignore_ascii_case(&adapter.instance_id);
-                let same_chip = same_usb_vid_pid(&backup.instance_id, &adapter.instance_id)
-                    || same_usb_vid_pid(&backup.hardware_id, &adapter.hardware_id);
-                (exact || same_chip) && (service == "BTHUSB" || service == "WINUSB" || service.is_empty())
+                backup_matches_adapter(backup, adapter) && (service == "BTHUSB" || service == "WINUSB" || service.is_empty())
             } else {
                 service == "BTHUSB"
             }
@@ -267,11 +267,13 @@ pub fn discover_usb_bt_adapter() -> Option<DetectedUsbBtAdapter> {
 }
 
 fn backup_matches_adapter(backup: &BtAdapterBackup, adapter: &DetectedUsbBtAdapter) -> bool {
-    backup
-        .instance_id
-        .eq_ignore_ascii_case(&adapter.instance_id)
-        || same_usb_vid_pid(&backup.instance_id, &adapter.instance_id)
-        || same_usb_vid_pid(&backup.hardware_id, &adapter.hardware_id)
+    if adapter_usb_id(&backup.instance_id).is_some() && adapter_usb_id(&adapter.instance_id).is_some() {
+        // Generic hardware IDs can omit MI_XX. Never let them override a known mismatch.
+        same_usb_vid_pid(&backup.instance_id, &adapter.instance_id)
+    } else {
+        backup.instance_id.eq_ignore_ascii_case(&adapter.instance_id)
+            || same_usb_vid_pid(&backup.hardware_id, &adapter.hardware_id)
+    }
 }
 
 unsafe fn read_reg_string(
@@ -1310,4 +1312,12 @@ mod tests {
         drop(guard);
         assert!(acquire_guard(name).is_ok());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn composite_radio_identity_includes_usb_interface() {
+    let radio = r"USB\VID_8087&PID_0029&MI_00\A";
+    assert!(!same_usb_vid_pid(radio, r"USB\VID_8087&PID_0029&MI_01\B"));
+    assert!(same_usb_vid_pid(radio, r"usb\vid_8087&pid_0029&mi_00\B"));
 }

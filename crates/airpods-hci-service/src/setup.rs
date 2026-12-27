@@ -178,6 +178,10 @@ fn query_service_state(svc: SC_HANDLE) -> Result<u32, String> {
     Ok(st.dwCurrentState.0)
 }
 
+fn needs_stop(state: u32) -> bool {
+    state != SERVICE_STOPPED.0 && state != windows::Win32::System::Services::SERVICE_STOP_PENDING.0
+}
+
 fn stop_service_and_wait(svc: &ScHandleGuard) -> Result<(), String> {
     let raw = svc.as_raw();
     let state = query_service_state(raw)?;
@@ -185,7 +189,8 @@ fn stop_service_and_wait(svc: &ScHandleGuard) -> Result<(), String> {
         return Ok(());
     }
     let mut status = SERVICE_STATUS::default();
-    if let Err(err) = unsafe { ControlService(raw, SERVICE_CONTROL_STOP, &mut status) }
+    if needs_stop(state)
+        && let Err(err) = unsafe { ControlService(raw, SERVICE_CONTROL_STOP, &mut status) }
         && err.code().0 != ERROR_SERVICE_NOT_ACTIVE.to_hresult().0
     {
         return Err(format!("ControlService(STOP) failed: {err}"));
@@ -692,4 +697,12 @@ mod tests {
         }
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stop_pending_is_not_stopped_twice() {
+    use windows::Win32::System::Services::SERVICE_STOP_PENDING;
+    assert!(!needs_stop(SERVICE_STOP_PENDING.0));
+    assert!(needs_stop(SERVICE_RUNNING.0));
 }

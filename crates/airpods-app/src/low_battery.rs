@@ -39,9 +39,12 @@ impl LowBatteryNotifier {
     /// Evaluates the latest snapshot and returns `Some((title, body))` when one or more
     /// live, non-charging components cross a new low-battery threshold.
     pub fn evaluate(&mut self, snap: &AirPodsSnapshot, lang: Language) -> Option<(String, String)> {
-        if self.container != snap.container {
-            self.reset();
-            self.container = snap.container;
+        // A missing PnP identity during reconnection is not a new pair.
+        if let Some(id) = snap.container {
+            if self.container.is_some_and(|previous| previous != id) {
+                self.reset();
+            }
+            self.container = Some(id);
         }
         if !snap.is_actively_linked() {
             return None;
@@ -209,4 +212,23 @@ mod tests {
         assert!(n.evaluate(&chg, Language::Ru).is_none());
         assert!(n.evaluate(&linked_snapshot(18, 60, 80), Language::Ru).is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn temporary_container_loss_does_not_rearm_alert() {
+    let mut n = LowBatteryNotifier::new();
+    let mut s = AirPodsSnapshot {
+        classic_connected: true,
+        container: Some([1; 16]),
+        ..Default::default()
+    };
+    s.left.level = BatteryLevel::Percent(15);
+    assert!(n.evaluate(&s, Language::Ru).is_some());
+    s.container = None;
+    assert!(n.evaluate(&s, Language::Ru).is_none());
+    s.container = Some([1; 16]);
+    assert!(n.evaluate(&s, Language::Ru).is_none());
+    s.container = Some([2; 16]);
+    assert!(n.evaluate(&s, Language::Ru).is_some());
 }

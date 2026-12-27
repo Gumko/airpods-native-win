@@ -70,12 +70,12 @@ impl TrayController {
         };
 
         if adding_temp {
-            let tip_w: Vec<u16> = tip.encode_utf16().take(127).collect();
+            let tip_w: Vec<u16> = tray_text(&tip, 127);
             nid.szTip[..tip_w.len()].copy_from_slice(&tip_w);
         }
-        let title_w: Vec<u16> = title.encode_utf16().take(63).collect();
+        let title_w: Vec<u16> = tray_text(title, 63);
         nid.szInfoTitle[..title_w.len()].copy_from_slice(&title_w);
-        let body_w: Vec<u16> = body.encode_utf16().take(255).collect();
+        let body_w: Vec<u16> = tray_text(body, 255);
         nid.szInfo[..body_w.len()].copy_from_slice(&body_w);
 
         unsafe {
@@ -102,7 +102,7 @@ impl TrayController {
             ..Default::default()
         };
 
-        let tip_w: Vec<u16> = tip.encode_utf16().take(127).collect();
+        let tip_w: Vec<u16> = tray_text(&tip, 127);
         nid.szTip[..tip_w.len()].copy_from_slice(&tip_w);
 
         unsafe {
@@ -229,6 +229,14 @@ impl Drop for TrayController {
     }
 }
 
+fn tray_text(value: &str, limit: usize) -> Vec<u16> {
+    let mut units: Vec<_> = value.encode_utf16().take(limit).collect();
+    if matches!(units.last(), Some(0xD800..=0xDBFF)) {
+        units.pop();
+    }
+    units
+}
+
 fn format_tray_tooltip(snap: &AirPodsSnapshot) -> String {
     if !snap.is_actively_linked() {
         return format!("{} — Off", snap.device_name);
@@ -276,4 +284,12 @@ fn format_tray_tooltip(snap: &AirPodsSnapshot) -> String {
         (None, Some(r), _) => format!("{} — R {r}%{rc}", snap.device_name),
         _ => snap.device_name.clone(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tray_title_truncation_preserves_surrogate_pairs() {
+    let title = format!("{}🎧", "a".repeat(62));
+    assert!(String::from_utf16(&tray_text(&title, 63)).is_ok());
+    assert_eq!(String::from_utf16(&tray_text(&title, 64)).unwrap(), title);
 }

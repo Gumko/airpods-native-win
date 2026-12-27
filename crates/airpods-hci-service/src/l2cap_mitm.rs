@@ -138,11 +138,14 @@ impl AvdtpMonitor {
             return Some(format!("A2DP AVDTP rejected signal=0x{:02X}", cmd.signal));
         }
         match cmd.signal {
+            AVDTP_RECONFIGURE if cmd.codec.is_none() => {}
             AVDTP_SET_CONFIGURATION | AVDTP_RECONFIGURE => {
                 self.accepted = cmd.codec.map(|codec| (cmd.endpoint, codec));
             }
             AVDTP_CLOSE | AVDTP_ABORT => {
-                self.accepted = None;
+                if self.accepted.as_ref().is_some_and(|(sep, _)| *sep == cmd.endpoint) {
+                    self.accepted = None;
+                }
                 return None;
             }
             _ => {}
@@ -1984,4 +1987,23 @@ mod tests {
             ]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_other_endpoint_keeps_active_codec() {
+    let mut m = AvdtpMonitor { channel: Some((64, 65)), accepted: Some((1, "AAC".into())), ..Default::default() };
+    m.command(65, &[0x10, AVDTP_CLOSE, 2 << 2]);
+    m.response(64, &[0x12, AVDTP_CLOSE]);
+    assert!(m.accepted.is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn non_codec_reconfigure_preserves_audio_format() {
+    let mut m = AvdtpMonitor { channel: Some((64, 65)), accepted: Some((1, "AAC".into())), ..Default::default() };
+    // Content protection only, no Media Codec capability.
+    m.command(65, &[0x10, AVDTP_RECONFIGURE, 4, 4, 2, 2, 0]);
+    let status = m.response(64, &[0x12, AVDTP_RECONFIGURE]).unwrap();
+    assert!(status.contains("AAC"));
 }

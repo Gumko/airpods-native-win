@@ -1005,6 +1005,10 @@ impl TelemetryFusion {
             || matches!(self.snapshot.right.ear_state, EarState::InEar);
         let unified = if worn {
             EarState::InEar
+        } else if self.snapshot.left.ear_state == EarState::Unknown
+            && self.snapshot.right.ear_state == EarState::Unknown
+        {
+            EarState::Unknown
         } else {
             EarState::OutOfEar
         };
@@ -1023,6 +1027,7 @@ impl TelemetryFusion {
             };
             self.snapshot.left.ear_state = left_ear;
             self.snapshot.right.ear_state = right_ear;
+            self.unify_over_ear_wear();
         }
     }
 
@@ -2322,4 +2327,30 @@ mod tests {
         f.update_pnp(Some("AirPods Old".to_string()), Some(0x2030), true, true);
         assert_eq!(f.snapshot(t0).device_name, "Studio Pods");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn max_primary_change_preserves_unified_wear() {
+    let now = Instant::now();
+    let mut f = TelemetryFusion::new(FusionConfig::default());
+    f.update_pnp(None, Some(0x200A), true, true);
+    f.ingest_aap_event(&AapEvent::EarDetection {
+        primary: EarState::InEar, secondary: EarState::OutOfEar,
+    }, now);
+    for primary_is_left in [true, false] {
+        f.ingest_aap_event(&AapEvent::PrimaryPod { primary_is_left }, now);
+        assert!(f.snapshot(now).both_in_ear());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn max_battery_does_not_invent_removal() {
+    let now = Instant::now();
+    let mut f = TelemetryFusion::new(FusionConfig::default());
+    f.update_pnp(None, Some(0x200A), true, true);
+    let battery = crate::aap::decode_aap_packet(&[4, 0, 4, 0, 4, 0, 1, 1, 1, 85, 2, 1]).unwrap();
+    f.ingest_aap_event(&battery, now);
+    assert_eq!(f.snapshot(now).left.ear_state, EarState::Unknown);
 }
