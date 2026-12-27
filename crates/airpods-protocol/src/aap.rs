@@ -234,6 +234,20 @@ pub fn encode_enable_features() -> Vec<u8> {
     ]
 }
 
+/// Requests the device info / capability table (`0x01`). On Beats Solo 4 this makes the
+/// headset emit its `0x02` capability table and `0x1D` metadata (model, serial, firmware).
+pub fn encode_get_device_info() -> Vec<u8> {
+    vec![0x04, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00]
+}
+
+/// Host-capabilities packet for Beats Solo 4 (`0x4D = 0xD7`). Sending `0xFF` on a Solo 4
+/// blocks its motion stream until the next Bluetooth reconnect.
+pub fn encode_enable_features_d7() -> Vec<u8> {
+    vec![
+        0x04, 0x00, 0x04, 0x00, 0x4D, 0x00, 0xD7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]
+}
+
 /// Subscribes to asynchronous battery, ear detection, control state, and conversation awareness notifications.
 pub fn encode_subscribe_notifications() -> Vec<u8> {
     vec![0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]

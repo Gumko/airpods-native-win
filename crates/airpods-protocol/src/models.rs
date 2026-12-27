@@ -9,6 +9,15 @@ pub const AAP_SERVICE_UUID: &str = "74EC2172-0BAD-4D01-8F77-997B2BE0722A";
 /// Apple Unified Accessory Restore Protocol Service UUID.
 pub const UARPS_SERVICE_UUID: &str = "4715650B-5E9D-4AC2-B898-A4FC0AA5DF78";
 
+/// How the accessory exposes its RTBuddy/IMU fused-motion sensor stream over AAP `0x17`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionTransport {
+    /// Newer AirPods (AirPods 4/5, Pro 2/Pro 3): protobuf SensorDataWX frames on descriptor `0x1000`.
+    SensorDataWx,
+    /// Legacy RemoteHID (Beats Solo 4, AirPods 3 family): HID-over-AACP frames on descriptor `0x0800`.
+    RemoteHid,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AirPodsModel {
     AirPods1,
@@ -25,6 +34,8 @@ pub enum AirPodsModel {
     AirPodsMaxLightning,
     AirPodsMaxUsbC,
     AirPodsMax2,
+    /// Beats Solo 4 on-ear headphones (Apple H2/Beats accessory, Bluetooth PID `0x2025`).
+    BeatsSolo4,
     Unknown(u16),
 }
 
@@ -40,11 +51,24 @@ pub struct AirPodsCapabilities {
     pub has_personalized_volume: bool,
     pub has_swipe_volume: bool,
     pub has_head_gestures: bool,
+    /// Ear/head wear detection (AirPods in-ear sensors or AirPods Max head detection).
+    pub has_ear_detection: bool,
+    /// Native AAC-ELD stereo `0x58` microphone stream.
+    pub has_hd_mic: bool,
+    /// BLE Continuity `0x07` proximity adverts carry battery/lid/wear telemetry.
+    pub has_ble_telemetry: bool,
+    /// Accessory exposes a fused-motion sensor usable by Studio.
+    pub has_head_tracking: bool,
+    /// Stem click-speed / hold-duration / mode-cycle controls (AAP `0x17`/`0x18`/`0x1A`).
+    pub has_stem_controls: bool,
+    /// System chime / tone loudness control (AAP `0x1F`).
+    pub has_tone_volume: bool,
+    pub motion_transport: MotionTransport,
 }
 
 impl AirPodsModel {
     /// Resolves a Bluetooth Product ID (or little-endian BLE Proximity Pairing model ID)
-    /// into a known Apple AirPods model.
+    /// into a known Apple AirPods/Beats model.
     pub const fn from_product_id(pid: u16) -> Self {
         match pid {
             0x2002 => Self::AirPods1,
@@ -61,6 +85,7 @@ impl AirPodsModel {
             0x200A => Self::AirPodsMaxLightning,
             0x201F => Self::AirPodsMaxUsbC,
             0x202D => Self::AirPodsMax2,
+            0x2025 => Self::BeatsSolo4,
             other => Self::Unknown(other),
         }
     }
@@ -81,6 +106,7 @@ impl AirPodsModel {
             Self::AirPodsMaxLightning => 0x200A,
             Self::AirPodsMaxUsbC => 0x201F,
             Self::AirPodsMax2 => 0x202D,
+            Self::BeatsSolo4 => 0x2025,
             Self::Unknown(pid) => pid,
         }
     }
@@ -101,6 +127,7 @@ impl AirPodsModel {
             Self::AirPodsMaxLightning => "AirPods Max (Lightning)",
             Self::AirPodsMaxUsbC => "AirPods Max (USB-C)",
             Self::AirPodsMax2 => "AirPods Max 2",
+            Self::BeatsSolo4 => "Beats Solo 4",
             Self::Unknown(_) => "Unknown Apple Audio",
         }
     }
@@ -123,6 +150,13 @@ impl AirPodsModel {
                     has_personalized_volume: false,
                     has_swipe_volume: false,
                     has_head_gestures: matches!(self, Self::AirPods4),
+                    has_ear_detection: true,
+                    has_hd_mic: true,
+                    has_ble_telemetry: true,
+                    has_head_tracking: true,
+                    has_stem_controls: true,
+                    has_tone_volume: true,
+                    motion_transport: MotionTransport::SensorDataWx,
                 }
             }
             Self::AirPods4Anc => AirPodsCapabilities {
@@ -136,6 +170,13 @@ impl AirPodsModel {
                 has_personalized_volume: true,
                 has_swipe_volume: false,
                 has_head_gestures: true,
+                has_ear_detection: true,
+                has_hd_mic: true,
+                has_ble_telemetry: true,
+                has_head_tracking: true,
+                has_stem_controls: true,
+                has_tone_volume: true,
+                motion_transport: MotionTransport::SensorDataWx,
             },
             Self::AirPods5 => AirPodsCapabilities {
                 has_case: true,
@@ -148,6 +189,13 @@ impl AirPodsModel {
                 has_personalized_volume: true,
                 has_swipe_volume: false,
                 has_head_gestures: true,
+                has_ear_detection: true,
+                has_hd_mic: true,
+                has_ble_telemetry: true,
+                has_head_tracking: true,
+                has_stem_controls: true,
+                has_tone_volume: true,
+                motion_transport: MotionTransport::SensorDataWx,
             },
             Self::AirPods5Wireless => AirPodsCapabilities {
                 has_case: true,
@@ -160,6 +208,13 @@ impl AirPodsModel {
                 has_personalized_volume: true,
                 has_swipe_volume: true,
                 has_head_gestures: true,
+                has_ear_detection: true,
+                has_hd_mic: true,
+                has_ble_telemetry: true,
+                has_head_tracking: true,
+                has_stem_controls: true,
+                has_tone_volume: true,
+                motion_transport: MotionTransport::SensorDataWx,
             },
             Self::AirPodsPro1 => AirPodsCapabilities {
                 has_case: true,
@@ -172,6 +227,13 @@ impl AirPodsModel {
                 has_personalized_volume: false,
                 has_swipe_volume: false,
                 has_head_gestures: false,
+                has_ear_detection: true,
+                has_hd_mic: true,
+                has_ble_telemetry: true,
+                has_head_tracking: true,
+                has_stem_controls: true,
+                has_tone_volume: true,
+                motion_transport: MotionTransport::SensorDataWx,
             },
             Self::AirPodsPro2Lightning | Self::AirPodsPro2UsbC | Self::AirPodsPro3 => {
                 AirPodsCapabilities {
@@ -185,6 +247,13 @@ impl AirPodsModel {
                     has_personalized_volume: true,
                     has_swipe_volume: true,
                     has_head_gestures: true,
+                    has_ear_detection: true,
+                    has_hd_mic: true,
+                    has_ble_telemetry: true,
+                    has_head_tracking: true,
+                    has_stem_controls: true,
+                    has_tone_volume: true,
+                    motion_transport: MotionTransport::SensorDataWx,
                 }
             }
             Self::AirPodsMaxLightning | Self::AirPodsMaxUsbC | Self::AirPodsMax2 => AirPodsCapabilities {
@@ -198,6 +267,32 @@ impl AirPodsModel {
                 has_personalized_volume: matches!(self, Self::AirPodsMax2),
                 has_swipe_volume: false,
                 has_head_gestures: matches!(self, Self::AirPodsMax2),
+                has_ear_detection: true,
+                has_hd_mic: true,
+                has_ble_telemetry: true,
+                has_head_tracking: true,
+                has_stem_controls: true,
+                has_tone_volume: true,
+                motion_transport: MotionTransport::SensorDataWx,
+            },
+            Self::BeatsSolo4 => AirPodsCapabilities {
+                has_case: false,
+                has_case_speaker: false,
+                is_over_ear: true,
+                has_anc: false,
+                has_transparency: false,
+                has_adaptive_audio: false,
+                has_conversation_awareness: false,
+                has_personalized_volume: false,
+                has_swipe_volume: false,
+                has_head_gestures: false,
+                has_ear_detection: false,
+                has_hd_mic: false,
+                has_ble_telemetry: false,
+                has_head_tracking: true,
+                has_stem_controls: false,
+                has_tone_volume: false,
+                motion_transport: MotionTransport::RemoteHid,
             },
             Self::Unknown(_) => AirPodsCapabilities {
                 has_case: true,
@@ -210,6 +305,13 @@ impl AirPodsModel {
                 has_personalized_volume: false,
                 has_swipe_volume: false,
                 has_head_gestures: false,
+                has_ear_detection: true,
+                has_hd_mic: true,
+                has_ble_telemetry: true,
+                has_head_tracking: true,
+                has_stem_controls: true,
+                has_tone_volume: true,
+                motion_transport: MotionTransport::SensorDataWx,
             },
         }
     }
@@ -221,5 +323,30 @@ impl fmt::Display for AirPodsModel {
             Self::Unknown(pid) => write!(f, "Unknown Apple Audio (0x{pid:04X})"),
             _ => write!(f, "{} (0x{:04X})", self.display_name(), self.product_id()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beats_solo4_pid_and_capabilities() {
+        let m = AirPodsModel::from_product_id(0x2025);
+        assert_eq!(m, AirPodsModel::BeatsSolo4);
+        assert_eq!(m.product_id(), 0x2025);
+        assert_eq!(m.display_name(), "Beats Solo 4");
+        assert!(m.is_known());
+        let caps = m.capabilities();
+        assert!(!caps.has_case);
+        assert!(caps.is_over_ear);
+        assert!(!caps.has_anc);
+        assert!(!caps.has_ear_detection);
+        assert!(!caps.has_hd_mic);
+        assert!(!caps.has_ble_telemetry);
+        assert!(caps.has_head_tracking);
+        assert_eq!(caps.motion_transport, MotionTransport::RemoteHid);
+        assert!(!caps.has_stem_controls);
+        assert!(!caps.has_tone_volume);
     }
 }

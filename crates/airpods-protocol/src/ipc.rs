@@ -55,8 +55,15 @@ pub enum ServiceToClient {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientToService {
     /// Exclusive, pipe-scoped stream. Motion 255 requests the directory, 0 stops.
+    /// `motion = 254` reserves the Studio owner for its own RemoteHID `0x17` traffic.
     Studio { mic: bool, motion: u8 },
     SendAap {
+        /// Hex-encoded outbound AAP payload.
+        hex: String,
+    },
+    /// Studio-owner-only outbound AAP payload (used for RemoteHID `0x17` frames such as
+    /// HostConnect / SetReport that ordinary `SendAap` deliberately rejects).
+    StudioAap {
         /// Hex-encoded outbound AAP payload.
         hex: String,
     },

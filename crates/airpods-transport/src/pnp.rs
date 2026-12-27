@@ -86,9 +86,14 @@ fn is_known_airpods_pid(pid: Option<u16>) -> bool {
     pid.is_some_and(|p| AirPodsModel::from_product_id(p).is_known())
 }
 
+fn is_apple_audio_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("airpods") || lower.contains("beats")
+}
+
 fn is_airpods_candidate(info: &PairedAirPodsInfo) -> bool {
     info.aap_service_present || is_known_airpods_pid(info.product_id)
-        || info.name.to_ascii_lowercase().contains("airpods")
+        || is_apple_audio_name(&info.name)
 }
 
 fn candidate_rank(info: &PairedAirPodsInfo) -> (bool, bool, bool, bool, bool, bool) {
@@ -128,14 +133,14 @@ fn select_best_airpods(
         .filter_map(|e| e.product_id);
     let fallback_anon_pid = ids.next().filter(|pid| {
         ids.all(|other| other == *pid)
-            && bt_devices.iter().filter(|d| d.name.to_ascii_lowercase().contains("airpods")).count() == 1
+            && bt_devices.iter().filter(|d| is_apple_audio_name(&d.name)).count() == 1
     });
     let fallback_anon_aap = fallback_anon_pid.is_some()
         && anon_pnp.iter().any(|e| e.is_aap && e.product_id == fallback_anon_pid);
 
     let mut candidates: Vec<PairedAirPodsInfo> = Vec::new();
     for dev in bt_devices {
-        let name_match = dev.name.to_ascii_lowercase().contains("airpods");
+        let name_match = is_apple_audio_name(&dev.name);
         if let Some(agg) = by_addr.get(&dev.bt_address) {
             candidates.push(PairedAirPodsInfo {
                 container: None,
@@ -191,14 +196,25 @@ fn select_best_airpods(
 pub static SERVICE_CONTAINER: std::sync::Mutex<Option<[u8; 16]>> = std::sync::Mutex::new(None);
 
 /// Discovers paired Apple AirPods via Windows PnP (`VID 0x004C`) and Classic Bluetooth device table.
+///
+/// Falls back to historical (non-present) PnP entries when the Bluetooth radio is currently bound
+/// to WinUSB without an attached virtual adapter (for example right after another proxy released
+/// it): the paired device registry entries still identify the target device.
 pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
+    discover_paired_airpods_impl(true).or_else(|| discover_paired_airpods_impl(false))
+}
+
+fn discover_paired_airpods_impl(present_only: bool) -> Option<PairedAirPodsInfo> {
     let mut containers = BTreeMap::new();
     let mut pnp_entries = Vec::new();
+    let enumerate_flags = if present_only {
+        DIGCF_ALLCLASSES | DIGCF_PRESENT
+    } else {
+        DIGCF_ALLCLASSES
+    };
 
     unsafe {
-        if let Ok(dev_info) =
-            SetupDiGetClassDevsW(None, None, None, DIGCF_ALLCLASSES | DIGCF_PRESENT)
-        {
+        if let Ok(dev_info) = SetupDiGetClassDevsW(None, None, None, enumerate_flags) {
             let mut idx = 0u32;
             loop {
                 let mut dev_data = SP_DEVINFO_DATA {
@@ -379,6 +395,37 @@ mod tests {
         assert_eq!(chosen.bt_address, 0xAABB_CCDD_EEFF);
         assert_eq!(chosen.product_id, Some(0x2030));
         assert!(chosen.aap_service_present);
+    }
+
+    #[test]
+    fn selects_beats_solo4_by_known_pid_and_beats_name() {
+        let pnp = vec![
+            parse_apple_pnp_instance_id(
+                r"BTHENUM\{4EE0EF92-3456-3399-A645-B7B72B089877}_VID&0001004C_PID&2025\4&12345678&0&112233445566_C00000000",
+            )
+            .unwrap(),
+        ];
+        let bt = vec![ClassicBtDevice {
+            name: "Beats Solo 4".to_string(),
+            bt_address: 0x1122_3344_5566,
+            connected: true,
+        }];
+        let chosen = select_best_airpods(&pnp, &bt).expect("Beats Solo 4 selected");
+        assert_eq!(chosen.bt_address, 0x1122_3344_5566);
+        assert_eq!(chosen.product_id, Some(0x2025));
+        assert_eq!(
+            AirPodsModel::from_product_id(chosen.product_id.unwrap()),
+            AirPodsModel::BeatsSolo4
+        );
+
+        // Name-only fallback (no Apple PnP entry yet): "Beats" still ranks as Apple audio.
+        let bt_only = vec![ClassicBtDevice {
+            name: "Beats Solo 4".to_string(),
+            bt_address: 0x1122_3344_5566,
+            connected: true,
+        }];
+        let chosen = select_best_airpods(&[], &bt_only).expect("Beats selected by name");
+        assert_eq!(chosen.bt_address, 0x1122_3344_5566);
     }
 }
 

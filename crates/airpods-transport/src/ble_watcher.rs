@@ -365,6 +365,11 @@ pub(crate) fn compute_need_ble_fallback(
     forwards_ble: bool,
     winrt_scanning: bool,
 ) -> bool {
+    // Accessories without BLE Continuity telemetry (Beats Solo 4 advertises 0x07 with zeroed
+    // payloads) gain nothing from active LE scanning; leave the radio for A2DP.
+    if !s.model.capabilities().has_ble_telemetry {
+        return false;
+    }
     // Pause active OS BLE device discovery while both buds are worn in ears (empty case)
     // so 100% of 2.4 GHz radio airtime goes to A2DP audio. Keep running when disconnected,
     // both in case, or wearing 1 bud (to detect case lid open/close).
