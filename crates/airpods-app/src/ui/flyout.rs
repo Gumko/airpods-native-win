@@ -138,6 +138,7 @@ struct AppHost {
     recovery: AudioRecovery,
     fast_audio_poll: bool,
     pending_resume: bool,
+    paused_container: Option<[u8; 16]>,
     preferred_listening_mode: Option<ListeningMode>,
     pending_unified_mode: Option<(Instant, ListeningMode)>,
     last_both_in_case_at: Option<Instant>,
@@ -661,6 +662,27 @@ impl AppHost {
         self.ui.connect_busy
     }
 
+    fn forget_pause(&mut self) {
+        self.pending_resume = false;
+        self.paused_container = None;
+        self.smtc.clear_pending_resume();
+    }
+
+    fn resume_media(&mut self) {
+        let snap = self.snapshot();
+        if snap.safe_mode
+            || self.config.auto_pause == AutoPauseMode::Off
+            || self
+                .paused_container
+                .is_some_and(|id| Some(id) != snap.container)
+        {
+            self.forget_pause();
+            return;
+        }
+        self.paused_container = None;
+        self.smtc.on_inserted_in_ear(RESUME_GRACE_WINDOW);
+    }
+
     fn trigger_bt_connect(&mut self, target: bool, auto: bool) {
         if self.ui.connect_busy {
             return;
@@ -672,6 +694,9 @@ impl AppHost {
             return;
         }
         if !auto {
+            if !target {
+                self.forget_pause();
+            }
             self.recovery.manual(Instant::now(), target);
         }
         if !target {
@@ -719,7 +744,7 @@ impl AppHost {
                             && self.snapshot().any_in_ear()
                             && self.audio_status.airpods_is_default_render
                         {
-                            self.smtc.on_inserted_in_ear(RESUME_GRACE_WINDOW);
+                            self.resume_media();
                         }
                         if self.snapshot().any_in_ear() && self.wear_mute.is_muted_by_us() {
                             self.wear_mute.on_inserted();
@@ -851,9 +876,10 @@ impl AppHost {
                         AutoPauseMode::Off => {}
                         AutoPauseMode::AllRemoved => {
                             if prev_any_in_ear && !now_any_in_ear {
+                                self.paused_container = snap.container;
                                 self.smtc.on_removed_from_ear();
                             } else if !prev_any_in_ear && now_any_in_ear {
-                                self.smtc.on_inserted_in_ear(RESUME_GRACE_WINDOW);
+                                self.resume_media();
                             }
                         }
                         AutoPauseMode::OneRemoved => {
@@ -862,9 +888,10 @@ impl AppHost {
                             let inserted = (!prev_any_in_ear && now_any_in_ear)
                                 || (!prev_both_in_ear && now_both_in_ear);
                             if removed {
+                                self.paused_container = snap.container;
                                 self.smtc.on_removed_from_ear();
                             } else if inserted {
-                                self.smtc.on_inserted_in_ear(RESUME_GRACE_WINDOW);
+                                self.resume_media();
                             }
                         }
                     }
@@ -901,7 +928,16 @@ impl AppHost {
                             self.popup.dismiss_fast();
                             self.popup.reset_cooldown();
                         }
-                        self.smtc.clear_pending_resume();
+                        // Keep the worker's original pause timestamp, never extend the grace window.
+                        if !keep_case_pause(
+                            put_away_in_case,
+                            snap.last_disconnect_reason,
+                            snap.safe_mode,
+                            self.config.auto_pause,
+                            self.paused_container,
+                        ) {
+                            self.forget_pause();
+                        }
                         self.wear_mute.restore();
                         self.ducker.set_speaking(false);
                         self.pending_unified_mode = None;
@@ -933,8 +969,12 @@ impl AppHost {
                 self.preferred_listening_mode = Some(mode);
                 self.pending_unified_mode = None;
                 let pending = self.ui.pending_listening_mode.map(|(mode, _)| mode);
-                let current = self.transport.shared_state().read()
-                    .map(|s| s.listening_mode).unwrap_or(ListeningMode::Unknown);
+                let current = self
+                    .transport
+                    .shared_state()
+                    .read()
+                    .map(|s| s.listening_mode)
+                    .unwrap_or(ListeningMode::Unknown);
                 if !needs_mode_command(current, pending, mode) {
                     self.ui.mode_timeout = None;
                     self.repaint();
@@ -1039,6 +1079,8 @@ impl AppHost {
                 let next = !self.snapshot().safe_mode;
                 if let Err(err) = self.transport.set_safe_mode(next) {
                     self.ui.status_toast = Some(err);
+                } else if next {
+                    self.forget_pause();
                 }
             }
             UiAction::SetDefaultAudio if self.demo_mode => {}
@@ -1055,6 +1097,9 @@ impl AppHost {
                     AutoPauseMode::OneRemoved => AutoPauseMode::Off,
                     AutoPauseMode::Off => AutoPauseMode::AllRemoved,
                 };
+                if self.config.auto_pause == AutoPauseMode::Off {
+                    self.forget_pause();
+                }
                 self.save_config();
             }
             UiAction::ToggleAntiHfp => {
@@ -1559,6 +1604,7 @@ pub fn run(demo_mode: bool) -> windows::core::Result<()> {
         recovery: AudioRecovery::default(),
         fast_audio_poll: false,
         pending_resume: false,
+        paused_container: None,
         preferred_listening_mode: None,
         pending_unified_mode: None,
         last_both_in_case_at: None,
@@ -1936,6 +1982,31 @@ fn update_last_both_in_case(
     {
         *slot = None;
     }
+}
+
+fn keep_case_pause(
+    seated: bool,
+    reason: Option<u8>,
+    safe: bool,
+    mode: AutoPauseMode,
+    device: Option<[u8; 16]>,
+) -> bool {
+    seated && reason == Some(0x13) && !safe && mode != AutoPauseMode::Off && device.is_some()
+}
+
+#[test]
+fn only_keep_pause_for_known_case_disconnect() {
+    use AutoPauseMode::*;
+    let id = Some([1; 16]);
+    assert!(keep_case_pause(true, Some(19), false, AllRemoved, id));
+    assert!(keep_case_pause(true, Some(19), false, OneRemoved, id));
+    for reason in [None, Some(8), Some(0x16)] {
+        assert!(!keep_case_pause(true, reason, false, AllRemoved, id));
+    }
+    assert!(!keep_case_pause(false, Some(19), false, AllRemoved, id));
+    assert!(!keep_case_pause(true, Some(19), true, AllRemoved, id));
+    assert!(!keep_case_pause(true, Some(19), false, Off, id));
+    assert!(!keep_case_pause(true, Some(19), false, AllRemoved, None));
 }
 
 fn should_schedule_no_beacon_recovery(
