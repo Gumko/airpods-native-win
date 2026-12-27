@@ -149,6 +149,8 @@ RemoteHID motion sensor (`devmotion6`, descriptor `0x0800`), not RTBuddy `Sensor
   (`0x58`) or BLE battery/lid telemetry, so those UI controls are hidden/disabled.
 - Head Tracking, OpenTrack UDP `127.0.0.1:4242`, Spatial Stereo, Recenter, Rename, Anti-HFP Guard,
   Low-battery notifications and the taskbar widget work as on other supported models.
+- RemoteHID wire format follows [MousePods](https://github.com/starman-tech/Mousepods) by
+  Matteo Gaudioso (`REMOTEHID-PROTOCOL.md`, CC BY 4.0 documentation); this implementation is original.
 
 **AirPods Max battery.** BLE reports charge in 10% steps. The widget marks coarse readings with ≈ and keeps the reported value. Once an AAP battery sample arrives, the widget shows it in 1% steps without ≈.
 
@@ -258,6 +260,7 @@ Contributions, new AirPods model tests, and bug reports are welcome!
 - [kavishdevar/librepods](https://github.com/kavishdevar/librepods) · [FPNDev/wpods](https://github.com/FPNDev/wpods) · [SpriteOvO/AirPodsDesktop](https://github.com/SpriteOvO/AirPodsDesktop)
 - [steam3d/MagicPods-Windows](https://github.com/steam3d/MagicPods-Windows) · [arctumn/ntpods](https://github.com/arctumn/ntpods) · [renanleonel/windows-taskbar-battery](https://github.com/renanleonel/windows-taskbar-battery)
 - [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2) · [elementarystream/fdk-aac-rs](https://github.com/elementarystream/fdk-aac-rs)
+- [starman-tech/Mousepods](https://github.com/starman-tech/Mousepods) by Matteo Gaudioso — first public Apple RemoteHID protocol documentation (CC BY 4.0 docs)
 
 </details>
 

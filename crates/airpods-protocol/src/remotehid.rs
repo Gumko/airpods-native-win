@@ -1,8 +1,10 @@
 //! Apple RemoteHID v0 over AAP (`0x17`, descriptor `0x0800`).
 //!
 //! Used by the Beats Solo 4 (and legacy AirPods 3 family) to expose `devmotion6` as a
-//! virtual HID device. The wire format is documented in MousePods' `REMOTEHID-PROTOCOL.md`
-//! and cross-checked against captured Solo 4 traffic.
+//! virtual HID device. The wire format follows MousePods' `REMOTEHID-PROTOCOL.md`
+//! by Matteo Gaudioso / [starman-tech/Mousepods](https://github.com/starman-tech/Mousepods)
+//! (documentation licensed CC BY 4.0) and was cross-checked against captured Solo 4
+//! traffic. This Rust implementation is original.
 
 /// AAP `0x17` prefix carrying RTBuddy RemoteHID v0 frames (descriptor `0x0800`).
 pub const AAP_REMOTEHID_PREFIX: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x08, 0x00, 0x00];
