@@ -386,6 +386,29 @@ fn restore_stereo_after_stop() -> bool {
 
 const A2DP_START_RESET_WAIT: Duration = Duration::from_millis(450);
 
+// Pro 3 can publish the directory late while Windows is bringing up A2DP.
+// Keep the same pipe owner and give one more request a chance to complete.
+const CATALOG_WAIT: Duration = Duration::from_millis(2500);
+
+struct MotionDiscovery {
+    started: Instant,
+    retried: bool,
+}
+
+impl MotionDiscovery {
+    fn retry_due(&mut self, now: Instant) -> bool {
+        if !self.retried && now >= self.started + CATALOG_WAIT && !self.expired(now) {
+            self.retried = true;
+            return true;
+        }
+        false
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.started + 2 * CATALOG_WAIT
+    }
+}
+
 type StartRepair = (Arc<AtomicBool>, thread::JoinHandle<bool>);
 
 fn begin_start_audio_repair(cancel: Arc<AtomicBool>) -> Result<thread::JoinHandle<bool>, String> {
@@ -437,7 +460,7 @@ fn run_studio_session(
     on_update: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), String> {
     let mut active_mic = false;
-    let mut discovery: Option<Instant> = None;
+    let mut discovery: Option<MotionDiscovery> = None;
     let mut start_repair: Option<StartRepair> = None;
     let mut repair: Option<thread::JoinHandle<bool>> = None;
 
@@ -660,17 +683,25 @@ fn run_studio_session(
             }
             if want.tracking && known_sensor_id == 0 && discovery.is_none() {
                 pipe.send_studio(active_mic, 255)?;
-                discovery = Some(Instant::now() + Duration::from_millis(2500));
+                discovery = Some(MotionDiscovery {
+                    started: Instant::now(),
+                    retried: false,
+                });
             }
             if want.tracking != (active_motion != 0) {
                 if want.tracking {
+                    let now = Instant::now();
                     let sid_res = if known_sensor_id != 0 {
                         Ok(known_sensor_id)
-                    } else if discovery.is_some_and(|deadline| Instant::now() >= deadline) {
+                    } else if discovery.as_ref().is_some_and(|d| d.expired(now)) {
                         discovery = None;
                         pipe.send_studio(active_mic, 0)?;
                         Err("Датчик devmotion6 не найден или канал занят".to_string())
                     } else {
+                        if discovery.as_mut().is_some_and(|d| d.retry_due(now)) {
+                            crate::log_line("Studio: retrying RTBuddy discovery");
+                            pipe.send_studio(active_mic, 255)?;
+                        }
                         Ok(0)
                     };
                     match sid_res.and_then(|sid| {
@@ -1054,6 +1085,19 @@ fn run_studio_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_directory_gets_one_retry_and_a_fixed_deadline() {
+        let started = Instant::now();
+        let mut discovery = MotionDiscovery { started, retried: false };
+        assert!(!discovery.retry_due(started + CATALOG_WAIT - Duration::from_millis(1)));
+        assert!(discovery.retry_due(started + CATALOG_WAIT));
+        assert!(!discovery.retry_due(started + CATALOG_WAIT));
+        assert!(!discovery.expired(started + Duration::from_millis(4900)));
+        assert!(discovery.expired(started + 2 * CATALOG_WAIT));
+        let mut stalled = MotionDiscovery { started, retried: false };
+        assert!(!stalled.retry_due(started + 2 * CATALOG_WAIT));
+    }
 
     #[test]
     fn hd_mic_route_summary_excludes_endpoint_names_and_ids() {

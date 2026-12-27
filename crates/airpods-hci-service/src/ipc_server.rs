@@ -3,7 +3,7 @@ use airpods_protocol::studio::{
     parse_rtbuddy_motion_records,
 };
 use airpods_protocol::{
-    AAP_IPC_PIPE_NAME, ClientToService, ServiceToClient, decode_hex, encode_hex_compact,
+    AAP_IPC_PIPE_NAME, AirPodsModel, ClientToService, ServiceToClient, decode_hex, encode_hex_compact,
 };
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,8 +50,21 @@ fn private_frame(raw: &[u8]) -> bool {
 struct StreamOwner {
     client: usize,
     frames: mpsc::SyncSender<ServiceToClient>,
+    writer: Option<thread::Thread>,
     mic: bool,
     motion: u8,
+    startup: Option<MotionStartup>,
+}
+
+// The initial Pro 3 motion burst can stop while the other Bluetooth profiles
+// connect. Reassert the rate before Studio's 3 s watchdog, only during startup.
+const STARTUP_SILENCE: Duration = Duration::from_millis(1250);
+const STARTUP_WINDOW: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct MotionStartup {
+    retry_at: Instant,
+    ends_at: Instant,
 }
 
 fn motion_period_us(id: u8) -> u32 {
@@ -92,7 +105,7 @@ fn motion_command(id: u8, enabled: bool) -> Vec<u8> {
 // Registration and publication share the session lock, so a replay cannot
 // overwrite a newer control notification. Never replay wear or case events.
 struct Session {
-    max2: bool,
+    model: Option<AirPodsModel>,
     max2_catalogued: bool,
     next_poll: Option<Instant>,
     // Dropping the sole strong reference cancels a request anywhere before Bulk OUT.
@@ -104,7 +117,7 @@ struct Session {
 
 impl Session {
     fn max2_motion(&self) -> bool {
-        self.max2 && self.max2_catalogued
+        self.model == Some(AirPodsModel::AirPodsMax2) && self.max2_catalogued
     }
 
     fn stream(
@@ -128,13 +141,20 @@ impl Session {
             .studio
             .as_ref()
             .map_or((false, 0), |s| (s.mic, s.motion));
+        let mut startup = self.studio.as_ref().and_then(|s| s.startup);
         if old_motion != motion {
+            let now = Instant::now();
+            startup = (self.model == Some(AirPodsModel::AirPodsPro3) && matches!(motion, 14..=16))
+                .then_some(MotionStartup {
+                    retry_at: now + STARTUP_SILENCE,
+                    ends_at: now + STARTUP_WINDOW,
+                });
             self.poll_token = None;
             if !matches!(old_motion, 0 | 255) {
                 send(motion_command(old_motion, false));
             }
             self.next_poll = (motion == MAX2_MOTION_SERVICE)
-                .then(|| Instant::now() + Duration::from_millis(200));
+                .then(|| now + Duration::from_millis(200));
         }
         if mic != old_mic {
             send(if mic {
@@ -154,8 +174,11 @@ impl Session {
         self.studio = (mic || motion != 0).then(|| StreamOwner {
             client,
             frames: frames.clone(),
+            // Max 2 needs the regular timer to generate its own motion polls.
+            writer: (motion != MAX2_MOTION_SERVICE).then(thread::current),
             mic,
             motion,
+            startup,
         });
     }
 
@@ -167,19 +190,32 @@ impl Session {
             && ((raw[4] == 0x58 && owner.mic) || (raw[4] == 0x17 && owner.motion != 0))
         {
             let max2_motion = raw[4] == 0x17 && owner.motion == 255 && self.max2_motion();
-            let _ = owner.frames.try_send(ServiceToClient::AapFrame {
+            let frame = ServiceToClient::AapFrame {
                 hex: encode_hex_compact(raw),
                 max2_motion,
-            });
+            };
+            if owner.frames.try_send(frame).is_ok()
+                && let Some(writer) = &owner.writer
+            {
+                // Wake only this pipe's writer. The USB reader must never wait
+                // for a slow consumer or write to a pipe itself.
+                writer.unpark();
+            }
         }
     }
 
     fn observe_motion(&mut self, raw: &[u8], now: Instant) {
-        if !self.max2
-            || !matches!(
-                self.studio.as_ref().map(|s| s.motion),
-                Some(255 | MAX2_MOTION_SERVICE)
-            )
+        let Some(owner) = self.studio.as_mut() else { return };
+        if let Some(startup) = &mut owner.startup {
+            if parse_rtbuddy_motion_records(raw).iter().any(|record| {
+                matches!(record, MotionRecord::Sample { service, .. } if *service == owner.motion)
+            }) {
+                startup.retry_at = now + STARTUP_SILENCE;
+            }
+            return;
+        }
+        if self.model != Some(AirPodsModel::AirPodsMax2)
+            || !matches!(owner.motion, 255 | MAX2_MOTION_SERVICE)
         {
             return;
         }
@@ -201,13 +237,20 @@ impl Session {
     }
 
     fn poll_motion(&mut self, client: usize, now: Instant, tx: &Sender<IpcInboundCmd>) {
+        let Some(owner) = self.studio.as_mut().filter(|s| s.client == client) else {
+            return;
+        };
+        if let Some(startup) = &mut owner.startup {
+            if now >= startup.ends_at {
+                owner.startup = None;
+            } else if now >= startup.retry_at {
+                let _ = tx.send(IpcInboundCmd::SendAap(motion_command(owner.motion, true)));
+                startup.retry_at = now + STARTUP_SILENCE;
+            }
+            return;
+        }
         let Some(due) = self.next_poll else { return };
-        if now < due
-            || !self
-                .studio
-                .as_ref()
-                .is_some_and(|s| s.client == client && s.motion == MAX2_MOTION_SERVICE)
-        {
+        if now < due || owner.motion != MAX2_MOTION_SERVICE {
             return;
         }
         // Only this session (under the lock) creates weak references. The request
@@ -237,7 +280,7 @@ impl Session {
         };
 
         Self {
-            max2: false,
+            model: None,
             max2_catalogued: false,
             next_poll: None,
             poll_token: None,
@@ -321,7 +364,7 @@ impl IpcServer {
         let (cmd_tx, cmd_rx) = mpsc::channel::<IpcInboundCmd>();
         let clients: Arc<Mutex<Vec<Sender<ServiceToClient>>>> = Arc::new(Mutex::new(Vec::new()));
         let mut session = Session::new();
-        session.max2 = product_id == Some(airpods_protocol::AirPodsModel::AirPodsMax2.product_id());
+        session.model = product_id.map(AirPodsModel::from_product_id);
         let last_status = Arc::new(Mutex::new(session));
         let running = Arc::new(AtomicBool::new(true));
 
@@ -687,8 +730,13 @@ fn serve_pipe_client_with_timeout(
             break;
         }
 
+        let mut wait_for_media = false;
         if studio_allowed && let Ok(mut state) = session.lock() {
             state.poll_motion(client, Instant::now(), &cmd_tx);
+            wait_for_media = state
+                .studio
+                .as_ref()
+                .is_some_and(|s| s.client == client && s.writer.is_some());
         }
         // 2. Peek and read inbound commands from UI client
         let mut avail = 0u32;
@@ -752,7 +800,12 @@ fn serve_pipe_client_with_timeout(
                     }
                 }
             }
+        } else if wait_for_media {
+            // An unpark between draining the channel and parking is retained.
+            // The timeout still services commands when no samples arrive.
+            thread::park_timeout(Duration::from_millis(8));
         } else {
+            // Preserve the high-resolution sleep for the 50 Hz poll schedule.
             thread::sleep(Duration::from_millis(8));
         }
     }
@@ -772,6 +825,80 @@ mod session_tests {
     use super::*;
 
     #[test]
+    fn pro3_reasserts_the_rate_only_for_its_owner_after_a_startup_gap() {
+        let mut s = Session::new();
+        if let ServiceToClient::Status { aap_connected, acl_handle, .. } = &mut s.status {
+            *aap_connected = true;
+            *acl_handle = Some(42);
+        }
+        let (tx, rx) = mpsc::channel();
+        let (frames, _reader) = mpsc::sync_channel(1);
+        s.model = Some(AirPodsModel::AirPodsPro3);
+        s.stream(1, &frames, &tx, false, 255);
+        assert!(s.studio.as_ref().unwrap().startup.is_none());
+        s.stream(1, &frames, &tx, false, 16);
+        assert_eq!(rx.try_iter().count(), 3);
+        let owner = s.studio.as_ref().unwrap();
+        assert_eq!(owner.writer.as_ref().unwrap().id(), thread::current().id());
+        let startup = owner.startup.unwrap();
+        let due = startup.retry_at;
+        let report = |id, x: i16| {
+            let mut raw = airpods_protocol::studio::AAP_RTBUDDY_PREFIX.to_vec();
+            raw.extend([64, 0, 58, 62, 8, id, 26, 58, 1]);
+            raw.resize(12 + 64, 0);
+            raw[38..40].copy_from_slice(&x.to_le_bytes());
+            raw
+        };
+        s.observe_motion(&report(16, 8192), due);
+        s.poll_motion(1, due, &tx);
+        assert!(rx.try_recv().is_err());
+
+        // Mic changes preserve the retry clock. Invalid or unrelated frames
+        // cannot keep the stream alive, and other clients cannot trigger it.
+        s.stream(1, &frames, &tx, true, 16);
+        assert_eq!(rx.try_iter().count(), 1);
+        let retry = due + STARTUP_SILENCE;
+        s.observe_motion(&report(16, 42), retry);
+        s.observe_motion(&report(15, 8192), retry);
+        s.poll_motion(2, retry, &tx);
+        s.poll_motion(1, retry - Duration::from_millis(1), &tx);
+        assert!(rx.try_recv().is_err());
+        s.poll_motion(1, retry, &tx);
+        s.poll_motion(1, retry, &tx);
+        let IpcInboundCmd::SendAap(packet) = rx.try_recv().unwrap() else { panic!() };
+        assert_eq!(packet, motion_command(16, true));
+        assert!(s.studio.as_ref().unwrap().mic);
+        s.poll_motion(1, startup.ends_at, &tx);
+        assert!(s.studio.as_ref().unwrap().startup.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn startup_retries_do_not_survive_stop_or_link_loss_or_apply_to_other_models() {
+        let (tx, rx) = mpsc::channel();
+        let (frames, _reader) = mpsc::sync_channel(1);
+        for model in [None, Some(AirPodsModel::AirPodsPro2UsbC), Some(AirPodsModel::AirPodsPro3)] {
+            let mut s = Session::new();
+            if let ServiceToClient::Status { aap_connected, acl_handle, .. } = &mut s.status {
+                *aap_connected = true;
+                *acl_handle = Some(42);
+            }
+            s.model = model;
+            s.stream(1, &frames, &tx, false, 16);
+            assert_eq!(rx.try_iter().count(), 1);
+            s.poll_motion(1, Instant::now() + STARTUP_SILENCE, &tx);
+            assert_eq!(rx.try_iter().count(), usize::from(model == Some(AirPodsModel::AirPodsPro3)));
+            s.stream(1, &frames, &tx, false, 0);
+            s.poll_motion(1, Instant::now() + 2 * STARTUP_SILENCE, &tx);
+            assert_eq!(rx.try_iter().count(), 1);
+            s.stream(1, &frames, &tx, false, 16);
+            s.update(Session::new().status);
+            s.poll_motion(1, Instant::now() + STARTUP_SILENCE, &tx);
+            assert_eq!(rx.try_iter().count(), 1);
+        }
+    }
+
+    #[test]
     fn max2_polling_requires_catalog_and_owner_and_stops_with_session() {
         let mut s = Session::new();
         let mut status = s.status.clone();
@@ -789,7 +916,7 @@ mod session_tests {
         let (frames, reader) = mpsc::sync_channel(1);
         s.stream(1, &frames, &tx, false, 6);
         assert!(rx.try_recv().is_err());
-        s.max2 = true;
+        s.model = Some(AirPodsModel::AirPodsMax2);
         s.stream(1, &frames, &tx, false, 6);
         assert!(rx.try_recv().is_err());
         s.stream(1, &frames, &tx, false, 255);
@@ -804,20 +931,21 @@ mod session_tests {
         let mut record = vec![8, 6, 18, marker.len() as u8];
         record.extend(marker);
         let catalog = wrap(42, &record);
-        s.max2 = false;
+        s.model = None;
         s.forward_private(&catalog);
         assert!(matches!(
             reader.try_recv().unwrap(),
             ServiceToClient::AapFrame { max2_motion: false, .. }
         ));
         assert!(!s.max2_catalogued);
-        s.max2 = true;
+        s.model = Some(AirPodsModel::AirPodsMax2);
         s.forward_private(&catalog);
         assert!(matches!(
             reader.try_recv().unwrap(),
             ServiceToClient::AapFrame { max2_motion: true, .. }
         ));
         s.stream(1, &frames, &tx, false, 6);
+        assert!(s.studio.as_ref().unwrap().writer.is_none());
         let IpcInboundCmd::SendAap(start) = rx.try_recv().unwrap() else {
             panic!()
         };
@@ -871,7 +999,7 @@ mod session_tests {
             *aap_connected = true;
             *acl_handle = Some(42);
         }
-        s.max2 = true;
+        s.model = Some(AirPodsModel::AirPodsMax2);
         s.max2_catalogued = true;
         let (tx, rx) = mpsc::channel();
         let (frames, _reader) = mpsc::sync_channel(1);
