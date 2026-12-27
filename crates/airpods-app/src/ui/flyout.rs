@@ -157,6 +157,12 @@ enum ModeReply {
     Timeout,
 }
 
+fn needs_mode_command(current: ListeningMode, pending: Option<ListeningMode>, requested: ListeningMode) -> bool {
+    // Re-selecting a mode does not elicit a fresh 0x0D. A different pending
+    // request still needs to be superseded, even if current already matches.
+    pending.unwrap_or(current) != requested
+}
+
 fn mode_reply(snap: &AirPodsSnapshot, requested: ListeningMode, sent: Instant, elapsed: Duration) -> ModeReply {
     if !snap.aap_connected || snap.safe_mode {
         return ModeReply::Disconnected;
@@ -926,6 +932,14 @@ impl AppHost {
             UiAction::SetListeningMode(mode) => {
                 self.preferred_listening_mode = Some(mode);
                 self.pending_unified_mode = None;
+                let pending = self.ui.pending_listening_mode.map(|(mode, _)| mode);
+                let current = self.transport.shared_state().read()
+                    .map(|s| s.listening_mode).unwrap_or(ListeningMode::Unknown);
+                if !needs_mode_command(current, pending, mode) {
+                    self.ui.mode_timeout = None;
+                    self.repaint();
+                    return;
+                }
                 crate::log_line(&format!("AAP TX: SetListeningMode({mode:?})"));
                 let sent_at = Instant::now();
                 self.ui.mode_timeout = None;
@@ -2151,4 +2165,15 @@ fn cold_anc_waits_for_real_report_then_resumes_normal_timeout() {
     f.set_aap_status(false, false);
     assert_eq!(check(&f, next, 2), ModeReply::Disconnected);
     assert!(f.snapshot(next).listening_mode_at.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_anc_click_does_not_wait_for_a_nonexistent_echo() {
+    use ListeningMode::{NoiseCancellation as Anc, Off, Unknown};
+    assert!(!needs_mode_command(Off, None, Off));
+    assert!(!needs_mode_command(Unknown, Some(Off), Off));
+    assert!(needs_mode_command(Off, Some(Anc), Off));
+    assert!(needs_mode_command(Unknown, None, Off));
+    assert!(needs_mode_command(Off, None, Anc));
 }
