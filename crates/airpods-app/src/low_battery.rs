@@ -91,10 +91,7 @@ impl LowBatteryNotifier {
         };
 
         if snap.model.capabilities().is_over_ear {
-            let headset = match lang {
-                Language::Ru => "Наушники",
-                Language::En => "Headset",
-            };
+            let headset = snap.model.display_name();
             check(
                 &mut self.left,
                 snap.left.level,

@@ -704,6 +704,22 @@ impl TelemetryFusion {
             self.snapshot.model = pkt.model;
         }
 
+        // Beats Solo 4 advertises Continuity 0x07 for proximity only: its battery nibbles and
+        // lid/ear bits are not populated. Never turn those zero nibbles into 0% battery or
+        // bogus InCase/OffHead states; authoritative single-unit battery comes from AAP 0x04.
+        if !self.snapshot.model.capabilities().has_ble_telemetry {
+            self.snapshot.lid_open = false;
+            self.snapshot.case_level = BatteryLevel::Unknown;
+            self.snapshot.case_level_cached = false;
+            self.snapshot.case_charging = false;
+            self.snapshot.left.ear_state = EarState::Unknown;
+            self.snapshot.right.ear_state = EarState::Unknown;
+            if !self.snapshot.aap_connected {
+                self.snapshot.source = TelemetrySource::BleContinuity;
+            }
+            return Some(events);
+        }
+
         // Classify whether this advertisement came from the open case (contains case telemetry)
         // or from an active earbud outside a closed case (case == Unknown).
         let is_case_packet = pkt.case_battery != BatteryLevel::Unknown;
@@ -1024,7 +1040,9 @@ impl TelemetryFusion {
     }
 
     fn unify_over_ear_wear(&mut self) {
-        if !self.snapshot.model.capabilities().is_over_ear {
+        if !self.snapshot.model.capabilities().is_over_ear
+            || !self.snapshot.model.capabilities().has_ear_detection
+        {
             return;
         }
         let worn = matches!(self.snapshot.left.ear_state, EarState::InEar)
@@ -1295,41 +1313,78 @@ impl TelemetryFusion {
                         && s.chars().any(|c| c.is_ascii_alphabetic())
                         && s.chars().any(|c| c.is_ascii_digit())
                 };
-                if let Some(case_sn) = strings
-                    .iter()
-                    .find(|s| (10..=12).contains(&s.len()) && is_upper_alnum_serial(s))
-                {
-                    self.snapshot.case_serial = Some(case_sn.clone());
-                }
-                let mut bud_serials = strings
-                    .iter()
-                    .filter(|s| (14..=20).contains(&s.len()) && is_upper_alnum_serial(s));
-                if let Some(left_sn) = bud_serials.next() {
-                    self.snapshot.left_serial = Some(left_sn.clone());
-                }
-                if let Some(right_sn) = bud_serials.next() {
-                    self.snapshot.right_serial = Some(right_sn.clone());
-                }
-
-                if let Some(fw) = strings
-                    .iter()
-                    .find(|s| {
-                        s.len() >= 5
-                            && *s != "1.0.0"
-                            && s.chars().filter(|&c| c == '.').count() >= 2
-                            && s.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-                    })
-                    .or_else(|| {
-                        strings.iter().find(|s| {
+                // Beats Solo 4 0x1D metadata: [name, model A3140, Apple Inc., device serial,
+                // build 202.102..., build 202.102..., firmware "1.0.00", updater bundle, ...].
+                // There is no case and no per-bud serials; keep the device serial in
+                // `case_serial` (rendered as "Serial" for models without a case).
+                let valid_numeric_fw = |s: &str| {
+                    s.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                };
+                let find_build_or_fw = |strings: &[String]| {
+                    strings
+                        .iter()
+                        .find(|s| {
                             let b = s.as_bytes();
                             (4..=9).contains(&b.len())
                                 && b[0].is_ascii_digit()
                                 && b[1].is_ascii_uppercase()
                                 && b[2..].iter().all(u8::is_ascii_digit)
                         })
-                    })
-                {
-                    self.snapshot.firmware_version = Some(fw.clone());
+                        .cloned()
+                };
+                let beats_metadata = self.snapshot.model == AirPodsModel::BeatsSolo4
+                    || strings
+                        .iter()
+                        .any(|s| s.contains("com.apple.accessory.updater.app"));
+                if beats_metadata {
+                    if let Some(serial) = strings
+                        .iter()
+                        .find(|s| (8..=20).contains(&s.len()) && is_upper_alnum_serial(s))
+                    {
+                        self.snapshot.case_serial = Some(serial.clone());
+                    }
+                    if let Some(fw) = strings
+                        .iter()
+                        .find(|s| {
+                            s.len() <= 8
+                                && s.chars().filter(|&c| c == '.').count() >= 2
+                                && valid_numeric_fw(s)
+                        })
+                        .cloned()
+                        .or_else(|| find_build_or_fw(strings))
+                    {
+                        self.snapshot.firmware_version = Some(fw);
+                    }
+                } else {
+                    if let Some(case_sn) = strings
+                        .iter()
+                        .find(|s| (10..=12).contains(&s.len()) && is_upper_alnum_serial(s))
+                    {
+                        self.snapshot.case_serial = Some(case_sn.clone());
+                    }
+                    let mut bud_serials = strings
+                        .iter()
+                        .filter(|s| (14..=20).contains(&s.len()) && is_upper_alnum_serial(s));
+                    if let Some(left_sn) = bud_serials.next() {
+                        self.snapshot.left_serial = Some(left_sn.clone());
+                    }
+                    if let Some(right_sn) = bud_serials.next() {
+                        self.snapshot.right_serial = Some(right_sn.clone());
+                    }
+
+                    if let Some(fw) = strings
+                        .iter()
+                        .find(|s| {
+                            s.len() >= 5
+                                && *s != "1.0.0"
+                                && s.chars().filter(|&c| c == '.').count() >= 2
+                                && valid_numeric_fw(s)
+                        })
+                        .cloned()
+                        .or_else(|| find_build_or_fw(strings))
+                    {
+                        self.snapshot.firmware_version = Some(fw);
+                    }
                 }
             }
             AapEvent::Unknown { .. } => {}
@@ -2391,6 +2446,82 @@ mod tests {
         f.ingest_aap_event(&AapEvent::DeviceNameChanged("Studio Pods".to_string()), t0);
         f.update_pnp(Some("AirPods Old".to_string()), Some(0x2030), true, true);
         assert_eq!(f.snapshot(t0).device_name, "Studio Pods");
+    }
+
+    #[test]
+    fn beats_solo4_single_battery_metadata_and_ble_are_fused_correctly() {
+        let now = Instant::now();
+        let mut f = TelemetryFusion::new(FusionConfig::default());
+        f.update_pnp(
+            Some("Beats Solo 4".to_string()),
+            Some(0x2025),
+            true,
+            true,
+        );
+        f.set_aap_status(true, false);
+        let snap = f.snapshot(now);
+        assert_eq!(snap.model, AirPodsModel::BeatsSolo4);
+        assert!(!snap.model.capabilities().has_case);
+        assert!(snap.model.capabilities().is_over_ear);
+
+        // Real Solo 4 battery notification: single component (0x01) 91% discharging.
+        let battery =
+            decode_aap_packet(&[4, 0, 4, 0, 4, 0, 1, 1, 1, 0x5B, 2, 1]).expect("solo battery");
+        let events = f.ingest_aap_event(&battery, now);
+        assert_eq!(
+            events,
+            [AirPodsEvent::AapReady {
+                case_visible: false
+            }]
+        );
+        let snap = f.snapshot(now);
+        assert_eq!(snap.left.level, BatteryLevel::Percent(91));
+        assert_eq!(snap.right.level, BatteryLevel::Percent(91));
+        assert!(!snap.left.charging && !snap.right.charging);
+        assert_eq!(snap.case_level, BatteryLevel::Unknown);
+        assert!(!snap.lid_open);
+        // No wear detection: ear state must stay Unknown, never synthesized as "out of ear".
+        assert_eq!(snap.left.ear_state, EarState::Unknown);
+        assert_eq!(snap.right.ear_state, EarState::Unknown);
+
+        // Solo 4 0x1D metadata string list.
+        f.ingest_aap_event(
+            &AapEvent::Metadata {
+                strings: vec![
+                    "Beats Solo 4".into(),
+                    "A3140".into(),
+                    "Apple Inc.".into(),
+                    "TEST1234AB".into(),
+                    "202.10200000630000000006".into(),
+                    "202.10200000630000000006".into(),
+                    "1.0.00".into(),
+                    "com.apple.accessory.updater.app.81".into(),
+                    "2232080".into(),
+                ],
+            },
+            now,
+        );
+        let snap = f.snapshot(now);
+        assert_eq!(snap.device_name, "Beats Solo 4");
+        assert_eq!(snap.model_number.as_deref(), Some("A3140"));
+        assert_eq!(snap.case_serial.as_deref(), Some("TEST1234AB"));
+        assert_eq!(snap.left_serial, None);
+        assert_eq!(snap.right_serial, None);
+        assert_eq!(snap.firmware_version.as_deref(), Some("1.0.00"));
+
+        // BLE proximity advert seen on Solo 4 (PID 0x2025) carries zeros; must not overwrite the
+        // 91% AAP battery or synthesize a lid/ear/case state.
+        let ble = parse_proximity_pairing(&[1, 0x25, 0x20, 0x00, 0x00, 0x00, 0x00, 0]).unwrap();
+        assert_eq!(ble.model, AirPodsModel::BeatsSolo4);
+        let ev = f.ingest_ble(&ble, -45, now).unwrap();
+        assert!(ev.is_empty());
+        let snap = f.snapshot(now);
+        assert_eq!(snap.left.level, BatteryLevel::Percent(91));
+        assert_eq!(snap.right.level, BatteryLevel::Percent(91));
+        assert_eq!(snap.case_level, BatteryLevel::Unknown);
+        assert!(!snap.lid_open);
+        assert_eq!(snap.left.ear_state, EarState::Unknown);
+        assert_eq!(snap.right.ear_state, EarState::Unknown);
     }
 }
 

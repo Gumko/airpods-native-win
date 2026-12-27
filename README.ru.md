@@ -137,6 +137,21 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 | **AirPods (1 / 2 / 3 gen)** | `0x2002` / `0x200F` / `0x2013` | ✅ | Заряд, датчик уха, автопауза, попап |
 | **AirPods Max (USB-C / Lightning)** | `0x201F` / `0x200A` | Вектор | Заряд, датчик уха, ANC / Прозрачность |
 | **AirPods Max 2** | `0x202D` | Вектор | Заряд гарнитуры, датчик ношения, ANC / Прозрачность, адаптивное аудио, отслеживание движений головы (50 Гц) |
+| **Beats Solo 4** | `0x2025` | Глиф | Заряд одного устройства (AAP `0x04`), Head Tracking через RemoteHID `0x800` (OpenTrack / Spatial), переименование |
+
+#### Заметки о Beats Solo 4
+
+Solo 4 (PID `0x2025`) — аксессуар Apple H2/Beats с сервером AAP `0x1001` и датчиком движения
+RemoteHID (`devmotion6`, дескриптор `0x0800`), а не RTBuddy `SensorDataWX`:
+
+- Инициализация AAP зависит от модели: features `0x4D = 0xD7` (никогда `0xFF`), ACK Features
+  `0x2B` не отправляется, а приложение выполняет `HostConnect -> OwnsConnection -> HostConnect -> SetReport(10000 us)`.
+- Заряд — один компонент `0x01` из `0x04`; кейса, датчика уха, ANC, HD Mic (`0x58`) и BLE-телеметрии
+  нет, поэтому соответствующие элементы интерфейса скрыты или отключены.
+- Head Tracking, OpenTrack UDP `127.0.0.1:4242`, Spatial Stereo, Recenter, переименование,
+  Anti-HFP Guard, уведомления о низком заряде и виджет панели задач работают как на других моделях.
+- Формат RemoteHID основан на [MousePods](https://github.com/starman-tech/Mousepods) Маттео Гаудиозо
+  (Matteo Gaudioso, `REMOTEHID-PROTOCOL.md`, документация CC BY 4.0); реализация оригинальная.
 
 **Заряд AirPods Max.** В режиме BLE гарнитура передаёт заряд с шагом 10%. Виджет помечает приблизительное значение знаком ≈ и показывает переданный процент без округления вверх (например, ≈90%). После получения пакета заряда по AAP значение показывается с точностью до 1% без знака ≈.
 
@@ -246,6 +261,7 @@ flowchart LR
 - [kavishdevar/librepods](https://github.com/kavishdevar/librepods) · [FPNDev/wpods](https://github.com/FPNDev/wpods) · [SpriteOvO/AirPodsDesktop](https://github.com/SpriteOvO/AirPodsDesktop)
 - [steam3d/MagicPods-Windows](https://github.com/steam3d/MagicPods-Windows) · [arctumn/ntpods](https://github.com/arctumn/ntpods) · [renanleonel/windows-taskbar-battery](https://github.com/renanleonel/windows-taskbar-battery)
 - [vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2) · [elementarystream/fdk-aac-rs](https://github.com/elementarystream/fdk-aac-rs)
+- [starman-tech/Mousepods](https://github.com/starman-tech/Mousepods) (Matteo Gaudioso) — первая публичная документация протокола Apple RemoteHID (документация CC BY 4.0)
 
 </details>
 

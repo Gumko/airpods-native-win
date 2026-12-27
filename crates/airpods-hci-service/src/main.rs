@@ -284,7 +284,10 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
     }
 
     let pcap = Arc::new(Mutex::new(pcap_writer));
-    let mitm = Arc::new(Mutex::new(L2capMitm::new(airpods.bt_address)));
+    let mitm = Arc::new(Mutex::new(L2capMitm::new_with_product_id(
+        airpods.bt_address,
+        airpods.product_id.unwrap_or(0),
+    )));
     let aap_waker = Arc::new(AapTxWaker::default());
     let (ipc_raw, ipc_cmds) = IpcServer::start(airpods.product_id);
     let ipc = Arc::new(ipc_raw);

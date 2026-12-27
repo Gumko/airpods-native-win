@@ -171,7 +171,9 @@ fn matches_target(dev: &IMMDevice, lower: &str) -> bool {
 }
 
 fn is_airpods_name(name_lower: &str) -> bool {
-    name_lower.contains("airpods")
+    // Beats Solo 4 endpoints are named "Headphones (…Beats Solo 4)"; match both Apple families
+    // when no PnP container GUID is available.
+    name_lower.contains("airpods") || name_lower.contains("beats")
 }
 
 fn is_hfp_name(name_lower: &str) -> bool {
@@ -535,6 +537,23 @@ fn set_default_endpoint_all_roles(device_id: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Returns the current Windows default playback endpoint id (console role), if any.
+pub fn default_render_endpoint_id() -> Option<String> {
+    let _com = ComGuard::enter();
+    unsafe {
+        let en: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let id_pw = dev.GetId().ok()?;
+        id_pw.to_string().ok()
+    }
+}
+
+/// Switches Windows default playback (all roles) to the given render endpoint id.
+pub fn set_default_playback_endpoint(device_id: &str) -> Result<(), String> {
+    set_default_endpoint_all_roles(device_id)
 }
 
 /// Switches Windows default playback (all roles) to the active AirPods A2DP Stereo endpoint.

@@ -1,3 +1,4 @@
+use airpods_protocol::remotehid::REMOTEHID_STUDIO_MOTION;
 use airpods_protocol::studio::{
     MAX2_MOTION_SERVICE, MotionRecord, motion_rate_hz, motion_service_allowed,
     parse_rtbuddy_motion_records,
@@ -129,7 +130,9 @@ impl Session {
         motion: u8,
     ) {
         if Self::active_handle(&self.status).is_none()
-            || !(matches!(motion, 0 | 255) || motion_service_allowed(motion, self.max2_motion()))
+            || !(motion == REMOTEHID_STUDIO_MOTION
+                || matches!(motion, 0 | 255)
+                || motion_service_allowed(motion, self.max2_motion()))
             || self.studio.as_ref().is_some_and(|s| s.client != client)
         {
             return;
@@ -168,6 +171,8 @@ impl Session {
             send(vec![
                 4, 0, 4, 0, 23, 0, 0, 0, 16, 0, 7, 0, 8, 130, 2, 16, 2, 34, 0,
             ]);
+        } else if motion == REMOTEHID_STUDIO_MOTION {
+            // App drives RemoteHID itself via StudioAap; just reserve the 0x17 stream owner.
         } else if motion != 0 && motion != old_motion {
             send(motion_command(motion, true));
         }
@@ -320,6 +325,8 @@ impl Session {
         }
         let key = match decode_aap_packet(raw) {
             Some(Metadata { .. }) => 0,
+            Some(Battery(_)) => 0xFE,
+            Some(PrimaryPod { .. }) => 0xFD,
             Some(DeviceNameChanged(_)) => 0xFF,
             Some(
                 ListeningMode(_)
@@ -792,6 +799,25 @@ fn serve_pipe_client_with_timeout(
                                 let _ = cmd_tx.send(IpcInboundCmd::SendAap(raw));
                             }
                         }
+                        ClientToService::StudioAap { hex } => {
+                            // Only the current exclusive Studio owner may inject private 0x17/0x58
+                            // frames (used by RemoteHID HostConnect/SetReport on Beats Solo 4).
+                            let owns_studio = session
+                                .lock()
+                                .ok()
+                                .is_some_and(|state| {
+                                    state
+                                        .studio
+                                        .as_ref()
+                                        .is_some_and(|owner| owner.client == client)
+                                });
+                            if owns_studio
+                                && let Some(raw) = decode_hex(&hex)
+                                && raw.len() <= 1024
+                            {
+                                let _ = cmd_tx.send(IpcInboundCmd::SendAap(raw));
+                            }
+                        }
                         ClientToService::SetSafeMode { enabled } => {
                             let _ = cmd_tx.send(IpcInboundCmd::SetSafeMode(enabled));
                         }
@@ -1082,12 +1108,13 @@ mod session_tests {
         };
         let latest = [4, 0, 4, 0, 9, 0, 13, 2, 0, 0, 0];
         let h2 = [4, 0, 4, 0, 9, 0, 37, 1, 0, 0, 0];
+        let battery = [4, 0, 4, 0, 4, 0, 1, 8, 1, 50, 2, 1];
         for raw in [
             &[4, 0, 4, 0, 9, 0, 13, 1, 0, 0, 0][..],
             &h2,
             &latest,
             &[4, 0, 4, 0, 6, 0, 0, 0],
-            &[4, 0, 4, 0, 4, 0, 1, 8, 1, 50, 2, 1],
+            &battery,
         ] {
             session.remember(raw, &frame(raw));
         }
@@ -1096,7 +1123,12 @@ mod session_tests {
         session.replay(&tx);
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
-            [status.clone(), frame(&latest), frame(&h2)]
+            [
+                status.clone(),
+                frame(&latest),
+                frame(&h2),
+                frame(&battery)
+            ]
         );
         session.update(Session::new().status);
         session.update(status.clone());

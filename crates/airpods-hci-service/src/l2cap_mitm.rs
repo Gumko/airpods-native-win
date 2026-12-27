@@ -1,10 +1,12 @@
 use airpods_protocol::aap::{
-    AAP_L2CAP_PSM, encode_claim_connection, encode_enable_features, encode_handshake,
-    encode_subscribe_notifications,
+    AAP_L2CAP_PSM, encode_claim_connection, encode_enable_features, encode_enable_features_d7,
+    encode_get_device_info, encode_handshake, encode_subscribe_notifications,
 };
+use airpods_protocol::AirPodsModel;
 use airpods_protocol::studio::MAX2_MOTION_POLL;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Weak;
+use std::time::{Duration, Instant};
 
 /// Private high Local CID reserved for our injected AAP L2CAP channel so it never collides
 /// with Windows `BthPort.sys` dynamic CIDs (`0x0040..0x0FFF`).
@@ -241,6 +243,12 @@ enum AclOwner {
 ///   so Windows `BthPort.sys` controller flow control stays exact.
 pub struct L2capMitm {
     target_bd_addr: [u8; 6],
+    /// Beats Solo 4 uses `0x4D = 0xD7` (not `0xFF`), sends no `0x2B` Features ACK, and must
+    /// not receive an automatic OwnsConnection before the app's HostConnect sequence.
+    beats_solo4: bool,
+    /// After the Solo 4 Features packet is queued, Notifications (`0x0F`) are queued a short
+    /// moment later without waiting for a `0x2B` ACK (which the Solo 4 never sends).
+    beats_notify_at: Option<Instant>,
     safe_mode: bool,
     encrypted: bool,
     acl_handle: Option<u16>,
@@ -292,6 +300,8 @@ impl L2capMitm {
         let target_bd_addr = [be[7], be[6], be[5], be[4], be[3], be[2]];
         Self {
             target_bd_addr,
+            beats_solo4: false,
+            beats_notify_at: None,
             safe_mode: false,
             encrypted: false,
             acl_handle: None,
@@ -320,6 +330,39 @@ impl L2capMitm {
             diag_events: VecDeque::new(),
             packets_rx: 0,
             packets_tx: 0,
+        }
+    }
+
+    /// Creates the MITM for a specific paired Apple/Beats product ID. Beats Solo 4 (`0x2025`)
+    /// gets its own AAP init profile (0xD7 features, no 0x2B wait, app-driven HostConnect/owns).
+    pub fn new_with_product_id(target_bt_addr_u64: u64, product_id: u16) -> Self {
+        let mut m = Self::new(target_bt_addr_u64);
+        m.beats_solo4 = AirPodsModel::from_product_id(product_id) == AirPodsModel::BeatsSolo4;
+        m
+    }
+
+    /// Periodic hook called from the USB/IP transmit loop. Completes the Solo 4 feature /
+    /// notification handshake without requiring an AirPods `0x2B` Features ACK.
+    pub fn poll_init(&mut self) {
+        if !self.beats_solo4 {
+            return;
+        }
+        let Some(at) = self.beats_notify_at else {
+            return;
+        };
+        if Instant::now() < at {
+            return;
+        }
+        self.beats_notify_at = None;
+        if self.aap_stage != AapInitStage::FeaturesSent {
+            return;
+        }
+        if let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) {
+            println!("[aap] Beats Solo 4: sending Notifications (0x0F) + device info request (0x01)");
+            self.enqueue_l2cap_pdu(handle, remote_cid, &encode_subscribe_notifications());
+            self.enqueue_l2cap_pdu(handle, remote_cid, &encode_get_device_info());
+            self.packets_tx = self.packets_tx.saturating_add(2);
+            self.aap_stage = AapInitStage::Subscribed;
         }
     }
 
@@ -550,6 +593,7 @@ impl L2capMitm {
         self.aap_stage = AapInitStage::NotStarted;
         self.settings_burst_seen = false;
         self.settings_reasked = false;
+        self.beats_notify_at = None;
         self.in_flight.clear();
         self.last_tx = None;
         self.windows_fragment_remaining = 0;
@@ -673,6 +717,10 @@ impl L2capMitm {
                         self.state = L2capState::WaitingForEncryption;
                         let enc_enabled = params[10];
                         self.encrypted = enc_enabled != 0;
+                        println!(
+                            "[aap] target ACL up handle=0x{handle:04X} encrypted={}",
+                            self.encrypted
+                        );
                         if enc_enabled != 0 && !self.safe_mode {
                             self.initiate_l2cap_aap(handle);
                         }
@@ -689,6 +737,9 @@ impl L2capMitm {
                 let enc_enabled = params[3];
                 if status == 0 && self.acl_handle == Some(handle) {
                     self.encrypted = enc_enabled != 0;
+                    println!(
+                        "[aap] encryption change on handle 0x{handle:04X} enabled={enc_enabled}"
+                    );
                 }
                 if status == 0
                     && enc_enabled != 0
@@ -874,6 +925,9 @@ impl L2capMitm {
         sig.extend_from_slice(&LOCAL_AAP_CID.to_le_bytes());
         self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &sig);
         self.state = L2capState::ConnReqSent { sig_id };
+        println!(
+            "[aap] L2CAP ConnReq PSM 0x{AAP_L2CAP_PSM:04X} -> handle 0x{handle:04X} sig 0x{sig_id:02X}"
+        );
     }
 
     /// Iterates every TLV command inside a `CID 0x0001` L2CAP Signaling PDU (Core Vol 3 Part A §4.1
@@ -968,6 +1022,7 @@ impl L2capMitm {
                 if let L2capState::ConnReqSent { sig_id } = self.state
                     && id == sig_id
                 {
+                    println!("[aap] L2CAP ConnRsp result=0x{result:04X} dcid=0x{dcid:04X}");
                     match result {
                         0x0000 => {
                             // Connection successful -> send Configuration Request (MTU = 1024)
@@ -1083,6 +1138,7 @@ impl L2capMitm {
                 self.aap_stage = AapInitStage::NotStarted;
                 self.settings_burst_seen = false;
                 self.settings_reasked = false;
+                self.beats_notify_at = None;
                 true
             }
             L2CAP_DISCONN_RSP if data.len() >= 4 => {
@@ -1098,6 +1154,8 @@ impl L2capMitm {
     fn enter_open_state(&mut self, handle: u16, remote_cid: u16) {
         self.state = L2capState::Open { remote_cid };
         self.aap_stage = AapInitStage::HandshakeSent;
+        self.beats_notify_at = None;
+        println!("[aap] L2CAP channel OPEN remote_cid=0x{remote_cid:04X}; sending handshake");
         // Stage 1 of Apple H2 AAP init: send ONLY Handshake first, then wait for
         // Handshake ACK (`01 00 04 00`) before sending Features (`0x4D`), then wait for
         // Features ACK (`04 00 04 00 2B 00`) before subscribing to Notifications (`0x0F`).
@@ -1113,20 +1171,42 @@ impl L2capMitm {
             if self.aap_stage == AapInitStage::HandshakeSent
                 && aap_bytes.starts_with(&[0x01, 0x00, 0x04, 0x00])
             {
-                println!("[aap] Handshake ACK received -> sending H2 Features (0x4D)");
-                self.enqueue_l2cap_pdu(handle, remote_cid, &encode_enable_features());
-                self.packets_tx = self.packets_tx.saturating_add(1);
-                self.aap_stage = AapInitStage::FeaturesSent;
+                if self.beats_solo4 {
+                    println!(
+                        "[aap] Beats Solo 4 Handshake ACK received -> sending features 0xD7"
+                    );
+                    self.enqueue_l2cap_pdu(handle, remote_cid, &encode_enable_features_d7());
+                    self.packets_tx = self.packets_tx.saturating_add(1);
+                    self.aap_stage = AapInitStage::FeaturesSent;
+                    // Solo 4 never sends the AirPods `0x2B` Features ACK; poll_init() queues
+                    // Notifications (0x0F) shortly after. OwnsConnection is deliberately left
+                    // to the app so it can send HostConnect -> owns -> HostConnect in order.
+                    self.beats_notify_at =
+                        Some(Instant::now() + Duration::from_millis(200));
+                } else {
+                    println!("[aap] Handshake ACK received -> sending H2 Features (0x4D)");
+                    self.enqueue_l2cap_pdu(handle, remote_cid, &encode_enable_features());
+                    self.packets_tx = self.packets_tx.saturating_add(1);
+                    self.aap_stage = AapInitStage::FeaturesSent;
+                }
             } else if self.aap_stage == AapInitStage::FeaturesSent
                 && aap_bytes.starts_with(&[0x04, 0x00, 0x04, 0x00, 0x2B, 0x00])
             {
-                println!(
-                    "[aap] Features ACK (0x2B) received -> subscribing Notifications (0x0F) + OwnsConnection"
-                );
-                self.enqueue_l2cap_pdu(handle, remote_cid, &encode_subscribe_notifications());
-                self.enqueue_l2cap_pdu(handle, remote_cid, &encode_claim_connection());
-                self.packets_tx = self.packets_tx.saturating_add(2);
-                self.aap_stage = AapInitStage::Subscribed;
+                if self.beats_solo4 {
+                    // Unexpected on Solo 4, but harmless: complete subscription without claim.
+                    self.beats_notify_at = None;
+                    self.enqueue_l2cap_pdu(handle, remote_cid, &encode_subscribe_notifications());
+                    self.packets_tx = self.packets_tx.saturating_add(1);
+                    self.aap_stage = AapInitStage::Subscribed;
+                } else {
+                    println!(
+                        "[aap] Features ACK (0x2B) received -> subscribing Notifications (0x0F) + OwnsConnection"
+                    );
+                    self.enqueue_l2cap_pdu(handle, remote_cid, &encode_subscribe_notifications());
+                    self.enqueue_l2cap_pdu(handle, remote_cid, &encode_claim_connection());
+                    self.packets_tx = self.packets_tx.saturating_add(2);
+                    self.aap_stage = AapInitStage::Subscribed;
+                }
             } else if self.aap_stage == AapInitStage::Subscribed
                 && aap_bytes.len() >= 6
                 && aap_bytes[0..4] == [0x04, 0x00, 0x04, 0x00]
@@ -1134,7 +1214,8 @@ impl L2capMitm {
                 let opcode = u16::from_le_bytes([aap_bytes[4], aap_bytes[5]]);
                 if opcode == 0x0009 || opcode == 0x001D {
                     self.settings_burst_seen = true;
-                } else if opcode == 0x0006
+                } else if !self.beats_solo4
+                    && opcode == 0x0006
                     && !self.settings_burst_seen
                     && !self.settings_reasked
                     && aap_bytes.len() >= 8
@@ -2036,6 +2117,72 @@ mod tests {
                 "HCI SCO 0x2C status=0x00 link_type=2 air_mode=3",
             ]
         );
+    }
+
+    #[test]
+    fn beats_solo4_aap_init_uses_d7_features_and_never_auto_claims_connection() {
+        let mac: u64 = 0xAABB_CCDD_EEFF;
+        let mut mitm = L2capMitm::new_with_product_id(mac, 0x2025);
+        let conn_evt = [
+            HCI_EVT_CONN_COMPLETE, 11, 0x00, 0x42, 0x00, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA,
+            0x01, 0x00,
+        ];
+        let _ = mitm.on_hci_event(&conn_evt);
+        let _ = mitm.on_hci_event(&[HCI_EVT_ENCRYPTION_CHANGE, 4, 0x00, 0x42, 0x00, 0x01]);
+        let conn_req = mitm.pop_tx_acl().expect("ConnReq queued");
+        let sig_id = conn_req[9];
+        let conn_rsp = [
+            L2CAP_CONN_RSP, sig_id, 8, 0, 0x55, 0x00, (LOCAL_AAP_CID & 0xFF) as u8,
+            (LOCAL_AAP_CID >> 8) as u8, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let _ = mitm.on_acl_rx(&make_acl_rx(0x0042, L2CAP_SIGNALING_CID, &conn_rsp));
+        let cfg_req = mitm.pop_tx_acl().expect("ConfReq queued");
+        let cfg_id = cfg_req[9];
+        let peer_cfg_req = [
+            L2CAP_CONF_REQ, 0x07, 4, 0, (LOCAL_AAP_CID & 0xFF) as u8, (LOCAL_AAP_CID >> 8) as u8,
+            0x00, 0x00,
+        ];
+        let _ = mitm.on_acl_rx(&make_acl_rx(0x0042, L2CAP_SIGNALING_CID, &peer_cfg_req));
+        let _ = mitm.pop_tx_acl();
+        let peer_cfg_rsp = [
+            L2CAP_CONF_RSP, cfg_id, 6, 0, (LOCAL_AAP_CID & 0xFF) as u8,
+            (LOCAL_AAP_CID >> 8) as u8, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let _ = mitm.on_acl_rx(&make_acl_rx(0x0042, L2CAP_SIGNALING_CID, &peer_cfg_rsp));
+        assert!(mitm.is_aap_open());
+
+        // Handshake goes out first.
+        let handshake = mitm.pop_tx_acl().expect("handshake queued");
+        assert_eq!(&handshake[8..12], &[0x00, 0x00, 0x04, 0x00]);
+        assert!(mitm.pop_tx_acl().is_none());
+
+        // Solo 4 Handshake ACK -> features 0x4D = 0xD7 (never 0xFF), and NO OwnsConnection yet.
+        let hs_ack = [0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00];
+        let _ = mitm.on_acl_rx(&make_acl_rx(0x0042, LOCAL_AAP_CID, &hs_ack));
+        let _ = mitm.pop_inbound_aap();
+        let features = mitm.pop_tx_acl().expect("Solo 4 features queued");
+        assert_eq!(&features[feat_payload_start(&features)..], &[0x04, 0x00, 0x04, 0x00, 0x4D, 0x00, 0xD7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert!(mitm.pop_tx_acl().is_none());
+
+        // No 0x2B Features ACK arrives on Solo 4; poll_init must queue Notifications (0x0F) only.
+        std::thread::sleep(Duration::from_millis(230));
+        mitm.poll_init();
+        let notif = mitm.pop_tx_acl().expect("Solo 4 notifications queued");
+        assert_eq!(&notif[feat_payload_start(&notif)..], &[0x04, 0x00, 0x04, 0x00, 0x0F, 0x00, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let info = mitm.pop_tx_acl().expect("Solo 4 device info request queued");
+        assert_eq!(&info[feat_payload_start(&info)..], &[0x04, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00]);
+        assert!(
+            mitm.pop_tx_acl().is_none(),
+            "Solo 4 owns-connection must be app-driven between two HostConnects"
+        );
+        // A second poll_init is a no-op.
+        mitm.poll_init();
+        assert!(mitm.pop_tx_acl().is_none());
+    }
+
+    fn feat_payload_start(_acl: &[u8]) -> usize {
+        // ACL header (4) + L2CAP length/cid (4)
+        8
     }
 }
 
