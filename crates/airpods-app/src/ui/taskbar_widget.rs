@@ -1540,9 +1540,14 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
     let s = tr(lang);
     let ru = lang == Language::Ru;
     let off_txt = if ru { "Откл." } else { "Off" };
+    let brand = if state.model.capabilities().is_over_ear {
+        state.model.display_name()
+    } else {
+        "AirPods"
+    };
     match widget_visual_state(state) {
         WidgetVisualState::Off => {
-            return ("AirPods".to_string(), off_txt.to_string());
+            return (brand.to_string(), off_txt.to_string());
         }
         WidgetVisualState::ClosedAway => {
             let bot = match state.case_level.as_percent() {
@@ -1552,7 +1557,7 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
                 }
                 None => off_txt.to_string(),
             };
-            return ("AirPods".to_string(), bot);
+            return (brand.to_string(), bot);
         }
         WidgetVisualState::InCaseOpen | WidgetVisualState::Active => {}
     }
@@ -1572,8 +1577,8 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
                 let bolt = if charging { "⚡" } else { "" };
                 format!("{}{bolt}", super::headset_percent(p, state.headset_ble_estimate))
             }
-            None if state.classic_connected => "AirPods".to_string(),
-            None => "AirPods · --".to_string(),
+            None if state.classic_connected => brand.to_string(),
+            None => format!("{brand} — --"),
         };
         let bot = if out_of_ear_off {
             if ru {
@@ -1581,7 +1586,9 @@ fn format_compact_lines_for_lang(state: &AirPodsSnapshot, lang: Language) -> (St
             } else {
                 "Off head".to_string()
             }
-        } else if state.listening_mode != ListeningMode::Unknown {
+        } else if state.model.capabilities().has_anc
+            && state.listening_mode != ListeningMode::Unknown
+        {
             listening_mode_short_label(lang, state.listening_mode).to_string()
         } else if state.classic_connected {
             if state.aap_connected {
@@ -2618,4 +2625,33 @@ mod tests {
         assert!(is_sibling_taskbar_rect(&wide_ok, &ctx));
         assert!(!is_sibling_taskbar_rect(&too_wide, &ctx));
     }
+    #[test]
+    fn beats_solo4_compact_widget_uses_device_brand_and_skips_listening_mode() {
+        let mut s = AirPodsSnapshot {
+            model: airpods_protocol::AirPodsModel::BeatsSolo4,
+            classic_connected: true,
+            aap_connected: true,
+            listening_mode: ListeningMode::Unknown,
+            ..Default::default()
+        };
+        s.left.level = airpods_protocol::BatteryLevel::Percent(66);
+        s.right.level = s.left.level;
+        assert_eq!(
+            format_compact_lines_for_lang(&s, Language::En),
+            ("66%".to_string(), "AAP".to_string())
+        );
+        let off = AirPodsSnapshot {
+            model: airpods_protocol::AirPodsModel::BeatsSolo4,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_compact_lines_for_lang(&off, Language::En),
+            ("Beats Solo 4".to_string(), "Off".to_string())
+        );
+        assert_eq!(
+            format_compact_lines_for_lang(&off, Language::Ru),
+            ("Beats Solo 4".to_string(), "Откл.".to_string())
+        );
+    }
+
 }

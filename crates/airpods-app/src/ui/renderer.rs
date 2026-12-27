@@ -8,7 +8,7 @@ use crate::studio_runner::{StudioPhase, StudioSnapshot};
 use crate::ui::{Win11Theme, draw_device_glyph, with_alpha};
 use airpods_audio::{AudioStatusSnapshot, ChimeSide};
 use airpods_protocol::aap::{CYCLE_ADAPTIVE, CYCLE_ANC, CYCLE_OFF, CYCLE_TRANSPARENCY};
-use airpods_protocol::{AirPodsSnapshot, BatteryLevel, ListeningMode, MicMode, TelemetrySource};
+use airpods_protocol::{AirPodsModel, AirPodsSnapshot, BatteryLevel, ListeningMode, MicMode, TelemetrySource};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -278,6 +278,14 @@ impl FlyoutRenderer {
         let s = tr(cfg.language);
 
         let prev_hover = ui.hovered_index;
+        let show_h2_tab = has_h2_controls(snap.model);
+        let show_studio_tab = snap.model != AirPodsModel::BeatsSolo4;
+        if ui.tab == FlyoutTab::H2 && !show_h2_tab {
+            ui.tab = FlyoutTab::Home;
+        }
+        if ui.tab == FlyoutTab::Studio && !show_studio_tab {
+            ui.tab = FlyoutTab::Home;
+        }
         ui.hit_regions.clear();
 
         unsafe {
@@ -291,6 +299,12 @@ impl FlyoutRenderer {
 
             // 1. Header bar
             let pad = 16.0;
+            let solo4_header = snap.model == AirPodsModel::BeatsSolo4;
+            let header_right = if solo4_header {
+                w_dip - 152.0
+            } else {
+                w_dip - 136.0
+            };
             let is_closed = snap.is_case_closed_away();
             let is_linked = snap.is_actively_linked();
             let is_conn = is_linked && !is_closed && snap.audio_endpoint_active;
@@ -345,7 +359,7 @@ impl FlyoutRenderer {
                 D2D_RECT_F {
                     left: pad + 48.0,
                     top: 13.0,
-                    right: w_dip - 136.0,
+                    right: header_right,
                     bottom: 33.0,
                 },
                 theme.text_primary,
@@ -367,7 +381,11 @@ impl FlyoutRenderer {
                 format!("{short_model} · {}", s.case_closed)
             } else {
                 let conn_txt = if is_conn { s.connected } else { s.disconnected };
-                format!("{short_model} · {conn_txt} ({tier_txt})")
+                if solo4_header {
+                    format!("{conn_txt} · {tier_txt}")
+                } else {
+                    format!("{short_model} · {conn_txt} ({tier_txt})")
+                }
             };
             draw_str(
                 rt,
@@ -376,7 +394,7 @@ impl FlyoutRenderer {
                 D2D_RECT_F {
                     left: pad + 48.0,
                     top: 32.0,
-                    right: w_dip - 136.0,
+                    right: header_right,
                     bottom: 50.0,
                 },
                 if is_conn {
@@ -386,11 +404,11 @@ impl FlyoutRenderer {
                 },
             );
 
-            // About / Support icon button (ⓘ)
+            // About / Support icon button. On Solo 4 it sits left of the header battery.
             let about_rect = D2D_RECT_F {
-                left: w_dip - 130.0,
+                left: if solo4_header { w_dip - 44.0 } else { w_dip - 130.0 },
                 top: 18.0,
-                right: w_dip - 102.0,
+                right: if solo4_header { w_dip - pad } else { w_dip - 102.0 },
                 bottom: 46.0,
             };
             let about_idx = push_hit(ui, about_rect, UiAction::ToggleAbout);
@@ -429,61 +447,149 @@ impl FlyoutRenderer {
                 },
             );
 
-            // Connect / Disconnect button
-            let conn_rect = D2D_RECT_F {
-                left: w_dip - 96.0,
-                top: 18.0,
-                right: w_dip - pad,
-                bottom: 46.0,
-            };
-            let conn_idx = push_hit(ui, conn_rect, UiAction::ToggleConnect);
-            let conn_hover = prev_hover == Some(conn_idx);
-            let conn_bg = if is_conn {
-                if conn_hover {
-                    theme.card_bg_hover
-                } else {
-                    theme.card_bg
+            // Beats Solo 4: the single battery indicator lives in the header, no battery card.
+            if solo4_header {
+                let level = snap
+                    .left
+                    .level
+                    .as_percent()
+                    .into_iter()
+                    .chain(snap.right.level.as_percent())
+                    .max()
+                    .map(BatteryLevel::Percent)
+                    .unwrap_or(BatteryLevel::Unknown);
+                let charging =
+                    (snap.left.charging || snap.right.charging) && is_linked && !is_closed;
+                let cached = snap.left.level_cached && snap.right.level_cached;
+                let dimmed = !is_linked || is_closed || cached;
+                let pct_txt = match level.as_percent() {
+                    Some(p) if charging => format!("{p}% \u{26A1}"),
+                    Some(p) => format!("{p}%"),
+                    None => "--".to_string(),
+                };
+                let pct_rc = D2D_RECT_F {
+                    left: w_dip - 146.0,
+                    top: 11.0,
+                    right: w_dip - 54.0,
+                    bottom: 35.0,
+                };
+                draw_str(
+                    rt,
+                    &self.fmt_big_num,
+                    &pct_txt,
+                    pct_rc,
+                    if dimmed {
+                        theme.text_muted
+                    } else {
+                        theme.text_primary
+                    },
+                );
+                let bar_rc = D2D_RECT_F {
+                    left: w_dip - 146.0,
+                    top: 38.0,
+                    right: w_dip - 54.0,
+                    bottom: 43.0,
+                };
+                draw_rounded_card(
+                    rt,
+                    bar_rc,
+                    2.5,
+                    with_alpha(theme.text_muted, 0.24),
+                    with_alpha(theme.card_border, 0.0),
+                );
+                if let Some(p) = level.as_percent() {
+                    let fw =
+                        (bar_rc.right - bar_rc.left) * (p as f32 / 100.0).clamp(0.08, 1.0);
+                    let raw_bar = theme.battery_color(level, charging);
+                    let fill_rc = D2D_RECT_F {
+                        left: bar_rc.left,
+                        top: bar_rc.top,
+                        right: bar_rc.left + fw,
+                        bottom: bar_rc.bottom,
+                    };
+                    draw_rounded_card(
+                        rt,
+                        fill_rc,
+                        2.5,
+                        if dimmed {
+                            with_alpha(raw_bar, 0.42)
+                        } else {
+                            raw_bar
+                        },
+                        with_alpha(theme.card_border, 0.0),
+                    );
                 }
-            } else {
-                with_alpha(theme.accent, if conn_hover { 0.92 } else { 0.78 })
-            };
-            draw_rounded_card(rt, conn_rect, 7.0, conn_bg, theme.card_border);
-            draw_str(
-                rt,
-                &self.fmt_body_center,
-                if ui.connect_busy {
-                    s.busy
-                } else if is_conn {
-                    s.disconnect
-                } else {
-                    s.connect
-                },
-                conn_rect,
-                if is_conn {
-                    theme.text_primary
-                } else {
-                    crate::ui::rgba_u8(255, 255, 255, 1.0)
-                },
-            );
+            }
 
-            // 2. Segmented Tab Bar (Overview / H2 / Studio / Settings)
+            // Connect / Disconnect button (removed from the Solo 4 header).
+            if !solo4_header {
+                // Connect / Disconnect button
+                let conn_rect = D2D_RECT_F {
+                    left: w_dip - 96.0,
+                    top: 18.0,
+                    right: w_dip - pad,
+                    bottom: 46.0,
+                };
+                let conn_idx = push_hit(ui, conn_rect, UiAction::ToggleConnect);
+                let conn_hover = prev_hover == Some(conn_idx);
+                let conn_bg = if is_conn {
+                    if conn_hover {
+                        theme.card_bg_hover
+                    } else {
+                        theme.card_bg
+                    }
+                } else {
+                    with_alpha(theme.accent, if conn_hover { 0.92 } else { 0.78 })
+                };
+                draw_rounded_card(rt, conn_rect, 7.0, conn_bg, theme.card_border);
+                draw_str(
+                    rt,
+                    &self.fmt_body_center,
+                    if ui.connect_busy {
+                        s.busy
+                    } else if is_conn {
+                        s.disconnect
+                    } else {
+                        s.connect
+                    },
+                    conn_rect,
+                    if is_conn {
+                        theme.text_primary
+                    } else {
+                        crate::ui::rgba_u8(255, 255, 255, 1.0)
+                    },
+                );
+            }
+
+            // 2. Segmented Tab Bar (Overview / H2 / Studio) + Settings cog button
+            let cog_size = 30.0;
+            let cog_gap = 6.0;
             let tab_bar = D2D_RECT_F {
                 left: pad,
+                top: 62.0,
+                right: w_dip - pad - cog_size - cog_gap,
+                bottom: 92.0,
+            };
+            let settings_rect = D2D_RECT_F {
+                left: w_dip - pad - cog_size,
                 top: 62.0,
                 right: w_dip - pad,
                 bottom: 92.0,
             };
             draw_rounded_card(rt, tab_bar, 8.0, theme.pill_bg, theme.card_border);
-            let seg_w = (tab_bar.right - tab_bar.left - 6.0) / 4.0;
-            for (i, (tab, label)) in [
+            let mut tabs: Vec<(FlyoutTab, &str)> = vec![
                 (FlyoutTab::Home, s.tab_home),
                 (FlyoutTab::H2, s.tab_h2),
                 (FlyoutTab::Studio, s.tab_studio),
-                (FlyoutTab::Settings, s.tab_settings),
-            ]
-            .iter()
-            .enumerate()
-            {
+            ];
+            if !show_h2_tab {
+                tabs.retain(|(tab, _)| *tab != FlyoutTab::H2);
+            }
+            if !show_studio_tab {
+                tabs.retain(|(tab, _)| *tab != FlyoutTab::Studio);
+            }
+            let seg_w = (tab_bar.right - tab_bar.left - 6.0) / tabs.len() as f32;
+            for (i, (tab, label)) in tabs.iter().enumerate() {
                 let rc = D2D_RECT_F {
                     left: tab_bar.left + 3.0 + i as f32 * seg_w,
                     top: tab_bar.top + 3.0,
@@ -509,10 +615,45 @@ impl FlyoutRenderer {
                 draw_str(rt, &self.fmt_body_center, label, rc, tab_color);
             }
 
+            // Settings cog button (replaces the old Settings tab).
+            let settings_idx = push_hit(ui, settings_rect, UiAction::SelectTab(FlyoutTab::Settings));
+            let settings_active = ui.tab == FlyoutTab::Settings;
+            let settings_hover = prev_hover == Some(settings_idx);
+            let settings_bg = if settings_active {
+                with_alpha(theme.accent, 0.24)
+            } else if settings_hover {
+                theme.card_bg_hover
+            } else {
+                theme.card_bg
+            };
+            draw_rounded_card(
+                rt,
+                settings_rect,
+                7.0,
+                settings_bg,
+                if settings_active {
+                    with_alpha(theme.accent, 0.6)
+                } else {
+                    theme.card_border
+                },
+            );
+            let cog_col = if settings_active {
+                theme.accent_light
+            } else {
+                theme.text_secondary
+            };
+            draw_gear_icon(
+                rt,
+                (settings_rect.left + settings_rect.right) * 0.5,
+                (settings_rect.top + settings_rect.bottom) * 0.5,
+                6.2,
+                &cog_col,
+            );
+
             // 3. Tab body
             match ui.tab {
                 FlyoutTab::Home => {
-                    self.render_home_tab(rt, w_dip, snap, cfg, theme, ui, prev_hover);
+                    self.render_home_tab(rt, w_dip, snap, studio, cfg, theme, ui, prev_hover);
                 }
                 FlyoutTab::H2 => {
                     self.render_h2_tab(rt, w_dip, snap, cfg, theme, ui, prev_hover);
@@ -533,17 +674,23 @@ impl FlyoutRenderer {
                 .and_then(|idx| ui.hit_regions.get(idx))
                 .map(|hr| &hr.action);
             let (hint_text, is_highlighted) = if let Some(act) = hovered_action
-                && let Some(tip) = action_tooltip(act, cfg.language, is_conn)
+                && let Some(tip) = action_tooltip(act, cfg.language, is_conn, snap.model)
             {
                 (tip.to_string(), true)
-            } else if ui.tab == FlyoutTab::Studio
+            } else if (ui.tab == FlyoutTab::Studio
+                || (ui.tab == FlyoutTab::Home && snap.model == AirPodsModel::BeatsSolo4))
                 && let Some(err) = studio.last_error.as_ref()
             {
                 (err.clone(), true)
             } else if let Some(toast) = ui.status_toast.as_ref() {
                 (toast.clone(), true)
             } else {
-                (s.hint_default.to_string(), false)
+                let default_hint = if snap.model == AirPodsModel::BeatsSolo4 {
+                    s.hint_solo4
+                } else {
+                    s.hint_default
+                };
+                (default_hint.to_string(), false)
             };
 
             let info_box = D2D_RECT_F {
@@ -596,6 +743,7 @@ impl FlyoutRenderer {
         rt: &ID2D1HwndRenderTarget,
         w_dip: f32,
         snap: &AirPodsSnapshot,
+        studio: &StudioSnapshot,
         cfg: &AppConfig,
         theme: &Win11Theme,
         ui: &mut UiState,
@@ -631,7 +779,13 @@ impl FlyoutRenderer {
             .unwrap_or(BatteryLevel::Unknown);
         let cards = [
             (
-                if caps.is_over_ear { s.headset } else { s.left },
+                if snap.model == AirPodsModel::BeatsSolo4 {
+                    snap.model.display_name()
+                } else if caps.is_over_ear {
+                    s.headset
+                } else {
+                    s.left
+                },
                 if caps.is_over_ear {
                     headset_level
                 } else {
@@ -641,6 +795,12 @@ impl FlyoutRenderer {
                 if caps.is_over_ear {
                     if snap.left.level_cached && snap.right.level_cached {
                         format!("({})", s.cached)
+                    } else if !caps.has_ear_detection {
+                        if snap.aap_connected {
+                            s.connected.to_string()
+                        } else {
+                            s.disconnected.to_string()
+                        }
                     } else {
                         let wear = wear_state_label(cfg.language, snap.left.ear_state, true);
                         if snap.headset_ble_estimate && headset_level.as_percent().is_some() {
@@ -691,103 +851,106 @@ impl FlyoutRenderer {
             ),
         ];
 
-        for (i, (label, level, chg, sub, dimmed)) in cards.iter().take(count).enumerate() {
-            let x = pad + i as f32 * (card_w + card_gap);
-            let rc = D2D_RECT_F {
-                left: x,
-                top: 104.0,
-                right: x + card_w,
-                bottom: 202.0,
-            };
-            unsafe {
-                draw_rounded_card(rt, rc, 10.0, theme.card_bg, theme.card_border);
-                draw_str(
-                    rt,
-                    &self.fmt_small_center,
-                    label,
-                    D2D_RECT_F {
-                        left: x,
-                        top: 110.0,
-                        right: x + card_w,
-                        bottom: 128.0,
-                    },
-                    theme.text_secondary,
-                );
-
-                let pct_txt = match level.as_percent() {
-                    Some(p) if caps.is_over_ear => {
-                        let bolt = if *chg { "⚡" } else { "" };
-                        format!("{}{bolt}", super::headset_percent(p, snap.headset_ble_estimate))
-                    }
-                    Some(p) if *chg => format!("{p}%⚡"),
-                    Some(p) => format!("{p}%"),
-                    None => "--".to_string(),
+        // Beats Solo 4 shows its single battery in the header, so no battery card here.
+        if snap.model != AirPodsModel::BeatsSolo4 {
+            for (i, (label, level, chg, sub, dimmed)) in cards.iter().take(count).enumerate() {
+                let x = pad + i as f32 * (card_w + card_gap);
+                let rc = D2D_RECT_F {
+                    left: x,
+                    top: 104.0,
+                    right: x + card_w,
+                    bottom: 202.0,
                 };
-                draw_str(
-                    rt,
-                    &self.fmt_big_num,
-                    &pct_txt,
-                    D2D_RECT_F {
-                        left: x,
-                        top: 128.0,
-                        right: x + card_w,
-                        bottom: 158.0,
-                    },
-                    if *dimmed {
-                        theme.text_muted
-                    } else {
-                        theme.text_primary
-                    },
-                );
+                unsafe {
+                    draw_rounded_card(rt, rc, 10.0, theme.card_bg, theme.card_border);
+                    draw_str(
+                        rt,
+                        &self.fmt_small_center,
+                        label,
+                        D2D_RECT_F {
+                            left: x,
+                            top: 110.0,
+                            right: x + card_w,
+                            bottom: 128.0,
+                        },
+                        theme.text_secondary,
+                    );
 
-                // Progress bar
-                let bar_rc = D2D_RECT_F {
-                    left: x + 12.0,
-                    top: 164.0,
-                    right: x + card_w - 12.0,
-                    bottom: 170.0,
-                };
-                draw_rounded_card(
-                    rt,
-                    bar_rc,
-                    3.0,
-                    with_alpha(theme.text_muted, 0.24),
-                    with_alpha(theme.card_border, 0.0),
-                );
-                if let Some(p) = level.as_percent() {
-                    let fw = (bar_rc.right - bar_rc.left) * (p as f32 / 100.0).clamp(0.08, 1.0);
-                    let fill_rc = D2D_RECT_F {
-                        left: bar_rc.left,
-                        top: bar_rc.top,
-                        right: bar_rc.left + fw,
-                        bottom: bar_rc.bottom,
+                    let pct_txt = match level.as_percent() {
+                        Some(p) if caps.is_over_ear => {
+                            let bolt = if *chg { "⚡" } else { "" };
+                            format!("{}{bolt}", super::headset_percent(p, snap.headset_ble_estimate))
+                        }
+                        Some(p) if *chg => format!("{p}%⚡"),
+                        Some(p) => format!("{p}%"),
+                        None => "--".to_string(),
                     };
-                    let raw_bar = theme.battery_color(*level, *chg);
+                    draw_str(
+                        rt,
+                        &self.fmt_big_num,
+                        &pct_txt,
+                        D2D_RECT_F {
+                            left: x,
+                            top: 128.0,
+                            right: x + card_w,
+                            bottom: 158.0,
+                        },
+                        if *dimmed {
+                            theme.text_muted
+                        } else {
+                            theme.text_primary
+                        },
+                    );
+
+                    // Progress bar
+                    let bar_rc = D2D_RECT_F {
+                        left: x + 12.0,
+                        top: 164.0,
+                        right: x + card_w - 12.0,
+                        bottom: 170.0,
+                    };
                     draw_rounded_card(
                         rt,
-                        fill_rc,
+                        bar_rc,
                         3.0,
-                        if *dimmed {
-                            with_alpha(raw_bar, 0.42)
-                        } else {
-                            raw_bar
-                        },
+                        with_alpha(theme.text_muted, 0.24),
                         with_alpha(theme.card_border, 0.0),
                     );
-                }
+                    if let Some(p) = level.as_percent() {
+                        let fw = (bar_rc.right - bar_rc.left) * (p as f32 / 100.0).clamp(0.08, 1.0);
+                        let fill_rc = D2D_RECT_F {
+                            left: bar_rc.left,
+                            top: bar_rc.top,
+                            right: bar_rc.left + fw,
+                            bottom: bar_rc.bottom,
+                        };
+                        let raw_bar = theme.battery_color(*level, *chg);
+                        draw_rounded_card(
+                            rt,
+                            fill_rc,
+                            3.0,
+                            if *dimmed {
+                                with_alpha(raw_bar, 0.42)
+                            } else {
+                                raw_bar
+                            },
+                            with_alpha(theme.card_border, 0.0),
+                        );
+                    }
 
-                draw_str(
-                    rt,
-                    &self.fmt_small_center,
-                    sub,
-                    D2D_RECT_F {
-                        left: x + 4.0,
-                        top: 176.0,
-                        right: x + card_w - 4.0,
-                        bottom: 196.0,
-                    },
-                    theme.text_muted,
-                );
+                    draw_str(
+                        rt,
+                        &self.fmt_small_center,
+                        sub,
+                        D2D_RECT_F {
+                            left: x + 4.0,
+                            top: 176.0,
+                            right: x + card_w - 4.0,
+                            bottom: 196.0,
+                        },
+                        theme.text_muted,
+                    );
+                }
             }
         }
 
@@ -795,6 +958,8 @@ impl FlyoutRenderer {
         let show_adaptive = caps.has_adaptive_audio
             && !is_closed
             && snap.listening_mode == ListeningMode::Adaptive;
+        let show_nc_card = caps.has_ear_detection;
+        if show_nc_card {
         let nc_card = D2D_RECT_F {
             left: pad,
             top: 212.0,
@@ -948,34 +1113,44 @@ impl FlyoutRenderer {
                 theme.text_muted,
             );
         }
+        }
 
         // 2x2 Quick Feature Toggle Tiles (compact layout without redundant Windows volume slider)
         let tile_gap = if show_adaptive { 6.0 } else { 8.0 };
         let tile_w = (w_dip - pad * 2.0 - tile_gap) * 0.5;
         let tile_h = if show_adaptive { 39.0 } else { 44.0 };
-        let tiles_top = if show_adaptive { 322.0 } else { 304.0 };
-        let mut toggles = vec![
-            (
+        let tiles_top = if snap.model == AirPodsModel::BeatsSolo4 {
+            100.0
+        } else if !show_nc_card {
+            212.0
+        } else if show_adaptive {
+            322.0
+        } else {
+            304.0
+        };
+        let mut toggles: Vec<(&str, String, bool, UiAction)> = Vec::new();
+        if caps.has_ear_detection {
+            toggles.push((
                 s.auto_pause,
                 auto_pause_label_for(cfg.language, cfg.auto_pause, caps.is_over_ear).to_string(),
                 cfg.auto_pause != AutoPauseMode::Off,
                 UiAction::CycleAutoPause,
-            ),
-            (
-                s.anti_hfp,
-                if cfg.anti_hfp_guard {
-                    if snap.hfp_guard_blocked_count > 0 {
-                        format!("{} ({})", s.enabled, snap.hfp_guard_blocked_count)
-                    } else {
-                        s.enabled.to_string()
-                    }
+            ));
+        }
+        toggles.push((
+            s.anti_hfp,
+            if cfg.anti_hfp_guard {
+                if snap.hfp_guard_blocked_count > 0 {
+                    format!("{} ({})", s.enabled, snap.hfp_guard_blocked_count)
                 } else {
-                    s.disabled.to_string()
-                },
-                cfg.anti_hfp_guard,
-                UiAction::ToggleAntiHfp,
-            ),
-        ];
+                    s.enabled.to_string()
+                }
+            } else {
+                s.disabled.to_string()
+            },
+            cfg.anti_hfp_guard,
+            UiAction::ToggleAntiHfp,
+        ));
         if caps.has_case {
             toggles.push((
                 s.case_popup,
@@ -1055,6 +1230,36 @@ impl FlyoutRenderer {
             }
         }
 
+        // Beats Solo 4: Motion controls also live on Overview, so every
+        // Solo 4 feature fits in one tab.
+        if snap.model == AirPodsModel::BeatsSolo4 {
+            unsafe {
+                self.render_motion_master(
+                    rt,
+                    w_dip,
+                    snap,
+                    studio,
+                    cfg,
+                    theme,
+                    ui,
+                    prev_hover,
+                    154.0,
+                    44.0,
+                );
+                self.render_motion_card(
+                    rt,
+                    w_dip,
+                    snap,
+                    studio,
+                    cfg,
+                    theme,
+                    ui,
+                    prev_hover,
+                    204.0,
+                );
+            }
+        }
+
         // Find My Earbud (Left / Right WASAPI chime routed strictly to AirPods)
         let find_top = 414.0;
         let find_h = 34.0;
@@ -1122,6 +1327,7 @@ impl FlyoutRenderer {
     ) {
         let pad = 16.0;
         let s = tr(cfg.language);
+        let caps = snap.model.capabilities();
         let tiles_top = 104.0;
 
         // 2. 2x3 AirPods H2 Hardware Feature Tiles
@@ -1255,6 +1461,7 @@ impl FlyoutRenderer {
             }
         }
 
+        if caps.has_stem_controls {
         // 2b. Stem Press-and-Hold Listening Mode Cycle (AAP 0x1A)
         let cycle_card = D2D_RECT_F {
             left: pad,
@@ -1396,8 +1603,10 @@ impl FlyoutRenderer {
             }
         }
 
+        }
+
         // 2d. H2 Tone Volume (0x1F) + Charging Case Sounds (0x31)
-        let caps = snap.model.capabilities();
+        if caps.has_tone_volume || caps.has_case {
         let sound_card = D2D_RECT_F {
             left: pad,
             top: 350.0,
@@ -1518,6 +1727,8 @@ impl FlyoutRenderer {
                 draw_rounded_card(rt, rc, 6.0, bg, theme.card_border);
                 draw_str(rt, &self.fmt_small_center, &lbl, rc, fg);
             }
+        }
+
         }
 
         // 3. 1-Click Safe / Game Mode Toggle Row
@@ -1696,8 +1907,9 @@ impl FlyoutRenderer {
 
         // Settings rows (5 compact rows: 172..352)
         let autostart_on = is_autostart_enabled();
-        let rows = [
-            (
+        let mut rows: Vec<(&str, &str, bool, UiAction)> = Vec::new();
+        if snap.model.capabilities().has_ear_detection {
+            rows.push((
                 s.mute_on_remove,
                 auto_pause_label_for(
                     cfg.language,
@@ -1706,43 +1918,43 @@ impl FlyoutRenderer {
                 ),
                 cfg.mute_on_remove != AutoPauseMode::Off,
                 UiAction::ToggleMuteOnRemove,
-            ),
-            (
-                s.low_battery_notify,
-                if cfg.low_battery_notify {
-                    s.enabled
-                } else {
-                    s.disabled
-                },
-                cfg.low_battery_notify,
-                UiAction::ToggleLowBatteryNotify,
-            ),
-            (
-                s.tray_icon,
-                if cfg.show_tray_icon {
-                    s.enabled
-                } else {
-                    s.disabled
-                },
-                cfg.show_tray_icon,
-                UiAction::ToggleTrayIcon,
-            ),
-            (
-                s.autostart,
-                if autostart_on { s.enabled } else { s.disabled },
-                autostart_on,
-                UiAction::ToggleAutostart,
-            ),
-            (
-                s.language,
-                match cfg.language {
-                    Language::Ru => "Русский",
-                    Language::En => "English",
-                },
-                true,
-                UiAction::ToggleLanguage,
-            ),
-        ];
+            ));
+        }
+        rows.push((
+            s.low_battery_notify,
+            if cfg.low_battery_notify {
+                s.enabled
+            } else {
+                s.disabled
+            },
+            cfg.low_battery_notify,
+            UiAction::ToggleLowBatteryNotify,
+        ));
+        rows.push((
+            s.tray_icon,
+            if cfg.show_tray_icon {
+                s.enabled
+            } else {
+                s.disabled
+            },
+            cfg.show_tray_icon,
+            UiAction::ToggleTrayIcon,
+        ));
+        rows.push((
+            s.autostart,
+            if autostart_on { s.enabled } else { s.disabled },
+            autostart_on,
+            UiAction::ToggleAutostart,
+        ));
+        rows.push((
+            s.language,
+            match cfg.language {
+                Language::Ru => "Русский",
+                Language::En => "English",
+            },
+            true,
+            UiAction::ToggleLanguage,
+        ));
 
         for (i, (label, val, accent_val, action)) in rows.into_iter().enumerate() {
             let y = 172.0 + i as f32 * 37.0;
@@ -1916,37 +2128,55 @@ impl FlyoutRenderer {
             s.diag_session_ble
         };
 
-        let lines = [
-            (
-                false,
-                format!(
-                    "PID: 0x{:04X} · {model_num} · BLE: {rssi_str} ({age_str})",
-                    snap.model.product_id(),
-                ),
-            ),
-            (
-                false,
-                format!(
-                    "AAP: {session_str} ({}) · {}: {mic_str}",
-                    if snap.aap_available {
-                        s.diag_detected
-                    } else {
-                        s.diag_not_seen
-                    },
-                    s.diag_safe_mic,
-                ),
-            ),
-            (
-                false,
-                match cfg.language {
-                    Language::Ru => format!("FW: {fw_str} · SN Кейс: {case_sn}"),
-                    Language::En => format!("FW: {fw_str} · Case SN: {case_sn}"),
+        let has_case = snap.model.capabilities().has_case;
+        let serial_line = match (cfg.language, has_case) {
+            (Language::Ru, true) => format!("FW: {fw_str} • SN чехла: {case_sn}"),
+            (Language::En, true) => format!("FW: {fw_str} • Case SN: {case_sn}"),
+            (Language::Ru, false) => format!("FW: {fw_str} • SN: {case_sn}"),
+            (Language::En, false) => format!("FW: {fw_str} • Serial: {case_sn}"),
+        };
+        let solo4 = snap.model == AirPodsModel::BeatsSolo4;
+        let model_display = snap
+            .model_number
+            .clone()
+            .unwrap_or_else(|| snap.model.display_name().to_string());
+        let first_line = if solo4 {
+            format!(
+                "PID: 0x{:04X} • {model_display}",
+                snap.model.product_id()
+            )
+        } else {
+            format!(
+                "PID: 0x{:04X} • {model_num} • BLE: {rssi_str} ({age_str})",
+                snap.model.product_id()
+            )
+        };
+        let second_line = if solo4 {
+            format!("AAP: {session_str} • {}: {mic_str}", s.diag_safe_mic)
+        } else {
+            format!(
+                "AAP: {session_str} ({}) • {}: {mic_str}",
+                if snap.aap_available {
+                    s.diag_detected
+                } else {
+                    s.diag_not_seen
                 },
-            ),
-            (true, format!("SN L: {left_sn} · R: {right_sn}")),
+                s.diag_safe_mic
+            )
+        };
+        let mut lines: Vec<(bool, String)> = vec![
+            (false, first_line),
+            (false, second_line),
+            (false, serial_line),
         ];
+        if has_case {
+            lines.push((true, format!("SN L: {left_sn} • R: {right_sn}")));
+        }
 
         for (i, (tiny, line)) in lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
             let y = 393.0 + i as f32 * 20.0;
             unsafe {
                 draw_str(
@@ -2270,117 +2500,26 @@ impl FlyoutRenderer {
     ) {
         let pad = 16.0;
         let s = tr(cfg.language);
+        let has_hd_mic = snap.model.capabilities().has_hd_mic;
         let running = studio.phase == StudioPhase::Running;
 
         // 1. Master Power Card at TOP (top: 102..146)
-        let master_card = D2D_RECT_F {
-            left: pad,
-            top: 102.0,
-            right: w_dip - pad,
-            bottom: 146.0,
-        };
-        let can_enable = snap.aap_connected && !snap.safe_mode;
-        let master_clickable = match studio.phase {
-            StudioPhase::Idle => can_enable,
-            StudioPhase::Starting | StudioPhase::Running => true,
-            StudioPhase::Stopping => false,
-        };
-        let power_btn = D2D_RECT_F {
-            left: master_card.right - 102.0,
-            top: 109.0,
-            right: master_card.right - 10.0,
-            bottom: 139.0,
-        };
-        let power_idx = if master_clickable {
-            push_hit(ui, power_btn, UiAction::StudioToggleRun)
-        } else {
-            usize::MAX
-        };
-        let power_hover = master_clickable && prev_hover == Some(power_idx);
-
-        let (sub_txt, sub_col, btn_txt, btn_bg, btn_fg) = match studio.phase {
-            StudioPhase::Idle => (
-                s.studio_off_sub,
-                theme.text_muted,
-                s.studio_enable,
-                if can_enable {
-                    with_alpha(theme.accent, if power_hover { 0.94 } else { 0.80 })
-                } else {
-                    theme.pill_bg
-                },
-                if can_enable {
-                    crate::ui::rgba_u8(255, 255, 255, 1.0)
-                } else {
-                    theme.text_muted
-                },
-            ),
-            StudioPhase::Starting => (
-                s.studio_starting,
-                theme.amber,
-                s.studio_starting,
-                with_alpha(theme.amber, 0.28),
-                theme.text_primary,
-            ),
-            StudioPhase::Running => (
-                s.studio_on_sub,
-                theme.green,
-                s.studio_disable,
-                with_alpha(theme.red, if power_hover { 0.92 } else { 0.78 }),
-                crate::ui::rgba_u8(255, 255, 255, 1.0),
-            ),
-            StudioPhase::Stopping => (
-                s.studio_stopping,
-                theme.amber,
-                s.studio_stopping,
-                theme.pill_bg,
-                theme.text_muted,
-            ),
-        };
         unsafe {
-            draw_rounded_card(
+            self.render_motion_master(
                 rt,
-                master_card,
-                10.0,
-                if running {
-                    with_alpha(theme.green, 0.08)
-                } else {
-                    theme.card_bg
-                },
-                if running {
-                    with_alpha(theme.green, 0.35)
-                } else {
-                    theme.card_border
-                },
+                w_dip,
+                snap,
+                studio,
+                cfg,
+                theme,
+                ui,
+                prev_hover,
+                102.0,
+                44.0,
             );
-            draw_str(
-                rt,
-                &self.fmt_body,
-                s.studio_title,
-                D2D_RECT_F {
-                    left: master_card.left + 12.0,
-                    top: 106.0,
-                    right: power_btn.left - 8.0,
-                    bottom: 124.0,
-                },
-                theme.text_primary,
-            );
-            draw_str(
-                rt,
-                &self.fmt_small,
-                sub_txt,
-                D2D_RECT_F {
-                    left: master_card.left + 12.0,
-                    top: 124.0,
-                    right: power_btn.left - 8.0,
-                    bottom: 142.0,
-                },
-                sub_col,
-            );
-            draw_rounded_card(rt, power_btn, 7.0, btn_bg, theme.card_border);
-            draw_str(rt, &self.fmt_small_center, btn_txt, power_btn, btn_fg);
         }
 
-        let inner_w = master_card.right - master_card.left - 20.0;
+        let inner_w = (w_dip - pad * 2.0) - 20.0;
         let gap = 6.0;
 
         // Pill helper: when disabled (e.g. Studio is OFF), stays dark and subtly dimmed.
@@ -2427,6 +2566,7 @@ impl FlyoutRenderer {
             right: w_dip - pad,
             bottom: 242.0,
         };
+        if has_hd_mic {
         unsafe {
             draw_rounded_card(
                 rt,
@@ -2615,13 +2755,215 @@ impl FlyoutRenderer {
                 },
             );
         }
+        }
 
-        // 3. Head Tracking & Spatial Card (top: 248..400) — locked & dimmed when Studio is OFF
+        // 3. Head Tracking & Spatial Card (below the optional HD Mic card)
+        unsafe {
+            self.render_motion_card(
+                rt,
+                w_dip,
+                snap,
+                studio,
+                cfg,
+                theme,
+                ui,
+                prev_hover,
+                if has_hd_mic { 248.0 } else { 152.0 },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_motion_master(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        w_dip: f32,
+        snap: &AirPodsSnapshot,
+        studio: &StudioSnapshot,
+        cfg: &AppConfig,
+        theme: &Win11Theme,
+        ui: &mut UiState,
+        prev_hover: Option<usize>,
+        top: f32,
+        height: f32,
+    ) {
+        let pad = 16.0;
+        let s = tr(cfg.language);
+        let solo4 = snap.model == AirPodsModel::BeatsSolo4;
+        let studio_title = if solo4 { s.motion_title } else { s.studio_title };
+        let running = studio.phase == StudioPhase::Running;
+
+        let master_card = D2D_RECT_F {
+            left: pad,
+            top,
+            right: w_dip - pad,
+            bottom: top + height,
+        };
+        let can_enable = snap.aap_connected && !snap.safe_mode;
+        let master_clickable = match studio.phase {
+            StudioPhase::Idle => can_enable,
+            StudioPhase::Starting | StudioPhase::Running => true,
+            StudioPhase::Stopping => false,
+        };
+        let power_btn = D2D_RECT_F {
+            left: master_card.right - 102.0,
+            top: master_card.top + 7.0,
+            right: master_card.right - 10.0,
+            bottom: master_card.top + 37.0,
+        };
+        let power_idx = if master_clickable {
+            push_hit(ui, power_btn, UiAction::StudioToggleRun)
+        } else {
+            usize::MAX
+        };
+        let power_hover = master_clickable && prev_hover == Some(power_idx);
+
+        let (sub_txt, sub_col, btn_txt, btn_bg, btn_fg) = match studio.phase {
+            StudioPhase::Idle => (
+                s.studio_off_sub,
+                theme.text_muted,
+                s.studio_enable,
+                if can_enable {
+                    with_alpha(theme.accent, if power_hover { 0.94 } else { 0.80 })
+                } else {
+                    theme.pill_bg
+                },
+                if can_enable {
+                    crate::ui::rgba_u8(255, 255, 255, 1.0)
+                } else {
+                    theme.text_muted
+                },
+            ),
+            StudioPhase::Starting => (
+                s.studio_starting,
+                theme.amber,
+                s.studio_starting,
+                with_alpha(theme.amber, 0.28),
+                theme.text_primary,
+            ),
+            StudioPhase::Running => (
+                s.studio_on_sub,
+                theme.green,
+                s.studio_disable,
+                with_alpha(theme.red, if power_hover { 0.92 } else { 0.78 }),
+                crate::ui::rgba_u8(255, 255, 255, 1.0),
+            ),
+            StudioPhase::Stopping => (
+                s.studio_stopping,
+                theme.amber,
+                s.studio_stopping,
+                theme.pill_bg,
+                theme.text_muted,
+            ),
+        };
+        unsafe {
+            draw_rounded_card(
+                rt,
+                master_card,
+                10.0,
+                if running {
+                    with_alpha(theme.green, 0.08)
+                } else {
+                    theme.card_bg
+                },
+                if running {
+                    with_alpha(theme.green, 0.35)
+                } else {
+                    theme.card_border
+                },
+            );
+            draw_str(
+                rt,
+                &self.fmt_body,
+                studio_title,
+                D2D_RECT_F {
+                    left: master_card.left + 12.0,
+                    top: master_card.top + 4.0,
+                    right: power_btn.left - 8.0,
+                    bottom: master_card.top + 22.0,
+                },
+                theme.text_primary,
+            );
+            draw_str(
+                rt,
+                &self.fmt_small,
+                sub_txt,
+                D2D_RECT_F {
+                    left: master_card.left + 12.0,
+                    top: master_card.top + 22.0,
+                    right: power_btn.left - 8.0,
+                    bottom: master_card.top + 40.0,
+                },
+                sub_col,
+            );
+            draw_rounded_card(rt, power_btn, 7.0, btn_bg, theme.card_border);
+            draw_str(rt, &self.fmt_small_center, btn_txt, power_btn, btn_fg);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn render_motion_card(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        w_dip: f32,
+        snap: &AirPodsSnapshot,
+        studio: &StudioSnapshot,
+        cfg: &AppConfig,
+        theme: &Win11Theme,
+        ui: &mut UiState,
+        prev_hover: Option<usize>,
+        top: f32,
+    ) {
+        let pad = 16.0;
+        let s = tr(cfg.language);
+        let solo4 = snap.model == AirPodsModel::BeatsSolo4;
+        let running = studio.phase == StudioPhase::Running;
+        let inner_w = (w_dip - pad * 2.0) - 20.0;
+        let gap = 6.0;
+
+        // Pill helper: when disabled (e.g. Studio is OFF), stays dark and subtly dimmed.
+        let draw_pill = |rc: D2D_RECT_F,
+                         label: &str,
+                         on: bool,
+                         enabled: bool,
+                         idx: usize| unsafe {
+            let hovered = enabled && prev_hover == Some(idx);
+            let bg = if !enabled {
+                with_alpha(theme.pill_bg, theme.pill_bg.a * 0.45)
+            } else if on {
+                with_alpha(theme.accent, if hovered { 0.88 } else { 0.72 })
+            } else if hovered {
+                theme.card_bg_hover
+            } else {
+                theme.pill_bg
+            };
+            let fg = if !enabled {
+                with_alpha(theme.text_muted, 0.55)
+            } else if on {
+                crate::ui::rgba_u8(255, 255, 255, 1.0)
+            } else {
+                theme.text_primary
+            };
+            draw_rounded_card(
+                rt,
+                rc,
+                7.0,
+                bg,
+                if enabled {
+                    theme.card_border
+                } else {
+                    with_alpha(theme.card_border, theme.card_border.a * 0.55)
+                },
+            );
+            draw_str(rt, &self.fmt_small_center, label, rc, fg);
+        };
+
+        // Head Tracking & Spatial Card (top .. top + 152), locked & dimmed when Studio is OFF.
         let head_card = D2D_RECT_F {
             left: pad,
-            top: 248.0,
+            top,
             right: w_dip - pad,
-            bottom: 400.0,
+            bottom: top + 152.0,
         };
         unsafe {
             draw_rounded_card(
@@ -2662,9 +3004,9 @@ impl FlyoutRenderer {
         for (i, (lbl, on, act)) in mode_items.into_iter().enumerate() {
             let rc = D2D_RECT_F {
                 left: head_card.left + 10.0 + i as f32 * (third_w + gap),
-                top: 256.0,
+                top: head_card.top + 8.0,
                 right: head_card.left + 10.0 + i as f32 * (third_w + gap) + third_w,
-                bottom: 285.0,
+                bottom: head_card.top + 37.0,
             };
             let idx = if running {
                 push_hit(ui, rc, act)
@@ -2683,9 +3025,9 @@ impl FlyoutRenderer {
                 s.studio_width,
                 D2D_RECT_F {
                     left: head_card.left + 10.0,
-                    top: 291.0,
+                    top: head_card.top + 43.0,
                     right: head_card.right - 10.0,
-                    bottom: 307.0,
+                    bottom: head_card.top + 59.0,
                 },
                 if spatial_on {
                     theme.text_secondary
@@ -2700,9 +3042,9 @@ impl FlyoutRenderer {
         for (i, &pct) in steps.iter().enumerate() {
             let rc = D2D_RECT_F {
                 left: head_card.left + 10.0 + i as f32 * (step_w + step_gap),
-                top: 310.0,
+                top: head_card.top + 62.0,
                 right: head_card.left + 10.0 + i as f32 * (step_w + step_gap) + step_w,
-                bottom: 334.0,
+                bottom: head_card.top + 86.0,
             };
             let idx = if spatial_on {
                 push_hit(ui, rc, UiAction::StudioSetSpatialWidth(pct))
@@ -2737,9 +3079,9 @@ impl FlyoutRenderer {
         };
         let center_rc = D2D_RECT_F {
             left: head_card.right - 110.0,
-            top: 367.0,
+            top: head_card.top + 119.0,
             right: head_card.right - 10.0,
-            bottom: 392.0,
+            bottom: head_card.top + 144.0,
         };
         let center_idx = if track_on {
             push_hit(ui, center_rc, UiAction::StudioRecenter)
@@ -2755,9 +3097,9 @@ impl FlyoutRenderer {
                 &angle_txt,
                 D2D_RECT_F {
                     left: head_card.left + 10.0,
-                    top: 341.0,
+                    top: head_card.top + 93.0,
                     right: head_card.right - 10.0,
-                    bottom: 362.0,
+                    bottom: head_card.top + 114.0,
                 },
                 if studio.angles_deg.is_some() {
                     theme.text_primary
@@ -2767,13 +3109,26 @@ impl FlyoutRenderer {
             );
 
             let sub_info = if let Some(sid) = studio.sensor_id {
-                let mut label = studio_sensor_label(cfg.language, sid);
-                if studio.active_spatial {
-                    label.push_str(" · Spatial");
-                } else if studio.active_opentrack {
-                    label.push_str(" · UDP :4242");
+                if studio.remote_hid {
+                    let source = "RemoteHID #1".to_string();
+                    if studio.active_spatial {
+                        format!("{source} -> Spatial")
+                    } else if studio.active_opentrack {
+                        format!("{source} -> UDP :4242")
+                    } else {
+                        format!("{source} -> 100 Hz")
+                    }
+                } else {
+                    let mut label = studio_sensor_label(cfg.language, sid);
+                    if studio.active_spatial {
+                        label.push_str(" · Spatial");
+                    } else if studio.active_opentrack {
+                        label.push_str(" · UDP :4242");
+                    }
+                    label
                 }
-                label
+            } else if solo4 {
+                s.studio_spatial_hint_solo4.to_string()
             } else {
                 s.studio_spatial_hint.to_string()
             };
@@ -2783,9 +3138,9 @@ impl FlyoutRenderer {
                 &sub_info,
                 D2D_RECT_F {
                     left: head_card.left + 10.0,
-                    top: 368.0,
+                    top: head_card.top + 120.0,
                     right: center_rc.left - 6.0,
-                    bottom: 391.0,
+                    bottom: head_card.top + 143.0,
                 },
                 if studio.sensor_id.is_some() {
                     theme.green
@@ -2822,14 +3177,52 @@ impl FlyoutRenderer {
                     with_alpha(theme.text_muted, 0.55)
                 },
             );
-        }
+        }    }
+
+}
+
+fn has_h2_controls(model: AirPodsModel) -> bool {
+    let c = model.capabilities();
+    c.has_ear_detection
+        || c.has_anc
+        || c.has_transparency
+        || c.has_adaptive_audio
+        || c.has_conversation_awareness
+        || c.has_personalized_volume
+        || c.has_swipe_volume
+        || c.has_stem_controls
+        || c.has_tone_volume
+        || c.has_hd_mic
+        || c.has_head_gestures
+}
+
+fn solo4_tooltip(action: &UiAction, lang: Language) -> Option<&'static str> {
+    let s = tr(lang);
+    match action {
+        UiAction::OpenStudio => Some(s.tip_open_solo4_motion),
+        UiAction::StudioLockedInfo => Some(s.tip_motion_locked_solo4),
+        UiAction::StudioToggleTrack => Some(s.tip_toggle_track_solo4),
+        UiAction::StudioToggleOpenTrack => Some(s.tip_toggle_opentrack_solo4),
+        UiAction::StudioToggleSpatial => Some(s.tip_toggle_spatial_solo4),
+        UiAction::StudioSetSpatialWidth(_) => Some(s.hint_studio_width),
+        UiAction::StudioRecenter => Some(s.hint_studio_center),
+        UiAction::StudioToggleRun => Some(s.tip_toggle_run_solo4),
+        _ => None,
     }
 }
 
-fn action_tooltip(action: &UiAction, lang: Language, is_connected: bool) -> Option<&'static str> {
+fn action_tooltip(action: &UiAction, lang: Language, is_connected: bool, model: AirPodsModel) -> Option<&'static str> {
     let s = tr(lang);
+    if model == AirPodsModel::BeatsSolo4
+        && let Some(tip) = solo4_tooltip(action, lang)
+    {
+        return Some(tip);
+    }
     match action {
-        UiAction::SelectTab(_) => None,
+        UiAction::SelectTab(tab) => match tab {
+            FlyoutTab::Settings => Some(s.tip_settings),
+            _ => None,
+        },
         UiAction::ToggleConnect => Some(if is_connected {
             s.hint_disconnect
         } else {
@@ -2889,6 +3282,61 @@ fn push_hit(ui: &mut UiState, rect: D2D_RECT_F, action: UiAction) -> usize {
     let idx = ui.hit_regions.len();
     ui.hit_regions.push(HitRegion { rect, action });
     idx
+}
+
+unsafe fn draw_gear_icon(
+    rt: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    color: &D2D1_COLOR_F,
+) {
+    use windows::Win32::Graphics::Direct2D::{Common::D2D_POINT_2F, D2D1_ELLIPSE};
+    let Ok(br) = (unsafe { rt.CreateSolidColorBrush(color, None) }) else {
+        return;
+    };
+    let stroke = (r * 0.24).max(1.4);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let (sn, cs) = a.sin_cos();
+        let inner = r * 0.62;
+        let outer = r * 1.08;
+        unsafe {
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + sn * inner,
+                    y: cy - cs * inner,
+                },
+                D2D_POINT_2F {
+                    x: cx + sn * outer,
+                    y: cy - cs * outer,
+                },
+                &br,
+                stroke,
+                None,
+            );
+        }
+    }
+    unsafe {
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r * 0.58,
+                radiusY: r * 0.58,
+            },
+            &br,
+            stroke,
+            None,
+        );
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r * 0.16,
+                radiusY: r * 0.16,
+            },
+            &br,
+        );
+    }
 }
 
 unsafe fn draw_update_ring(rt: &ID2D1HwndRenderTarget, rect: D2D_RECT_F, elapsed: f32) {

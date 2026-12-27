@@ -6,7 +6,7 @@ use crate::ui::{
     IDM_TASKBAR_WIDGET,
     TRAY_ICON_ID, WM_TRAY_ICON,
 };
-use airpods_protocol::AirPodsSnapshot;
+use airpods_protocol::{AirPodsModel, AirPodsSnapshot};
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -177,7 +177,12 @@ impl TrayController {
                 false,
             );
             append(IDM_SET_DEFAULT_AUDIO, s.set_default_audio, false);
-            append(IDM_STUDIO, s.menu_studio, false);
+            let studio_label = if snap.model == AirPodsModel::BeatsSolo4 {
+                s.menu_open_solo4
+            } else {
+                s.menu_studio
+            };
+            append(IDM_STUDIO, studio_label, false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             append(IDM_TASKBAR_WIDGET, s.menu_widget, cfg.taskbar_widget);
