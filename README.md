@@ -137,6 +137,18 @@ Preview the UI and animated case popup without AirPods connected:
 | **AirPods (1st / 2nd / 3rd gen)** | `0x2002` / `0x200F` / `0x2013` | ✅ | Battery, Ear Detection, Auto-Pause, Popup |
 | **AirPods Max (USB-C / Lightning)** | `0x201F` / `0x200A` | Vector glyph | Battery, Ear Detection, ANC / Transparency |
 | **AirPods Max 2** | `0x202D` | Vector glyph | Single headset battery, wear detection, ANC / Transparency, Adaptive Audio, 50 Hz head tracking |
+| **Beats Solo 4** | `0x2025` | Glyph | Single-unit battery (AAP `0x04`), Head Tracking over RemoteHID `0x800` (OpenTrack / Spatial), Rename |
+#### Beats Solo 4 notes
+
+The Solo 4 (PID `0x2025`) is an Apple H2/Beats accessory with an AAP `0x1001` server and a
+RemoteHID motion sensor (`devmotion6`, descriptor `0x0800`), not RTBuddy `SensorDataWX`:
+
+- AAP init is model-specific: features `0x4D = 0xD7` (never `0xFF`), no `0x2B` Features ACK is
+  sent, and the app drives `HostConnect -> OwnsConnection -> HostConnect -> SetReport(10000 us)`.
+- Battery is a single `0x01` component from `0x04`; there is no case, ear detection, ANC, HD Mic
+  (`0x58`) or BLE battery/lid telemetry, so those UI controls are hidden/disabled.
+- Head Tracking, OpenTrack UDP `127.0.0.1:4242`, Spatial Stereo, Recenter, Rename, Anti-HFP Guard,
+  Low-battery notifications and the taskbar widget work as on other supported models.
 
 **AirPods Max battery.** BLE reports charge in 10% steps. The widget marks coarse readings with ≈ and keeps the reported value. Once an AAP battery sample arrives, the widget shows it in 1% steps without ≈.
 
