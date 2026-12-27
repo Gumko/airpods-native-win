@@ -370,6 +370,9 @@ impl BulkOutQueue {
             if !session_alive.load(Ordering::Relaxed) || !running.load(Ordering::Relaxed) {
                 return OutNext::Exit;
             }
+            if let Ok(mut m) = mitm.lock() {
+                m.poll_init();
+            }
             let aap_can_send = mitm
                 .lock()
                 .ok()
