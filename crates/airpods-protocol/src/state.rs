@@ -597,6 +597,23 @@ impl TelemetryFusion {
         self.snapshot.container = container.or(self.snapshot.container);
     }
 
+    // A provisional BLE model may be corrected after IPC has already connected.
+    // Keep the link for this device, but discard measurements from the old model.
+    fn reset_model_telemetry(&mut self) {
+        let mut fresh = Self::new(self.cfg.clone());
+        fresh.select_device(self.target_address, self.snapshot.container);
+        fresh.ipc_online = self.ipc_online;
+        fresh.hci_acl_connected = self.hci_acl_connected;
+        fresh.pnp_connected = self.pnp_connected;
+        fresh.snapshot.classic_connected = self.snapshot.classic_connected;
+        fresh.snapshot.aap_connected = self.snapshot.aap_connected;
+        fresh.snapshot.safe_mode = self.snapshot.safe_mode;
+        fresh.snapshot.aap_available = self.snapshot.aap_available;
+        fresh.snapshot.audio_endpoint_active = self.snapshot.audio_endpoint_active;
+        fresh.snapshot.acl_connected_authoritative = self.snapshot.acl_connected_authoritative;
+        *self = fresh;
+    }
+
     pub fn update_pnp(
         &mut self,
         device_name: Option<String>,
@@ -607,12 +624,11 @@ impl TelemetryFusion {
         let mut events = Vec::new();
         if self
             .target_pid
+            .or_else(|| self.snapshot.model.is_known().then(|| self.snapshot.model.product_id()))
             .zip(pid)
             .is_some_and(|(a, b)| b != 0 && a != b)
         {
-            let identity = (self.target_address, self.snapshot.container);
-            *self = Self::new(self.cfg.clone());
-            self.select_device(identity.0, identity.1);
+            self.reset_model_telemetry();
         }
         if let Some(name) = device_name
             && !name.is_empty()
@@ -665,6 +681,12 @@ impl TelemetryFusion {
             }
         } else if !pkt.model.is_known() {
             return None;
+        } else if self.snapshot.model.is_known() && self.snapshot.model != pkt.model {
+            // Without a PnP PID, keep one model per live BLE session.
+            if !self.ble_stale(now) || self.snapshot(now).is_actively_linked() {
+                return None;
+            }
+            self.reset_model_telemetry();
         }
 
         let mut events = Vec::new();
@@ -2401,4 +2423,33 @@ fn malformed_numeric_firmware_does_not_hide_build() {
         strings: vec!["Pods".into(), "1..23".into(), "7B21".into()],
     }, Instant::now());
     assert_eq!(f.snapshot.firmware_version.as_deref(), Some("7B21"));
+}
+
+#[cfg(test)]
+#[test]
+fn delayed_pnp_replaces_unrelated_ble_readings() {
+    let mut f = TelemetryFusion::new(FusionConfig::default());
+    let now = Instant::now();
+    let pkt = crate::ble::parse_proximity_pairing(&[1, 0x30, 0x20, 0x73, 0x99, 0x32, 1, 0]).unwrap();
+    f.ingest_ble(&pkt, -50, now).unwrap();
+    assert!(f.snapshot(now).left.level.as_percent().is_some());
+    f.set_ipc_status(true, true, true, false, None, now);
+    let events = f.update_pnp(None, Some(0x202d), true, true);
+    assert!(events.is_empty(), "Model correction is not a new connection");
+    assert!(f.snapshot(now).aap_connected);
+    assert_eq!(f.snapshot(now).left.level, BatteryLevel::Unknown);
+    assert!(!f.snapshot(now).lid_open);
+}
+
+#[cfg(test)]
+#[test]
+fn ble_models_do_not_share_a_live_session() {
+    let mut f = TelemetryFusion::new(FusionConfig::default());
+    let now = Instant::now();
+    let packet = |lo| crate::ble::parse_proximity_pairing(&[1, lo, 0x20, 2, 0x80, 0, 8, 0]).unwrap();
+    f.ingest_ble(&packet(0x30), -50, now).unwrap();
+    assert!(f.ingest_ble(&packet(0x2d), -45, now).is_none());
+    let later = now + Duration::from_secs(60);
+    assert!(f.ingest_ble(&packet(0x2d), -45, later).is_some());
+    assert_eq!(f.snapshot(later).model, AirPodsModel::AirPodsMax2);
 }

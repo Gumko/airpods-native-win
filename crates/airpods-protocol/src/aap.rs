@@ -413,16 +413,20 @@ pub fn decode_aap_packet(raw: &[u8]) -> Option<AapEvent> {
                     status: AapChargeStatus::from_byte(record[3]),
                 });
             }
-            Some(AapEvent::Battery(comps))
+            // An unrecognized accessory alone is not a headset battery handshake.
+            comps.retain(|c| !matches!(c.component, AapComponent::Unknown(_)));
+            (!comps.is_empty()).then_some(AapEvent::Battery(comps))
         }
         OPCODE_EAR_DETECTION => {
             if payload.len() < 2 {
                 return None;
             }
-            Some(AapEvent::EarDetection {
-                primary: decode_ear_byte(payload[0]),
-                secondary: decode_ear_byte(payload[1]),
-            })
+            let primary = decode_ear_byte(payload[0]);
+            let secondary = decode_ear_byte(payload[1]);
+            if primary == EarState::Unknown && secondary == EarState::Unknown {
+                return None;
+            }
+            Some(AapEvent::EarDetection { primary, secondary })
         }
         OPCODE_PRIMARY_POD => {
             // Format: 04 00 04 00 08 00 <01=Left | 02=Right> 00 <secondary_connected> 00
@@ -731,4 +735,20 @@ fn cycle_requires_two_known_modes() {
         let raw = encode_control_command(CTRL_LISTENING_MODE_CYCLE, mask, 0, 0, 0);
         assert!(decode_aap_packet(&raw).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_ear_pair_is_not_removal() {
+    let invalid = [4, 0, 4, 0, 6, 0, 255, 255];
+    assert!(decode_aap_packet(&invalid).is_none());
+    let partial = [4, 0, 4, 0, 6, 0, 0, 255];
+    assert!(decode_aap_packet(&partial).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_battery_component_is_not_ready() {
+    let raw = [4, 0, 4, 0, 4, 0, 1, 0xee, 1, 99, 2, 1];
+    assert!(decode_aap_packet(&raw).is_none());
 }

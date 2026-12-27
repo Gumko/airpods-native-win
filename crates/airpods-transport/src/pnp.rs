@@ -86,13 +86,15 @@ fn is_known_airpods_pid(pid: Option<u16>) -> bool {
     pid.is_some_and(|p| AirPodsModel::from_product_id(p).is_known())
 }
 
-fn candidate_rank(info: &PairedAirPodsInfo) -> (bool, bool, bool, bool, bool, bool, bool) {
+fn is_airpods_candidate(info: &PairedAirPodsInfo) -> bool {
+    info.aap_service_present || is_known_airpods_pid(info.product_id)
+        || info.name.to_ascii_lowercase().contains("airpods")
+}
+
+fn candidate_rank(info: &PairedAirPodsInfo) -> (bool, bool, bool, bool, bool, bool) {
     let known_pid = is_known_airpods_pid(info.product_id);
-    let name_airpods = info.name.to_ascii_lowercase().contains("airpods");
-    let is_airpods = info.aap_service_present || known_pid || name_airpods;
     (
-        is_airpods,
-        info.classic_connected && info.aap_service_present,
+        info.classic_connected && (info.aap_service_present || known_pid),
         info.aap_service_present,
         info.classic_connected,
         known_pid,
@@ -120,12 +122,16 @@ fn select_best_airpods(
         }
     }
 
-    let fallback_anon_pid = anon_pnp
-        .iter()
-        .filter_map(|e| e.product_id)
-        .find(|&p| AirPodsModel::from_product_id(p).is_known())
-        .or_else(|| anon_pnp.iter().find_map(|e| e.product_id));
-    let fallback_anon_aap = anon_pnp.iter().any(|e| e.is_aap);
+    // Never combine a model from one anonymous node with AAP from another.
+    let mut ids = anon_pnp.iter()
+        .filter(|e| e.is_aap || is_known_airpods_pid(e.product_id))
+        .filter_map(|e| e.product_id);
+    let fallback_anon_pid = ids.next().filter(|pid| {
+        ids.all(|other| other == *pid)
+            && bt_devices.iter().filter(|d| d.name.to_ascii_lowercase().contains("airpods")).count() == 1
+    });
+    let fallback_anon_aap = fallback_anon_pid.is_some()
+        && anon_pnp.iter().any(|e| e.is_aap && e.product_id == fallback_anon_pid);
 
     let mut candidates: Vec<PairedAirPodsInfo> = Vec::new();
     for dev in bt_devices {
@@ -151,7 +157,7 @@ fn select_best_airpods(
         }
     }
 
-    if let Some(best) = candidates.into_iter().max_by_key(candidate_rank) {
+    if let Some(best) = candidates.into_iter().filter(is_airpods_candidate).max_by_key(candidate_rank) {
         return Some(best);
     }
 
@@ -176,7 +182,9 @@ fn select_best_airpods(
             })
         }));
 
-    pnp_candidates.max_by_key(candidate_rank)
+    pnp_candidates
+        .filter(|p| p.aap_service_present || is_known_airpods_pid(p.product_id))
+        .max_by_key(candidate_rank)
 }
 
 // The service owns one Bluetooth link for the lifetime of the proxy.
@@ -381,4 +389,39 @@ fn pnp_rejects_malformed_product_ids() {
         let id = format!("BTHENUM\\VID&0001004C_PID&{pid}\\7&123456789ABC");
         assert!(parse_apple_pnp_instance_id(&id).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn apple_mouse_is_not_a_headset() {
+    let mouse = ApplePnpEntry { bt_address: Some(1), product_id: Some(0x0269), is_aap: false };
+    let bt = ClassicBtDevice { name: "Magic Mouse".into(), bt_address: 1, connected: true };
+    assert!(select_best_airpods(std::slice::from_ref(&mouse), &[]).is_none());
+    assert!(select_best_airpods(&[mouse], &[bt]).is_none());
+    let anon_mouse = ApplePnpEntry { bt_address: None, product_id: Some(0x0269), is_aap: false };
+    let pods = ClassicBtDevice { name: "AirPods".into(), bt_address: 2, connected: true };
+    assert_eq!(select_best_airpods(&[anon_mouse], &[pods]).unwrap().product_id, None);
+}
+
+#[cfg(test)]
+#[test]
+fn connected_known_pair_beats_offline_aap() {
+    let pair = |addr, aap| ApplePnpEntry {
+        bt_address: Some(addr), product_id: Some(0x2030), is_aap: aap,
+    };
+    let bt = |addr, connected| ClassicBtDevice {
+        name: "Pods".into(), bt_address: addr, connected,
+    };
+    let best = select_best_airpods(&[pair(1, true), pair(2, false)], &[bt(1, false), bt(2, true)]);
+    assert_eq!(best.unwrap().bt_address, 2);
+}
+
+#[cfg(test)]
+#[test]
+fn anonymous_nodes_cannot_mix_product_and_service() {
+    let anon = |pid, aap| ApplePnpEntry { bt_address: None, product_id: Some(pid), is_aap: aap };
+    let bt = ClassicBtDevice { name: "AirPods".into(), bt_address: 2, connected: true };
+    let info = select_best_airpods(&[anon(0x202d, false), anon(0x2030, true)], &[bt]).unwrap();
+    assert_eq!(info.product_id, None);
+    assert!(!info.aap_service_present);
 }

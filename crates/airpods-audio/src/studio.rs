@@ -336,7 +336,12 @@ impl VoiceProcessor {
     }
 
     pub fn set_clean(&mut self, clean: bool) {
-        self.clean = clean;
+        if clean != self.clean {
+            // A bypassed filter retains the tail of the last syllable.
+            self.z1 = 0.0;
+            self.z2 = 0.0;
+            self.clean = clean;
+        }
     }
 
     pub fn peak(&self) -> f32 {
@@ -500,7 +505,10 @@ impl SpatialProcessor {
 
         self.joined.clear();
         self.joined.extend_from_slice(&self.previous);
-        self.joined.extend_from_slice(input);
+        // Keep invalid loopback PCM out of the delay line and recursive filters.
+        self.joined.extend(input.iter().map(|frame| {
+            frame.map(|v| if v.is_finite() { v } else { 0.0 })
+        }));
         self.previous.copy_from_slice(&self.joined[self.joined.len() - 32..]);
 
         out.fill([0.0; 2]);
@@ -1126,4 +1134,32 @@ fn spatial_tracking_recovers_after_invalid_yaw() {
     }
     assert!(spatial.last_yaw > 0. && spatial.last_yaw.is_finite());
     assert!(out.iter().flatten().all(|v| v.is_finite()));
+}
+
+#[cfg(test)]
+#[test]
+fn bypassed_voice_filter_has_no_old_tail() {
+    let mut voice = VoiceProcessor::new(true);
+    let ring = DriftRingBuffer::new(1024, 32);
+    voice.process_into(&[0.4; 128], &ring);
+    voice.set_clean(false);
+    voice.process_into(&[0.; 128], &ring);
+    voice.set_clean(true);
+    ring.reset();
+    voice.process_into(&[0.; 128], &ring);
+    let mut out = [[0.; 2]; 64];
+    ring.read_into(&mut out, None);
+    assert_eq!(out, [[0.; 2]; 64]);
+}
+
+#[cfg(test)]
+#[test]
+fn spatial_filters_recover_from_bad_pcm() {
+    let mut dsp = SpatialProcessor::new(48_000.);
+    let mut out = [[0.; 2]; 128];
+    dsp.render(&[[f32::NAN; 2]; 128], &mut out, 0., 1.);
+    for _ in 0..3 {
+        dsp.render(&[[0.25; 2]; 128], &mut out, 0., 1.);
+    }
+    assert!(out.iter().flatten().all(|v| v.is_finite() && *v > 0.));
 }

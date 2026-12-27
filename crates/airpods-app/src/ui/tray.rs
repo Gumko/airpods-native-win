@@ -280,8 +280,11 @@ fn format_tray_tooltip(snap: &AirPodsSnapshot) -> String {
             format!("{} — L{lc} {l}% · R{rc} {r}% · C{cc} {c}%", snap.device_name)
         }
         (Some(l), Some(r), None) => format!("{} — L{lc} {l}% · R{rc} {r}%", snap.device_name),
-        (Some(l), None, _) => format!("{} — L {l}%{lc}", snap.device_name),
-        (None, Some(r), _) => format!("{} — R {r}%{rc}", snap.device_name),
+        (Some(l), None, Some(c)) => format!("{} — L{lc} {l}% · C{cc} {c}%", snap.device_name),
+        (None, Some(r), Some(c)) => format!("{} — R{rc} {r}% · C{cc} {c}%", snap.device_name),
+        (None, None, Some(c)) => format!("{} — C{cc} {c}%", snap.device_name),
+        (Some(l), None, None) => format!("{} — L {l}%{lc}", snap.device_name),
+        (None, Some(r), None) => format!("{} — R {r}%{rc}", snap.device_name),
         _ => snap.device_name.clone(),
     }
 }
@@ -292,4 +295,20 @@ fn tray_title_truncation_preserves_surrogate_pairs() {
     let title = format!("{}🎧", "a".repeat(62));
     assert!(String::from_utf16(&tray_text(&title, 63)).is_ok());
     assert_eq!(String::from_utf16(&tray_text(&title, 64)).unwrap(), title);
+}
+
+#[cfg(test)]
+#[test]
+fn tray_shows_case_with_missing_buds() {
+    use airpods_protocol::BatteryLevel;
+    let mut snap = AirPodsSnapshot {
+        classic_connected: true,
+        case_level: BatteryLevel::Percent(37),
+        case_charging: true,
+        ..Default::default()
+    };
+    assert!(format_tray_tooltip(&snap).contains("C⚡ 37%"));
+    snap.right.level = BatteryLevel::Percent(88);
+    let text = format_tray_tooltip(&snap);
+    assert!(text.contains("C⚡ 37%") && text.contains("88%"));
 }
