@@ -8,21 +8,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DI_QUIETINSTALL, DIGCF_ALLCLASSES, DIGCF_PRESENT,
-    DIIDFLAG_INSTALLNULLDRIVER, DIINSTALLDEVICE_FLAGS, DiInstallDevice, SP_DEVINFO_DATA,
-    SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W, SPDIT_CLASSDRIVER,
-    SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SPDRP_SECURITY, SPDRP_SECURITY_SDS,
-    SPDRP_SERVICE, SetupDiBuildDriverInfoList, SetupDiCreateDeviceInfoList,
-    SetupDiDestroyDeviceInfoList, SetupDiDestroyDriverInfoList, SetupDiEnumDeviceInfo,
-    SetupDiEnumDriverInfoW, SetupDiGetClassDevsW, SetupDiGetDeviceInstallParamsW,
-    SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW,
-    SetupDiGetDriverInfoDetailW, SetupDiOpenDeviceInfoW, SetupDiSetDeviceInstallParamsW,
-    SetupDiSetDeviceRegistryPropertyW,
+    DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DI_QUIETINSTALL, DIGCF_ALLCLASSES,
+    DIGCF_PRESENT, DIIDFLAG_INSTALLNULLDRIVER, DIINSTALLDEVICE_FLAGS, DIOD_INHERIT_CLASSDRVS,
+    DiInstallDevice, HDEVINFO, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W,
+    SP_DRVINFO_DETAIL_DATA_W, SPDIT_CLASSDRIVER, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME,
+    SPDRP_HARDWAREID, SPDRP_SECURITY, SPDRP_SECURITY_SDS, SPDRP_SERVICE,
+    SetupDiBuildDriverInfoList, SetupDiCreateDeviceInfoList, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInfo, SetupDiEnumDriverInfoW, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInstallParamsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW,
+    SetupDiGetDeviceRegistryPropertyW, SetupDiGetDriverInfoDetailW, SetupDiOpenDeviceInfoW,
+    SetupDiSetDeviceInstallParamsW, SetupDiSetDeviceRegistryPropertyW,
 };
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_DriverInfPath, DEVPKEY_Device_DriverProvider, DEVPKEY_Device_Parent, DEVPROPTYPE,
 };
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_NO_MORE_ITEMS, GetLastError};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_READ, KEY_SET_VALUE, REG_DWORD,
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegSetValueExW,
@@ -862,8 +862,8 @@ impl DriverDetail {
 }
 
 unsafe fn driver_hardware_id(
-    dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
-    device: Option<*const SP_DEVINFO_DATA>,
+    dev_info: HDEVINFO,
+    device: &SP_DEVINFO_DATA,
     driver: &SP_DRVINFO_DATA_V2_W,
 ) -> Option<String> {
     const {
@@ -878,7 +878,7 @@ unsafe fn driver_hardware_id(
         (*detail).cbSize = size_of::<SP_DRVINFO_DETAIL_DATA_W>() as u32;
         SetupDiGetDriverInfoDetailW(
             dev_info,
-            device,
+            Some(device),
             driver,
             Some(detail),
             size_of::<DriverDetail>() as u32,
@@ -889,100 +889,127 @@ unsafe fn driver_hardware_id(
     buffer.hardware_id()
 }
 
-/// Read-only SetupAPI verification: confirms we can open the existing Bluetooth USB device and
-/// enumerate the Microsoft-signed inbox `C:\Windows\INF\winusb.inf` (`USB\MS_COMP_VMREDIR`)
-/// driver node without mutating any driver or registry state.
-pub fn probe_inbox_winusb_driver_nodes(
-    adapter: &DetectedUsbBtAdapter,
-) -> Result<Vec<String>, String> {
-    unsafe {
-        let dev_info = SetupDiCreateDeviceInfoList(None, None)
-            .map_err(|e| format!("SetupDiCreateDeviceInfoList(None) failed: {e}"))?;
+// Keep both the inherited driver nodes and their device alive until DiInstallDevice returns.
+// Dropping the set also releases the global and device-specific lists on every error path.
+struct WinUsbDrivers {
+    set: Owned<HDEVINFO>,
+    device: SP_DEVINFO_DATA,
+    nodes: Vec<(String, SP_DRVINFO_DATA_V2_W)>,
+}
 
-        let res = (|| -> Result<Vec<String>, String> {
-            let inst_w: Vec<u16> = adapter
-                .instance_id
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut dev_data = SP_DEVINFO_DATA {
-                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
-                ..Default::default()
-            };
-            SetupDiOpenDeviceInfoW(
-                dev_info,
-                PCWSTR(inst_w.as_ptr()),
-                None,
-                0,
-                Some(&mut dev_data),
-            )
-            .map_err(|e| {
-                format!(
-                    "SetupDiOpenDeviceInfoW({}) failed: {e}",
-                    adapter.instance_id
-                )
-            })?;
+impl WinUsbDrivers {
+    fn open(instance_id: &str) -> Result<Self, String> {
+        unsafe {
+            let set = Owned::new(
+                SetupDiCreateDeviceInfoList(None, None)
+                    .map_err(|e| format!("SetupDiCreateDeviceInfoList(None) failed: {e}"))?,
+            );
 
+            // A Bluetooth-class device can filter out every USBDevice model in winusb.inf.
+            // Build the single-INF list without a class filter and inherit it on the device.
             let mut params = SP_DEVINSTALL_PARAMS_W {
                 cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
                 ..Default::default()
             };
-            SetupDiGetDeviceInstallParamsW(dev_info, None, &mut params)
+            SetupDiGetDeviceInstallParamsW(*set, None, &mut params)
                 .map_err(|e| format!("SetupDiGetDeviceInstallParamsW(set) failed: {e}"))?;
-
             params.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
             params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
-            let inf_path = r"C:\Windows\INF\winusb.inf";
-            let inf_w: Vec<u16> = inf_path.encode_utf16().collect();
+            let path = w!(r"C:\Windows\INF\winusb.inf");
+            let inf = path.as_wide();
             params.DriverPath.fill(0);
-            let copy_len = inf_w.len().min(params.DriverPath.len() - 1);
-            params.DriverPath[..copy_len].copy_from_slice(&inf_w[..copy_len]);
-
-            SetupDiSetDeviceInstallParamsW(dev_info, None, &params)
+            params.DriverPath[..inf.len()].copy_from_slice(inf);
+            SetupDiSetDeviceInstallParamsW(*set, None, &params)
                 .map_err(|e| format!("SetupDiSetDeviceInstallParamsW(set) failed: {e}"))?;
-
-            SetupDiBuildDriverInfoList(dev_info, None, SPDIT_CLASSDRIVER)
+            SetupDiBuildDriverInfoList(*set, None, SPDIT_CLASSDRIVER)
                 .map_err(|e| format!("SetupDiBuildDriverInfoList(set, winusb.inf) failed: {e}"))?;
 
-            let mut entries = Vec::new();
-            let mut drv_idx = 0u32;
-            loop {
-                let mut drv_data = SP_DRVINFO_DATA_V2_W {
+            let instance: Vec<u16> = instance_id.encode_utf16().chain([0]).collect();
+            let mut device = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            SetupDiOpenDeviceInfoW(
+                *set,
+                PCWSTR(instance.as_ptr()),
+                None,
+                DIOD_INHERIT_CLASSDRVS,
+                Some(&mut device),
+            )
+            .map_err(|e| format!("SetupDiOpenDeviceInfoW({instance_id}, inherit) failed: {e}"))?;
+            quiet_device_install(*set, Some(&device))?;
+
+            // Enumerate the device's own list. A global driver node can be rejected
+            // by DiInstallDevice with ERROR_INVALID_PARAMETER.
+            let mut nodes = Vec::new();
+            for index in 0.. {
+                let mut driver = SP_DRVINFO_DATA_V2_W {
                     cbSize: size_of::<SP_DRVINFO_DATA_V2_W>() as u32,
                     ..Default::default()
                 };
-                if SetupDiEnumDriverInfoW(dev_info, None, SPDIT_CLASSDRIVER, drv_idx, &mut drv_data)
-                    .is_err()
-                {
-                    break;
+                match SetupDiEnumDriverInfoW(
+                    *set,
+                    Some(&device),
+                    SPDIT_CLASSDRIVER,
+                    index,
+                    &mut driver,
+                ) {
+                    Ok(()) => {}
+                    Err(e) if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() => break,
+                    Err(e) => return Err(format!("SetupDiEnumDriverInfoW(device) failed: {e}")),
                 }
-                drv_idx += 1;
-
-                let Some(hwid) = driver_hardware_id(dev_info, None, &drv_data) else {
-                    continue;
-                };
-                let desc = wide_z_to_string(&drv_data.Description);
-                entries.push(format!("{hwid} -> {desc}"));
+                if let Some(id) = driver_hardware_id(*set, &device, &driver) {
+                    nodes.push((id, driver));
+                }
             }
+            Ok(Self { set, device, nodes })
+        }
+    }
 
-            let _ = SetupDiDestroyDriverInfoList(dev_info, None, SPDIT_CLASSDRIVER);
-            Ok(entries)
-        })();
-
-        let _ = SetupDiDestroyDeviceInfoList(dev_info);
-        res
+    fn install(&self) -> Result<bool, String> {
+        let chosen = preferred_winusb_driver(&self.nodes)?;
+        let mut need_reboot = windows::Win32::Foundation::BOOL(0);
+        unsafe {
+            DiInstallDevice(
+                None,
+                *self.set,
+                &self.device,
+                Some(chosen),
+                DIINSTALLDEVICE_FLAGS(0),
+                Some(&mut need_reboot),
+            )
+        }
+        .map_err(|e| {
+            format!("DiInstallDevice(inbox winusb.inf) failed (run as Administrator): {e}")
+        })?;
+        Ok(need_reboot.as_bool())
     }
 }
 
-/// Switches ONLY the discovered USB Bluetooth adapter to Windows' 100% Microsoft-signed inbox
-/// `C:\Windows\INF\winusb.inf` (`USB\MS_COMP_VMREDIR` section, which loads `winusb.sys` and
-/// registers `DeviceInterfaceGUIDs = {92EC86E3-6F40-4BE2-9FFC-E3A0542073EC}` automatically!).
-///
-/// Uses the proven two-step cross-class SetupAPI sequence:
-/// 1. Disconnects active AirPods A2DP cleanly (`KSPROPSETID_BtAudio`) so `AudioSrv` releases handles.
-/// 2. Installs the NULL driver (`DIIDFLAG_INSTALLNULLDRIVER`) to clear the `Bluetooth` Setup Class.
-/// 3. Builds `dev_data`'s OWN `SPDIT_CLASSDRIVER` list from `C:\Windows\INF\winusb.inf` and calls
-///    `DiInstallDevice` on `USB\MS_COMP_VMREDIR` (rolling back to `BTHUSB` immediately on any error!).
+fn preferred_winusb_driver(
+    nodes: &[(String, SP_DRVINFO_DATA_V2_W)],
+) -> Result<&SP_DRVINFO_DATA_V2_W, String> {
+    for target in [r"USB\MS_COMP_VMREDIR", r"USB\MS_COMP_WINUSB"] {
+        if let Some((_, driver)) = nodes.iter().find(|(id, _)| id.eq_ignore_ascii_case(target)) {
+            return Ok(driver);
+        }
+    }
+    Err(r"Inbox C:\Windows\INF\winusb.inf did not expose USB\MS_COMP_VMREDIR or WINUSB".into())
+}
+
+/// Read-only listing using the same device-specific driver search as installation.
+pub fn probe_inbox_winusb_driver_nodes(
+    adapter: &DetectedUsbBtAdapter,
+) -> Result<Vec<String>, String> {
+    let drivers = WinUsbDrivers::open(&adapter.instance_id)?;
+    Ok(drivers
+        .nodes
+        .iter()
+        .map(|(id, driver)| format!("{id} -> {}", wide_z_to_string(&driver.Description)))
+        .collect())
+}
+
+/// Switches only the discovered physical Bluetooth adapter to the inbox winusb.inf driver.
 pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<String, String> {
     check_takeover(&adapter.instance_id)?;
     if adapter.current_service.eq_ignore_ascii_case("WINUSB") {
@@ -994,17 +1021,7 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
 
     // 0. Preflight BEFORE clearing the Bluetooth class so we never touch a working adapter
     //    when inbox `winusb.inf` does not expose `USB\MS_COMP_VMREDIR` / `WINUSB`.
-    let nodes = probe_inbox_winusb_driver_nodes(adapter)?;
-    let has_target = nodes.iter().any(|entry| {
-        let up = entry.to_ascii_uppercase();
-        up.starts_with("USB\\MS_COMP_VMREDIR ") || up.starts_with("USB\\MS_COMP_WINUSB ")
-    });
-    if !has_target {
-        return Err(
-            "Inbox C:\\Windows\\INF\\winusb.inf did not expose USB\\MS_COMP_VMREDIR or WINUSB"
-                .into(),
-        );
-    }
+    preferred_winusb_driver(&WinUsbDrivers::open(&adapter.instance_id)?.nodes)?;
 
     // 1. Gracefully disconnect AirPods A2DP audio so AudioSrv / Keep-Alive release BTHENUM handles
     //    before switching BTHUSB -> WinUSB (prevents PNP_VetoOutstandingOpen / reboot prompt!).
@@ -1021,128 +1038,17 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
     }
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    // 4. After the NULL driver cleared the Bluetooth class, build the list for this
-    // device. DiInstallDevice can reject nodes from the global preflight list with
-    // ERROR_INVALID_PARAMETER even when the same INF and hardware ID are available.
-    let install_result = unsafe {
-        let dev_info = SetupDiCreateDeviceInfoList(None, None)
-            .map_err(|e| format!("SetupDiCreateDeviceInfoList(None) failed: {e}"))?;
-
-        let res = (|| -> Result<String, String> {
-            let inst_w: Vec<u16> = adapter
-                .instance_id
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let mut dev_data = SP_DEVINFO_DATA {
-                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
-                ..Default::default()
-            };
-            SetupDiOpenDeviceInfoW(
-                dev_info,
-                PCWSTR(inst_w.as_ptr()),
-                None,
-                0,
-                Some(&mut dev_data),
-            )
-            .map_err(|e| {
-                format!(
-                    "SetupDiOpenDeviceInfoW({}) failed: {e}",
-                    adapter.instance_id
-                )
-            })?;
-
-            let mut params = SP_DEVINSTALL_PARAMS_W {
-                cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
-                ..Default::default()
-            };
-            SetupDiGetDeviceInstallParamsW(dev_info, Some(&dev_data), &mut params)
-                .map_err(|e| format!("SetupDiGetDeviceInstallParamsW(device) failed: {e}"))?;
-            params.Flags |= DI_ENUMSINGLEINF | DI_QUIETINSTALL;
-            params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
-            let inf_path = r"C:\Windows\INF\winusb.inf";
-            let inf_w: Vec<u16> = inf_path.encode_utf16().collect();
-            params.DriverPath.fill(0);
-            let copy_len = inf_w.len().min(params.DriverPath.len() - 1);
-            params.DriverPath[..copy_len].copy_from_slice(&inf_w[..copy_len]);
-
-            SetupDiSetDeviceInstallParamsW(dev_info, Some(&dev_data), &params)
-                .map_err(|e| format!("SetupDiSetDeviceInstallParamsW(device) failed: {e}"))?;
-
-            SetupDiBuildDriverInfoList(dev_info, Some(&mut dev_data), SPDIT_CLASSDRIVER)
-                .map_err(|e| format!("SetupDiBuildDriverInfoList(device, winusb.inf) failed: {e}"))?;
-
-            let mut selected: Option<SP_DRVINFO_DATA_V2_W> = None;
-            let mut fallback: Option<SP_DRVINFO_DATA_V2_W> = None;
-            let mut drv_idx = 0u32;
-
-            loop {
-                let mut drv_data = SP_DRVINFO_DATA_V2_W {
-                    cbSize: size_of::<SP_DRVINFO_DATA_V2_W>() as u32,
-                    ..Default::default()
-                };
-                if SetupDiEnumDriverInfoW(
-                    dev_info,
-                    Some(&dev_data),
-                    SPDIT_CLASSDRIVER,
-                    drv_idx,
-                    &mut drv_data,
-                )
-                .is_err()
-                {
-                    break;
-                }
-                drv_idx += 1;
-
-                let Some(hwid) = driver_hardware_id(dev_info, Some(&dev_data), &drv_data) else {
-                    continue;
-                };
-                let hwid = hwid.to_ascii_uppercase();
-
-                if hwid == "USB\\MS_COMP_VMREDIR" {
-                    selected = Some(drv_data);
-                    break;
-                }
-                if hwid == "USB\\MS_COMP_WINUSB" && fallback.is_none() {
-                    fallback = Some(drv_data);
-                }
-            }
-
-            let chosen = selected.or(fallback).ok_or_else(|| {
-                "Inbox C:\\Windows\\INF\\winusb.inf did not expose USB\\MS_COMP_VMREDIR or WINUSB"
-                    .to_string()
-            })?;
-
-            let mut need_reboot = windows::Win32::Foundation::BOOL(0);
-            let install_res = DiInstallDevice(
-                None,
-                dev_info,
-                &dev_data,
-                Some(&chosen),
-                DIINSTALLDEVICE_FLAGS(0),
-                Some(&mut need_reboot),
-            );
-            let _ = SetupDiDestroyDriverInfoList(dev_info, Some(&dev_data), SPDIT_CLASSDRIVER);
-
-            install_res.map_err(|e| {
-                format!("DiInstallDevice(inbox winusb.inf) failed (run as Administrator): {e}")
-            })?;
-
-            if finish_driver_install(&adapter.instance_id, need_reboot.as_bool())? {
-                eprintln!(
-                    "[watchdog] WinUSB bind asked for a reboot; restarted the adapter quietly"
-                );
-            }
-
-            Ok(format!(
-                "Bound {} to Microsoft inbox winusb.inf (live switch, no reboot needed)",
-                adapter.instance_id
-            ))
-        })();
-
-        let _ = SetupDiDestroyDeviceInfoList(dev_info);
-        res
-    };
+    // 4. Reopen after the class change. Never carry driver nodes across device sets.
+    let install_result = (|| {
+        let need_reboot = WinUsbDrivers::open(&adapter.instance_id)?.install()?;
+        if finish_driver_install(&adapter.instance_id, need_reboot)? {
+            eprintln!("[watchdog] WinUSB bind asked for a reboot; restarted the adapter quietly");
+        }
+        Ok(format!(
+            "Bound {} to Microsoft inbox winusb.inf (live switch, no reboot needed)",
+            adapter.instance_id
+        ))
+    })();
 
     if install_result.is_err() {
         // Immediate fail-safe: clear any VMREDIR Security DACL and never leave the adapter on NULL driver!
@@ -1246,6 +1152,33 @@ pub fn disable_virtual_bt_selective_suspend(vid: u16, pid: u16, physical_instanc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn winusb_selection_prefers_vmredir_and_requires_an_exact_hardware_id() {
+        let nodes = [
+            (
+                r"USB\MS_COMP_WINUSB_OTHER".into(),
+                SP_DRVINFO_DATA_V2_W::default(),
+            ),
+            (
+                r"usb\ms_comp_winusb".into(),
+                SP_DRVINFO_DATA_V2_W::default(),
+            ),
+            (
+                r"usb\ms_comp_vmredir".into(),
+                SP_DRVINFO_DATA_V2_W::default(),
+            ),
+        ];
+        assert!(preferred_winusb_driver(&nodes[..1]).is_err());
+        assert!(std::ptr::eq(
+            preferred_winusb_driver(&nodes[..2]).unwrap(),
+            &nodes[1].1
+        ));
+        assert!(std::ptr::eq(
+            preferred_winusb_driver(&nodes).unwrap(),
+            &nodes[2].1
+        ));
+    }
 
     #[test]
     fn driver_detail_reads_only_the_first_terminated_id() {
