@@ -122,6 +122,8 @@ pub struct AirPodsSnapshot {
     pub lid_open: bool,
     pub ble_lid_closed_confirmed: bool,
     pub listening_mode: ListeningMode,
+    /// Receipt of a real 0x0D report, including repeats of the same value.
+    pub listening_mode_at: Option<Instant>,
     pub listening_mode_cycle: Option<u8>,
     pub click_speed: Option<ClickSpeed>,
     pub hold_duration: Option<HoldDuration>,
@@ -171,6 +173,7 @@ impl Default for AirPodsSnapshot {
             lid_open: false,
             ble_lid_closed_confirmed: false,
             listening_mode: ListeningMode::Unknown,
+            listening_mode_at: None,
             listening_mode_cycle: None,
             click_speed: None,
             hold_duration: None,
@@ -963,6 +966,7 @@ impl TelemetryFusion {
             self.aap_primary_is_left = false;
             self.last_aap_ear_raw = None;
             self.snapshot.listening_mode = ListeningMode::Unknown;
+            self.snapshot.listening_mode_at = None;
             self.snapshot.listening_mode_cycle = None;
             self.snapshot.click_speed = None;
             self.snapshot.hold_duration = None;
@@ -1210,6 +1214,7 @@ impl TelemetryFusion {
             }
             AapEvent::ListeningMode(mode) => {
                 self.snapshot.listening_mode = *mode;
+                self.snapshot.listening_mode_at = Some(now);
             }
             AapEvent::ListeningModeCycle(mask) => {
                 self.snapshot.listening_mode_cycle = Some(*mask);

@@ -119,6 +119,8 @@ pub struct UiState {
     pub connect_busy: bool,
     pub active_chime: Option<ChimeSide>,
     pub status_toast: Option<String>,
+    pub pending_listening_mode: Option<(ListeningMode, std::time::Instant)>,
+    pub mode_timeout: Option<std::time::Instant>,
     pub update_ready: bool,
     pub update_animation: Option<std::time::Instant>,
     pub copied_wallet: Option<(usize, std::time::Instant)>,
@@ -898,7 +900,19 @@ impl FlyoutRenderer {
             }
         }
 
-        let nc_hint = if show_adaptive {
+        let nc_hint = if snap.aap_connected && !is_closed && ui.pending_listening_mode.is_some() {
+            match cfg.language {
+                Language::Ru => "Ждём подтверждения AirPods…",
+                Language::En => "Waiting for AirPods to confirm…",
+            }.to_string()
+        } else if snap.aap_connected && !is_closed && ui.mode_timeout.is_some_and(|timeout| {
+            snap.listening_mode_at.is_none_or(|at| at < timeout)
+        }) {
+            match cfg.language {
+                Language::Ru => "AirPods не подтвердили смену режима",
+                Language::En => "AirPods did not confirm the change",
+            }.to_string()
+        } else if show_adaptive {
             s.h2_adaptive_level.to_string()
         } else if is_closed {
             s.nc_case_closed_hint.to_string()

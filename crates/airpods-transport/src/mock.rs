@@ -37,6 +37,7 @@ impl MockTransport {
             lid_open: false,
             ble_lid_closed_confirmed: false,
             listening_mode: ListeningMode::Adaptive,
+            listening_mode_at: None,
             listening_mode_cycle: Some(0x0E),
             click_speed: Some(airpods_protocol::ClickSpeed::Default),
             hold_duration: Some(airpods_protocol::HoldDuration::Default),
@@ -87,7 +88,10 @@ impl DeviceTransport for MockTransport {
             return Err("lock poisoned".to_string());
         };
         match cmd {
-            AapCommand::SetListeningMode(m) => guard.listening_mode = m,
+            AapCommand::SetListeningMode(m) => {
+                guard.listening_mode = m;
+                guard.listening_mode_at = Some(std::time::Instant::now());
+            }
             AapCommand::SetListeningModeCycle(mask) => guard.listening_mode_cycle = Some(mask),
             AapCommand::SetClickSpeed(speed) => guard.click_speed = Some(speed),
             AapCommand::SetHoldDuration(dur) => guard.hold_duration = Some(dur),

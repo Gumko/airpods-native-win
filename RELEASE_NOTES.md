@@ -6,6 +6,7 @@
 - Thanks to [@SakuzyPeng](https://github.com/SakuzyPeng) for implementing and testing Max 2 support in [PR #6](https://github.com/Gumko/airpods-native-win/pull/6).
 
 ### Bluetooth and playback
+- Show a pending listening mode while waiting for the first settings report. Allow up to 35 seconds on initial sync and require a fresh response after switching modes.
 - Prefer a connected, recognized headset over an offline pair. Ignore unrelated Apple peripherals and avoid mixing telemetry when Windows identifies the model late.
 - Keep case charge visible in the tray when an earbud is unavailable. Ignore unknown wear and battery records instead of triggering playback changes or announcing readiness.
 - Avoid competing connection requests when opening the case and recover from expired retries after sleep.

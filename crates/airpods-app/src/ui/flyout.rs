@@ -139,7 +139,6 @@ struct AppHost {
     fast_audio_poll: bool,
     pending_resume: bool,
     preferred_listening_mode: Option<ListeningMode>,
-    pending_listening_mode: Option<(ListeningMode, Instant)>,
     pending_unified_mode: Option<(Instant, ListeningMode)>,
     last_both_in_case_at: Option<Instant>,
     was_lid_closed: bool,
@@ -148,6 +147,26 @@ struct AppHost {
     desktop_watch: std::sync::mpsc::SyncSender<()>,
     tracking_mouse: bool,
     fullscreen_active: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ModeReply {
+    Waiting,
+    Confirmed,
+    Disconnected,
+    Timeout,
+}
+
+fn mode_reply(snap: &AirPodsSnapshot, requested: ListeningMode, sent: Instant, elapsed: Duration) -> ModeReply {
+    if !snap.aap_connected || snap.safe_mode {
+        return ModeReply::Disconnected;
+    }
+    if snap.listening_mode == requested && snap.listening_mode_at.is_some_and(|at| at >= sent) {
+        return ModeReply::Confirmed;
+    }
+    // A cold connection can deliver the first H2 settings burst ~30 s after AAP opens.
+    let limit = if snap.listening_mode == ListeningMode::Unknown { 35 } else { 4 };
+    if elapsed >= Duration::from_secs(limit) { ModeReply::Timeout } else { ModeReply::Waiting }
 }
 
 impl AppHost {
@@ -162,11 +181,8 @@ impl AppHost {
             snap.audio_endpoint_active = self.audio_status.airpods_render_id.is_some();
         }
         snap.hfp_guard_blocked_count = self.hfp_blocked_count;
-        // Optimistic 0 ms highlight while AirPods 5 crossfade acoustics (~0.8-1.6 s) before echoing 0x0D.
-        if let Some((pending, sent_at)) = self.pending_listening_mode
+        if let Some((pending, _)) = self.ui.pending_listening_mode
             && snap.aap_connected
-            && snap.listening_mode != pending
-            && sent_at.elapsed() < Duration::from_secs(4)
         {
             snap.listening_mode = pending;
         }
@@ -303,44 +319,35 @@ impl AppHost {
     }
 
     fn reconcile_pending_mode(&mut self) -> bool {
-        let Some((pending, sent_at)) = self.pending_listening_mode else {
+        if self.ui.pending_listening_mode.is_none() && self.ui.mode_timeout.is_none() {
+            return false;
+        }
+        let shared = self.transport.shared_state();
+        let Ok(snap) = shared.read() else { return false };
+        if let Some(timeout) = self.ui.mode_timeout {
+            if !snap.aap_connected || snap.listening_mode_at.is_some_and(|at| at >= timeout) {
+                self.ui.mode_timeout = None;
+                return true;
+            }
+            return false;
+        }
+        let Some((pending, sent_at)) = self.ui.pending_listening_mode else {
             return false;
         };
-        let confirmed = self
-            .transport
-            .shared_state()
-            .read()
-            .ok()
-            .map(|s| (s.aap_connected, s.listening_mode));
-        match confirmed {
-            Some((true, mode)) if mode == pending => {
-                crate::log_line(&format!(
-                    "AAP RX confirmed {pending:?} in {} ms",
-                    sent_at.elapsed().as_millis()
-                ));
-                self.pending_listening_mode = None;
-                true
+        let elapsed = sent_at.elapsed();
+        match mode_reply(&snap, pending, sent_at, elapsed) {
+            ModeReply::Waiting => return false,
+            ModeReply::Confirmed => crate::log_line(&format!(
+                "AAP RX confirmed {pending:?} in {} ms", elapsed.as_millis()
+            )),
+            ModeReply::Disconnected => {}
+            ModeReply::Timeout => {
+                crate::log_line(&format!("AAP listening mode {pending:?} echo timed out after {} ms", elapsed.as_millis()));
+                self.ui.mode_timeout = Some(Instant::now());
             }
-            Some((false, _)) | None => {
-                self.pending_listening_mode = None;
-                true
-            }
-            _ if sent_at.elapsed() >= Duration::from_secs(4) => {
-                crate::log_line(&format!(
-                    "AAP listening mode {pending:?} echo timed out after 4s"
-                ));
-                self.pending_listening_mode = None;
-                self.ui.status_toast = Some(
-                    match self.config.language {
-                        Language::Ru => "Режим шумоподавления не подтверждён",
-                        Language::En => "Listening mode change timed out",
-                    }
-                    .to_string(),
-                );
-                true
-            }
-            _ => false,
         }
+        self.ui.pending_listening_mode = None;
+        true
     }
 
     fn show_animated_popup(&mut self, snap: &AirPodsSnapshot, reason: PopupReason) {
@@ -421,13 +428,15 @@ impl AppHost {
                 && snap.any_in_ear()
                 && snap.listening_mode != target
             {
+                let sent_at = Instant::now();
+                self.ui.mode_timeout = None;
                 if let Err(err) = self
                     .transport
                     .send_aap_command(AapCommand::SetListeningMode(target))
                 {
                     self.ui.status_toast = Some(err);
                 } else {
-                    self.pending_listening_mode = Some((target, Instant::now()));
+                    self.ui.pending_listening_mode = Some((target, sent_at));
                 }
             }
         }
@@ -878,7 +887,8 @@ impl AppHost {
                         ));
                         self.recovery.lost(Instant::now(), no_beacon);
                         self.pending_resume = false;
-                        self.pending_listening_mode = None;
+                        self.ui.pending_listening_mode = None;
+                        self.ui.mode_timeout = None;
                         // A dropped audio link is not a lid event.
                         if snap.ble_lid_closed_confirmed {
                             self.case_popup_shown = false;
@@ -917,16 +927,18 @@ impl AppHost {
                 self.preferred_listening_mode = Some(mode);
                 self.pending_unified_mode = None;
                 crate::log_line(&format!("AAP TX: SetListeningMode({mode:?})"));
+                let sent_at = Instant::now();
+                self.ui.mode_timeout = None;
                 match self
                     .transport
                     .send_aap_command(AapCommand::SetListeningMode(mode))
                 {
                     Ok(()) => {
-                        self.pending_listening_mode = Some((mode, Instant::now()));
+                        self.ui.pending_listening_mode = Some((mode, sent_at));
                         self.sync_taskbar_and_tray();
                     }
                     Err(err) => {
-                        self.pending_listening_mode = None;
+                        self.ui.pending_listening_mode = None;
                         self.ui.status_toast = Some(err);
                     }
                 }
@@ -1534,7 +1546,6 @@ pub fn run(demo_mode: bool) -> windows::core::Result<()> {
         fast_audio_poll: false,
         pending_resume: false,
         preferred_listening_mode: None,
-        pending_listening_mode: None,
         pending_unified_mode: None,
         last_both_in_case_at: None,
         was_lid_closed: false,
@@ -2115,4 +2126,29 @@ mod tests {
             "0xCF6d5504aBb02763bc150011015baDCcfd70FBbd"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cold_anc_waits_for_real_report_then_resumes_normal_timeout() {
+    let mut f = airpods_protocol::TelemetryFusion::new(FusionConfig::default());
+    let sent = Instant::now();
+    f.set_ipc_status(true, true, true, false, None, sent);
+    let off = ListeningMode::Off;
+    let check = |f: &airpods_protocol::TelemetryFusion, at, seconds| {
+        mode_reply(&f.snapshot(at), off, at, Duration::from_secs(seconds))
+    };
+    assert_eq!(check(&f, sent, 12), ModeReply::Waiting);
+    assert_eq!(check(&f, sent, 35), ModeReply::Timeout);
+    let report = airpods_protocol::AapEvent::ListeningMode(off);
+    f.ingest_aap_event(&report, sent + Duration::from_secs(12));
+    assert_eq!(check(&f, sent, 12), ModeReply::Confirmed);
+    let next = sent + Duration::from_secs(13);
+    assert_eq!(check(&f, next, 1), ModeReply::Waiting);
+    assert_eq!(check(&f, next, 4), ModeReply::Timeout);
+    f.ingest_aap_event(&report, next + Duration::from_millis(100));
+    assert_eq!(check(&f, next, 1), ModeReply::Confirmed);
+    f.set_aap_status(false, false);
+    assert_eq!(check(&f, next, 2), ModeReply::Disconnected);
+    assert!(f.snapshot(next).listening_mode_at.is_none());
 }
