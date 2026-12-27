@@ -677,6 +677,33 @@ impl Drop for WasapiRenderWorker {
     }
 }
 
+// Spatial applies the latest yaw *after* reading the drift ring. Frames already
+// queued in WASAPI cannot follow a new head pose. Keep two 10 ms blocks ready on
+// fast shared-mode endpoints, retaining the full allocation for scheduling gaps.
+struct RenderQueue {
+    capacity: u32,
+    target: u32,
+}
+
+impl RenderQueue {
+    fn new(capacity: u32, spatial_period_100ns: Option<i64>) -> Self {
+        let target = match spatial_period_100ns {
+            Some(1..=100_000) => capacity.min(STUDIO_SAMPLE_RATE / 50),
+            _ => capacity,
+        };
+        Self { capacity, target }
+    }
+
+    fn writable(&mut self, padding: u32) -> usize {
+        if padding == 0 {
+            // If the audio engine drained the queue, stay conservative until
+            // the next stream. Never change formats or restart the endpoint.
+            self.target = self.capacity;
+        }
+        self.target.saturating_sub(padding) as usize
+    }
+}
+
 fn run_render_thread(
     endpoint_id: String,
     ring: Arc<DriftRingBuffer>,
@@ -741,6 +768,12 @@ fn run_render_thread(
         }
     };
 
+    let spatial_period = spatial.as_ref().and_then(|_| {
+        let mut period = 0;
+        unsafe { client.GetDevicePeriod(Some(&mut period), None) }.ok()?;
+        Some(period)
+    });
+    let mut queue = RenderQueue::new(buf_frames, spatial_period);
     let mut dsp = spatial.as_ref().map(|p| {
         let mut s = SpatialProcessor::new(STUDIO_SAMPLE_RATE as f64);
         s.reset(p.yaw() as f64);
@@ -765,7 +798,7 @@ fn run_render_thread(
         let Ok(padding) = (unsafe { client.GetCurrentPadding() }) else {
             break;
         };
-        let avail = buf_frames.saturating_sub(padding) as usize;
+        let avail = queue.writable(padding);
         if avail == 0 {
             continue;
         }
@@ -1013,6 +1046,26 @@ pub fn reset_a2dp_after_mic() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_queues_two_blocks_then_returns_to_full_depth_after_a_drain() {
+        let mut queue = RenderQueue::new(1920, Some(100_000));
+        // The initial silent prefill must drain to the target before writing.
+        assert_eq!(queue.writable(1440), 0);
+        assert_eq!(queue.writable(960), 0);
+        assert_eq!(queue.writable(480), 480);
+        assert_eq!(queue.writable(0), 1920);
+        assert_eq!(queue.writable(480), 1440);
+    }
+
+    #[test]
+    fn render_queue_respects_capacity_and_preserves_voice_or_slow_endpoints() {
+        for period in [None, Some(0), Some(-1), Some(150_000)] {
+            assert_eq!(RenderQueue::new(1920, period).writable(480), 1440);
+        }
+        assert_eq!(RenderQueue::new(720, Some(50_000)).writable(240), 480);
+        assert_eq!(RenderQueue::new(720, Some(50_000)).writable(800), 0);
+    }
 
     #[test]
     fn ring_buffer_drift_compensation_survives_minus_109_ppm() {
