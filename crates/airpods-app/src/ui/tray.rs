@@ -258,7 +258,7 @@ fn format_tray_tooltip(snap: &AirPodsSnapshot) -> String {
                 } else {
                     ""
                 };
-                format!("{} — {p}%{bolt}", snap.device_name)
+                format!("{} — {}{bolt}", snap.device_name, super::headset_percent(p, snap.headset_ble_estimate))
             }
             None => snap.device_name.clone(),
         };

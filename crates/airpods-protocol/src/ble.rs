@@ -197,7 +197,13 @@ pub fn parse_proximity_pairing(value: &[u8]) -> Option<ProximityPairingPacket> {
     // shows up as a missing ear at 0% while the real charge sits on the other side.
     if model.capabilities().is_over_ear {
         let headset = headset_battery(left_battery, right_battery);
-        let charging = left_charging || right_charging;
+        // For the single-component layout, ignore the unused zero side's
+        // charge flag. Keep the existing 0xF layout for older firmware.
+        let charging = match (pods_battery_byte & 15, pods_battery_byte >> 4) {
+            (1..=10, 0) => primary_charging,
+            (0, 1..=10) => secondary_charging,
+            _ => left_charging || right_charging,
+        };
         left_battery = headset;
         right_battery = headset;
         left_charging = charging;
@@ -405,6 +411,18 @@ mod tests {
             assert_eq!(max.product_id(), pid);
             assert!(max.capabilities().is_over_ear);
             assert!(!max.capabilities().has_adaptive_audio);
+        }
+    }
+
+    #[test]
+    fn max_zero_side_cannot_override_the_active_charge_flag() {
+        for (battery, active, empty) in [(0x09, 0x10, 0x20), (0x90, 0x20, 0x10)] {
+            for (flags, charging) in [(active, true), (empty, false)] {
+                let p = parse_proximity_pairing(&[1, 0x1F, 0x20, 0x22, battery, flags, 0, 0]).unwrap();
+                assert_eq!(p.left_battery, BatteryLevel::Percent(90));
+                assert_eq!(p.left_charging, charging);
+                assert_eq!(p.right_charging, charging);
+            }
         }
     }
 

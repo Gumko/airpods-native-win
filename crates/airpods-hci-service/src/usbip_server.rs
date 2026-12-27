@@ -1125,33 +1125,49 @@ fn run_in_pipe_reader(
             {
                 let _ = w.write_hci_packet(HciDirection::Received, H4PacketType::AclData, slice);
             }
-            let (action, aap_frames, state_changed, wake_out) = if let Ok(mut m) = mitm.lock() {
-                let prev = (
-                    m.is_aap_open(),
-                    m.acl_handle(),
-                    m.is_safe_mode(),
-                    m.last_disconnect_reason(),
-                );
-                let act = m.on_acl_rx(slice);
-                let mut frames = Vec::new();
-                while let Some(f) = m.pop_inbound_aap() {
-                    frames.push(f);
-                }
-                let next = (
-                    m.is_aap_open(),
-                    m.acl_handle(),
-                    m.is_safe_mode(),
-                    m.last_disconnect_reason(),
-                );
-                (act, frames, prev != next, m.has_pending_aap_tx())
-            } else {
-                (MitmAclRxAction::Forward, Vec::new(), false, false)
-            };
+            let (action, aap_frames, state_changed, wake_out, diags) =
+                if let Ok(mut m) = mitm.lock() {
+                    let prev = (
+                        m.is_aap_open(),
+                        m.acl_handle(),
+                        m.is_safe_mode(),
+                        m.last_disconnect_reason(),
+                    );
+                    let act = m.on_acl_rx(slice);
+                    let mut frames = Vec::new();
+                    while let Some(f) = m.pop_inbound_aap() {
+                        frames.push(f);
+                    }
+                    let next = (
+                        m.is_aap_open(),
+                        m.acl_handle(),
+                        m.is_safe_mode(),
+                        m.last_disconnect_reason(),
+                    );
+                    (
+                        act,
+                        frames,
+                        prev != next,
+                        m.has_pending_aap_tx(),
+                        m.drain_diag_events(),
+                    )
+                } else {
+                    (
+                        MitmAclRxAction::Forward,
+                        Vec::new(),
+                        false,
+                        false,
+                        Vec::new(),
+                    )
+                };
             if wake_out {
                 out_queue.notify_all();
             }
             for f in aap_frames {
                 ipc.broadcast_aap_frame(&f);
+            }
+            for msg in diags {
+                ipc.broadcast_diag(msg);
             }
             publish_mitm_status_throttled(mitm, ipc, state_changed);
             match action {

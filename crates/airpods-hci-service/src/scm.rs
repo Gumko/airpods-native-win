@@ -74,7 +74,9 @@ fn worker() -> Result<(), String> {
     let _guard = watchdog::acquire_proxy_guard()?;
     // At boot the USB device can appear after SCM starts us. PnP publishes
     // paired devices separately after BTHUSB returns from a driver switch.
-    let _ = watchdog::ensure_bluetooth_radio_on();
+    if let Err(e) = watchdog::ensure_bluetooth_radio_on() {
+        eprintln!("[watchdog] Radio startup warning: {e}");
+    }
     let deadline = Instant::now() + Duration::from_secs(30);
     wait_for_pnp(
         deadline,
@@ -100,11 +102,18 @@ fn worker() -> Result<(), String> {
         return Ok(());
     }
     let result = run_console(None, true);
-    if result.is_err() && watchdog::load_backup().is_ok() {
-        watchdog::restore_original_bluetooth_driver()?;
+    if let Err(cause) = &result
+        && watchdog::load_backup().is_ok()
+        && let Err(rollback) = watchdog::restore_original_bluetooth_driver()
+    {
+        return Err(format!("{cause}. Recovery failed: {rollback}"));
     }
-    if result.is_err() {
-        let _ = watchdog::ensure_bluetooth_radio_on();
+    if let Err(cause) = &result
+        && let Err(e) = watchdog::ensure_bluetooth_radio_on()
+    {
+        // Service stderr is usually unavailable. Preserve both diagnostics in
+        // last-service-error.txt for Event 7024 investigations.
+        return Err(format!("{cause}\nBluetooth radio recovery failed: {e}"));
     }
     result
 }
@@ -123,6 +132,28 @@ fn wait_for_pnp(
     Ok(())
 }
 
+// First pairing can take an hour. SCM cannot stop a START_PENDING service,
+// and setup times out after 97s. Once idle, keep the service stoppable on the
+// native radio. The HCI watchdog still applies separately after pairing.
+#[derive(Default)]
+struct Startup {
+    pairing_since: Option<Instant>,
+    idle_started: bool,
+}
+
+impl Startup {
+    fn poll(&mut self, now: Instant, waiting: bool, deadline: &mut Instant) {
+        if waiting {
+            let since = *self.pairing_since.get_or_insert(now);
+            if now.duration_since(since) >= Duration::from_secs(15) {
+                self.idle_started = true;
+            }
+        } else if self.pairing_since.take().is_some() && self.idle_started {
+            *deadline = now + Duration::from_secs(95);
+        }
+    }
+}
+
 unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
     let Ok(handle) =
         (unsafe { RegisterServiceCtrlHandlerExW(w!("AirPodsHci"), Some(control), None) })
@@ -134,23 +165,24 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         return;
     }
     let job = std::thread::spawn(worker);
-    let start = Instant::now();
+    let mut deadline = Instant::now() + Duration::from_secs(95);
+    let mut startup = Startup::default();
     let mut checkpoint = 1;
     let mut tick = Instant::now();
     let mut prev = SERVICE_START_PENDING;
     let mut timeout = false;
     while !job.is_finished() {
         let ready = ATTACHED.load(Ordering::Acquire);
-        if !ready
-            && !waiting_for_pairing()
-            && start.elapsed() >= Duration::from_secs(95)
-        {
+        let waiting = waiting_for_pairing();
+        let now = Instant::now();
+        startup.poll(now, waiting, &mut deadline);
+        if !ready && !waiting && now >= deadline {
             timeout = true;
             GLOBAL_RUNNING.store(false, Ordering::SeqCst);
         }
         let state = if !GLOBAL_RUNNING.load(Ordering::Acquire) {
             SERVICE_STOP_PENDING
-        } else if ready {
+        } else if ready || startup.idle_started {
             SERVICE_RUNNING
         } else {
             SERVICE_START_PENDING
@@ -186,6 +218,22 @@ mod tests {
         assert!(!successful_command(&[0x0e,4,1,3,12,1]));
         assert!(!successful_command(&[0x3e,4,1,3,12,0]));
         assert!(successful_command(&[0x0e,4,1,3,12,0]));
+    }
+
+    #[test]
+    fn waiting_for_user_does_not_consume_hci_watchdog_or_block_stop() {
+        let start = Instant::now();
+        let mut deadline = start + Duration::from_secs(95);
+        let mut startup = Startup::default();
+        startup.poll(start, true, &mut deadline);
+        assert!(!startup.idle_started);
+        startup.poll(start + Duration::from_secs(15), true, &mut deadline);
+        assert!(startup.idle_started);
+        let paired = start + Duration::from_secs(200);
+        startup.poll(paired, false, &mut deadline);
+        startup.poll(paired + Duration::from_secs(50), false, &mut deadline);
+        assert_eq!(deadline, paired + Duration::from_secs(95));
+        assert!(startup.idle_started);
     }
 
     #[test]

@@ -50,6 +50,10 @@ impl LowBatteryNotifier {
         let mut parts: Vec<String> = Vec::new();
         let mut any_critical = false;
 
+        let describe = |label: &str, pct| {
+            let percent = crate::ui::headset_percent(pct, snap.headset_ble_estimate);
+            format!("{label} {percent}")
+        };
         let mut check = |stage: &mut AlertStage,
                          level: BatteryLevel,
                          cached: bool,
@@ -71,10 +75,10 @@ impl LowBatteryNotifier {
             if pct <= CRIT_THRESHOLD && *stage != AlertStage::Crit10 {
                 *stage = AlertStage::Crit10;
                 any_critical = true;
-                parts.push(format!("{label} {pct}%"));
+                parts.push(describe(label, pct));
             } else if pct <= WARN_THRESHOLD && *stage == AlertStage::None {
                 *stage = AlertStage::Warn20;
-                parts.push(format!("{label} {pct}%"));
+                parts.push(describe(label, pct));
             }
         };
 
@@ -153,6 +157,15 @@ mod tests {
         s.left.level = BatteryLevel::Percent(l);
         s.right.level = BatteryLevel::Percent(r);
         s
+    }
+
+    #[test]
+    fn max_alert_uses_the_same_approximation_as_the_widget() {
+        let mut snap = linked_snapshot(10, 10, 80);
+        snap.model = airpods_protocol::AirPodsModel::AirPodsMaxUsbC;
+        snap.headset_ble_estimate = true;
+        let (_, body) = LowBatteryNotifier::new().evaluate(&snap, Language::Ru).unwrap();
+        assert_eq!(body.matches("≈10%").count(), 1);
     }
 
     #[test]

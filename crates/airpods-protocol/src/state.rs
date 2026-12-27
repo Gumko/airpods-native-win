@@ -1,6 +1,4 @@
-use crate::aap::{
-    AapBatteryComponent, AapChargeStatus, AapComponent, AapEvent, ClickSpeed, HoldDuration, MicMode,
-};
+use crate::aap::{AapChargeStatus, AapComponent, AapEvent, ClickSpeed, HoldDuration, MicMode};
 use crate::ble::ProximityPairingPacket;
 use crate::models::AirPodsModel;
 use std::fmt;
@@ -111,6 +109,8 @@ pub struct AirPodsSnapshot {
     pub model: AirPodsModel,
     pub left: PodBattery,
     pub right: PodBattery,
+    /// Provenance belongs to the sample, not the current connection mode.
+    pub headset_ble_estimate: bool,
     pub case_level: BatteryLevel,
     /// Historical AAP sample only. Never infer a live lid or charge state from it.
     pub last_exact_case: Option<(u8, std::time::SystemTime)>,
@@ -166,6 +166,7 @@ impl Default for AirPodsSnapshot {
             last_wear_signal_at: None,
             last_case_signal_at: None,
             case_charging: false,
+            headset_ble_estimate: false,
             case_level_cached: false,
             lid_open: false,
             ble_lid_closed_confirmed: false,
@@ -240,6 +241,7 @@ impl AirPodsSnapshot {
             && self.model == other.model
             && self.left == other.left
             && self.right == other.right
+            && self.headset_ble_estimate == other.headset_ble_estimate
             && self.case_level == other.case_level
             && self.case_charging == other.case_charging
             && self.case_level_cached == other.case_level_cached
@@ -815,6 +817,12 @@ impl TelemetryFusion {
                 now,
             );
         }
+        if self.snapshot.model.capabilities().is_over_ear
+            && !self.aap_left_live && !self.aap_right_live
+            && pkt.left_battery != BatteryLevel::Unknown
+        {
+            self.snapshot.headset_ble_estimate = true;
+        }
         self.unify_over_ear_battery();
 
         if !self.aap_wear_seen {
@@ -1041,16 +1049,22 @@ impl TelemetryFusion {
                         _ => {}
                     }
                 }
-                // Max reports one battery, sometimes under a left/right component ID.
-                // Resolve this packet before either side can retain an older mirrored value.
-                let headset;
-                let comps = if self.snapshot.model.capabilities().is_over_ear {
-                    headset = headset_battery_component(comps);
-                    headset.as_slice()
+                // A Max has one battery. Never compare a new reading to the previous
+                // mirrored half: that would hide discharge on single-sided packets.
+                let headset = self.snapshot.model.capabilities().is_over_ear;
+                let components = if headset {
+                    comps.iter()
+                        .filter(|c| matches!(c.component, AapComponent::Single | AapComponent::Left | AapComponent::Right))
+                        .max_by_key(|c| (
+                            c.status != AapChargeStatus::Disconnected && c.level <= 100,
+                            c.component == AapComponent::Single,
+                            c.level,
+                        ))
+                        .map_or(&[][..], std::slice::from_ref)
                 } else {
                     comps.as_slice()
                 };
-                for c in comps {
+                for c in components {
                     let chg = c.status == AapChargeStatus::Charging;
                     let disconnected = c.status == AapChargeStatus::Disconnected;
                     match c.component {
@@ -1067,11 +1081,14 @@ impl TelemetryFusion {
                                     pod.charging = false;
                                 }
                             };
-                            if c.component != AapComponent::Right {
+                            if headset && is_live {
+                                self.snapshot.headset_ble_estimate = false;
+                            }
+                            if headset || c.component != AapComponent::Right {
                                 self.aap_left_live = is_live;
                                 update(&mut self.snapshot.left, &mut self.last_left_battery_at);
                             }
-                            if c.component != AapComponent::Left {
+                            if headset || c.component != AapComponent::Left {
                                 self.aap_right_live = is_live;
                                 update(&mut self.snapshot.right, &mut self.last_right_battery_at);
                             }
@@ -1294,25 +1311,6 @@ impl TelemetryFusion {
     }
 }
 
-fn headset_battery_component(comps: &[AapBatteryComponent]) -> Option<AapBatteryComponent> {
-    comps
-        .iter()
-        .filter(|c| {
-            matches!(
-                c.component,
-                AapComponent::Single | AapComponent::Left | AapComponent::Right
-            )
-        })
-        .max_by_key(|c| {
-            let live = c.status != AapChargeStatus::Disconnected && c.level <= 100;
-            (live, c.component == AapComponent::Single, c.level)
-        })
-        .map(|c| AapBatteryComponent {
-            component: AapComponent::Single,
-            ..*c
-        })
-}
-
 fn update_pod_battery(
     pod: &mut PodBattery,
     last_battery_at: &mut Option<Instant>,
@@ -1405,6 +1403,31 @@ mod tests {
             let expired = f.snapshot(now + f.cfg.battery_cache_ttl);
             assert_eq!(expired.left.level, BatteryLevel::Unknown);
             assert_eq!(expired.right.level, BatteryLevel::Unknown);
+        }
+    }
+
+    #[test]
+    fn max_keeps_ble_precision_until_a_real_battery_report() {
+        for id in [0x0A, 0x1F, 0x2D] {
+            let now = Instant::now();
+            let ble = parse_proximity_pairing(&[1, id, 0x20, 2, 0x90, 0, 8, 0]).unwrap();
+            let mut f = TelemetryFusion::new(FusionConfig::default());
+            f.ingest_ble(&ble, -55, now).unwrap();
+            f.set_aap_status(true, false);
+            assert!(f.snapshot(now).headset_ble_estimate);
+            assert_eq!(f.snapshot(now).min_pod_percent(), Some(90));
+            for (component, pct) in [(1, 95), (4, 90), (2, 82), (1, 79)] {
+                let packet = decode_aap_packet(&[4, 0, 4, 0, 4, 0, 1, component, 1, pct, 2, 1]).unwrap();
+                f.ingest_aap_event(&packet, now);
+                f.ingest_ble(&ble, -55, now).unwrap();
+                let snap = f.snapshot(now);
+                assert!(!snap.headset_ble_estimate);
+                assert_eq!(snap.min_pod_percent(), Some(pct));
+                assert_eq!(snap.left.level, snap.right.level);
+            }
+            f.set_aap_status(false, false);
+            f.ingest_ble(&ble, -55, now).unwrap();
+            assert!(f.snapshot(now).headset_ble_estimate);
         }
     }
 

@@ -1,18 +1,20 @@
-# AirPods Native for Windows v0.4.15
+# AirPods Native for Windows v0.4.16
 
-### Full Tier 1 Installer & Intel Bluetooth Recovery (Issue #4)
-- **Fixed `ChangeServiceConfigW failed (0x80070006)`:** `run_install_or_verify` now borrows `&ScHandleGuard` across all SCM calls instead of dropping the guard on `.expect(...).0`, clears stale `last-service-error.txt` before startup, and logs rollback errors to stderr instead of swallowing them ([issue #4](https://github.com/Gumko/airpods-native-win/issues/4)).
-- **Fixed inbox `winusb.inf` enumeration on Intel `8087:0029`:** `bind_adapter_to_inbox_winusb` now runs a read-only preflight before clearing the Bluetooth class and enumerates `winusb.inf` at the device-info-set level (`None`, matching `--probe-winusb-inf`) so `Class_E0` adapters without MS OS compatible IDs expose `USB\MS_COMP_VMREDIR`.
-- **Cleared `VMREDIR` admin-only `Security` DACL on restore:** `restore_original_bluetooth_driver` now removes lingering `SPDRP_SECURITY` / `SPDRP_SECURITY_SDS` properties left by `winusb.inf` (`D:P(A;;GA;;;BA)(A;;GA;;;SY)`), recreates the devnode when needed so standard users regain Bluetooth access, and logs `ensure_bluetooth_radio_on()` failures instead of ignoring them.
-- **Win11 26H2 adapter restart fallback:** `finish_driver_install` falls back to `pnputil /disable-device` + `/enable-device` when `/restart-device` returns exit code `50` (`ERROR_NOT_SUPPORTED`).
+### Bluetooth service and recovery
+- Verify that the physical adapter can use the Windows inbox WinUSB driver before disconnecting audio. Use the same device-specific driver lookup during installation. A failure during the temporary driver switch now also triggers recovery.
+- Limit removal of leftover VMREDIR permissions to the matching Windows security descriptor. Only try disabling and re-enabling a device if Windows explicitly reports that restart is unsupported. Verify the return of the native Bluetooth driver after recovery.
+- Keep the service stoppable while it waits for first pairing. Allow a fresh startup timeout once pairing completes. Service status alone does not confirm an active AAP connection.
+- Report radio access denials and retain the original startup error alongside recovery errors.
 
-### Audio Diagnostics (Issue #3)
-- Track AVDTP signaling channel disconnects (`L2CAP_DISCONN_REQ` / `L2CAP_DISCONN_RSP`) so post-reset `AVDTP SET_CONFIGURATION` codec re-negotiations are logged under `HCI diag:` as well ([issue #3](https://github.com/Gumko/airpods-native-win/issues/3)).
+### AirPods Max and taskbar
+- Show one battery reading for AirPods Max even in the detailed widget. Mark approximate BLE readings with ≈ and show the reported percentage when an AAP battery sample arrives. Ignore the empty side’s charging flag in single-battery packets. [#4](https://github.com/Gumko/airpods-native-win/issues/4)
+- Use a single line when a collapsed tablet taskbar is too short for two rows. Fall back to the monitor work area if Windows does not expose usable tray bounds. [#2](https://github.com/Gumko/airpods-native-win/issues/2)
 
-### Installation and limitations
-- Without usbip-win2 (or when BLE-only is selected in setup), AirPods Native runs in BLE mode without touching the Bluetooth driver.
-- On MediaTek USB 13D3:3563, setup still keeps the native driver and uses BLE battery mode due to [issue #1](https://github.com/Gumko/airpods-native-win/issues/1). Full Tier 1 support on this radio remains unresolved. Do not force WinUSB manually.
-- An empty case may stop sending lid data. With both buds worn, the popup dismisses after four seconds without case telemetry.
-- A steady hiss with noise cancellation enabled has been reported on Windows. The cause is still under investigation.
+### Studio diagnostics
+- Distinguish the HD Mic request from the first decoded AAC-ELD frame. Record audio routing around stereo resets and distinguish proposed, accepted and rejected AVDTP codec settings. [#3](https://github.com/Gumko/airpods-native-win/issues/3)
 
-Exit the widget from the tray before upgrading. Bluetooth devices may briefly disconnect during installation.
+### Compatibility and installation
+- The BARROT startup issue and audio quality during HD Mic still need confirmation on the affected hardware. The changes do not guarantee a fix for every adapter.
+- MediaTek USB 13D3:3563 remains in BLE mode with its native driver. [#1](https://github.com/Gumko/airpods-native-win/issues/1)
+- Exit the widget from the tray before upgrading. Full installation requires usbip-win2 and can temporarily disconnect Bluetooth devices. Choose BLE-only or the portable ZIP if you do not need the service.
+- The empty-case timeout and the reported ANC hiss remain known limitations.

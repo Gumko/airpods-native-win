@@ -31,6 +31,137 @@ const HCI_EVT_SYNC_CONN_COMPLETE: u8 = 0x2C;
 
 const AVDTP_PSM: u16 = 0x0019;
 const AVDTP_SET_CONFIGURATION: u8 = 0x03;
+const AVDTP_RECONFIGURE: u8 = 0x05;
+const AVDTP_START: u8 = 0x07;
+const AVDTP_CLOSE: u8 = 0x08;
+const AVDTP_ABORT: u8 = 0x0A;
+
+/// Passive diagnostics only. CID numbers belong to different namespaces on the
+/// two ends of the same ACL. Media and signaling CIDs can numerically overlap.
+#[derive(Default)]
+struct AvdtpMonitor {
+    // (initiated by Windows, signaling identifier, source CID)
+    opening: Option<(bool, u8, u16)>,
+    // (Windows CID, AirPods CID) of the first AVDTP channel on this ACL
+    channel: Option<(u16, u16)>,
+    pending: Option<AvdtpCommand>,
+    accepted: Option<(u8, String)>,
+}
+
+struct AvdtpCommand {
+    label: u8,
+    signal: u8,
+    endpoint: u8,
+    codec: Option<String>,
+}
+
+impl AvdtpMonitor {
+    fn signaling(&mut self, from_windows: bool, code: u8, id: u8, data: &[u8]) {
+        let [a, b, c, d, rest @ ..] = data else {
+            return;
+        };
+        let first = u16::from_le_bytes([*a, *b]);
+        let second = u16::from_le_bytes([*c, *d]);
+        match code {
+            L2CAP_CONN_REQ if first == AVDTP_PSM && self.channel.is_none() => {
+                self.opening = Some((from_windows, id, second));
+            }
+            L2CAP_CONN_RSP
+                if rest.len() >= 4 && self.opening == Some((!from_windows, id, second)) =>
+            {
+                let result = u16::from_le_bytes([rest[0], rest[1]]);
+                if result != 1 {
+                    self.opening = None;
+                    if result == 0 {
+                        self.channel = Some(if from_windows {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        });
+                    }
+                }
+            }
+            L2CAP_DISCONN_REQ | L2CAP_DISCONN_RSP => {
+                // Responses echo the request's DCID and SCID in the same order.
+                let local_first = from_windows == (code == L2CAP_DISCONN_RSP);
+                let pair = if local_first {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                if self.channel == Some(pair) {
+                    *self = Self::default();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn command(&mut self, cid: u16, pdu: &[u8]) -> Option<String> {
+        if self.channel?.1 != cid || pdu.len() < 3 || pdu[0] & 0x0F != 0 {
+            return None;
+        }
+        let signal = pdu[1] & 0x3F;
+        let endpoint = pdu[2] >> 2;
+        // SET carries ACP and INT SEIDs. RECONFIGURE carries only ACP SEID.
+        let codec = match signal {
+            AVDTP_SET_CONFIGURATION => describe_avdtp_codec(pdu.get(4..)?),
+            AVDTP_RECONFIGURE => describe_avdtp_codec(&pdu[3..]),
+            AVDTP_START | AVDTP_CLOSE | AVDTP_ABORT => None,
+            _ => return None,
+        };
+        let request = codec.as_ref().map(|codec| {
+            let name = if signal == AVDTP_SET_CONFIGURATION {
+                "SET_CONFIGURATION"
+            } else {
+                "RECONFIGURE"
+            };
+            format!("A2DP AVDTP {name}: {codec} (requested)")
+        });
+        self.pending = Some(AvdtpCommand {
+            label: pdu[0] >> 4,
+            signal,
+            endpoint,
+            codec,
+        });
+        request
+    }
+
+    fn response(&mut self, cid: u16, pdu: &[u8]) -> Option<String> {
+        if self.channel?.0 != cid || pdu.len() < 2 || !matches!(pdu[0] & 0x0F, 1..=3) {
+            return None;
+        }
+        let cmd = self.pending.as_ref()?;
+        if pdu[0] >> 4 != cmd.label || pdu[1] & 0x3F != cmd.signal {
+            return None;
+        }
+        let cmd = self.pending.take()?;
+        if pdu[0] & 3 != 2 {
+            return Some(format!("A2DP AVDTP rejected signal=0x{:02X}", cmd.signal));
+        }
+        match cmd.signal {
+            AVDTP_SET_CONFIGURATION | AVDTP_RECONFIGURE => {
+                self.accepted = cmd.codec.map(|codec| (cmd.endpoint, codec));
+            }
+            AVDTP_CLOSE | AVDTP_ABORT => {
+                self.accepted = None;
+                return None;
+            }
+            _ => {}
+        }
+        let codec = self
+            .accepted
+            .as_ref()
+            .filter(|(sep, _)| *sep == cmd.endpoint)
+            .map_or("unknown", |(_, codec)| codec.as_str());
+        let action = if cmd.signal == AVDTP_START {
+            "START"
+        } else {
+            "configuration"
+        };
+        Some(format!("A2DP AVDTP {action} accepted: {codec}"))
+    }
+}
 
 // L2CAP Signaling Command Codes
 const L2CAP_CMD_REJECT: u8 = 0x01;
@@ -142,10 +273,7 @@ pub struct L2capMitm {
     motion_poll: Option<Weak<()>>,
     /// Decoded inbound raw AAP payloads ready to broadcast to Named Pipe IPC clients.
     inbound_aap: VecDeque<Vec<u8>>,
-    /// Pending Windows L2CAP `CONN_REQ` `(sig_id, scid)` for AVDTP (`PSM 0x0019`).
-    avdtp_pending_sig: Option<(u8, u16)>,
-    /// Remote CID of the AVDTP signaling channel (first `PSM 0x0019` channel on target link).
-    avdtp_sig_remote: Option<u16>,
+    avdtp: AvdtpMonitor,
     /// Non-PII audio diagnostics (`AVDTP SET_CONFIGURATION` codec / `HCI SCO 0x2C`).
     diag_events: VecDeque<String>,
     pub packets_rx: u64,
@@ -185,8 +313,7 @@ impl L2capMitm {
             tx_queue: VecDeque::new(),
             motion_poll: None,
             inbound_aap: VecDeque::new(),
-            avdtp_pending_sig: None,
-            avdtp_sig_remote: None,
+            avdtp: AvdtpMonitor::default(),
             diag_events: VecDeque::new(),
             packets_rx: 0,
             packets_tx: 0,
@@ -429,8 +556,7 @@ impl L2capMitm {
         self.inbound_aap.clear();
         self.rx_reassembly.clear();
         self.rx_buffering_for_us = false;
-        self.avdtp_pending_sig = None;
-        self.avdtp_sig_remote = None;
+        self.avdtp = AvdtpMonitor::default();
     }
 
     pub fn drain_diag_events(&mut self) -> Vec<String> {
@@ -457,27 +583,11 @@ impl L2capMitm {
                 if off + 4 + clen > pdu.len() {
                     break;
                 }
-                if code == L2CAP_CONN_REQ && clen >= 4 {
-                    let psm = u16::from_le_bytes([pdu[off + 4], pdu[off + 5]]);
-                    let scid = u16::from_le_bytes([pdu[off + 6], pdu[off + 7]]);
-                    if psm == AVDTP_PSM && self.avdtp_sig_remote.is_none() {
-                        self.avdtp_pending_sig = Some((id, scid));
-                    }
-                } else if code == L2CAP_DISCONN_REQ && clen >= 4 {
-                    let dcid = u16::from_le_bytes([pdu[off + 4], pdu[off + 5]]);
-                    if self.avdtp_sig_remote == Some(dcid) {
-                        self.avdtp_sig_remote = None;
-                        self.avdtp_pending_sig = None;
-                    }
-                }
+                self.avdtp
+                    .signaling(true, code, id, &pdu[off + 4..off + 4 + clen]);
                 off += 4 + clen;
             }
-        } else if self.avdtp_sig_remote == Some(cid)
-            && pdu.len() >= 4
-            && (pdu[0] & 0x0F) == 0
-            && (pdu[1] & 0x3F) == AVDTP_SET_CONFIGURATION
-            && let Some(msg) = describe_avdtp_set_configuration(&pdu[4..])
-        {
+        } else if let Some(msg) = self.avdtp.command(cid, pdu) {
             self.diag_events.push_back(msg);
         }
     }
@@ -713,6 +823,11 @@ impl L2capMitm {
                     return MitmAclRxAction::Consume;
                 }
 
+                if body.len() >= l2cap_len
+                    && let Some(msg) = self.avdtp.response(cid, &body[..l2cap_len])
+                {
+                    self.diag_events.push_back(msg);
+                }
                 MitmAclRxAction::Forward
             }
             // 0b01 = Continuing L2CAP fragment
@@ -786,6 +901,7 @@ impl L2capMitm {
             }
             let cmd_slice = &sig_pdu[offset..offset + 4 + cmd_len];
             let data = &cmd_slice[4..];
+            self.avdtp.signaling(false, code, id, data);
 
             if self.maybe_handle_single_signaling_cmd(handle, code, id, data) {
                 consumed_any = true;
@@ -844,12 +960,6 @@ impl L2capMitm {
                 let scid = u16::from_le_bytes([data[2], data[3]]);
                 let result = u16::from_le_bytes([data[4], data[5]]);
                 if scid != LOCAL_AAP_CID {
-                    if self.avdtp_pending_sig == Some((id, scid)) && result != 0x0001 {
-                        self.avdtp_pending_sig = None;
-                        if result == 0x0000 && self.avdtp_sig_remote.is_none() {
-                            self.avdtp_sig_remote = Some(dcid);
-                        }
-                    }
                     return false;
                 }
                 if let L2capState::ConnReqSent { sig_id } = self.state
@@ -956,10 +1066,6 @@ impl L2capMitm {
                 let dcid = u16::from_le_bytes([data[0], data[1]]);
                 let scid = u16::from_le_bytes([data[2], data[3]]);
                 if dcid != LOCAL_AAP_CID {
-                    if self.avdtp_sig_remote == Some(dcid) || self.avdtp_sig_remote == Some(scid) {
-                        self.avdtp_sig_remote = None;
-                        self.avdtp_pending_sig = None;
-                    }
                     return false;
                 }
                 let mut rsp = Vec::with_capacity(8);
@@ -977,18 +1083,10 @@ impl L2capMitm {
                 true
             }
             L2CAP_DISCONN_RSP if data.len() >= 4 => {
-                let dcid = u16::from_le_bytes([data[0], data[1]]);
                 let scid = u16::from_le_bytes([data[2], data[3]]);
                 // disconnect_aap_cleanly already moved to Idle. A delayed
                 // response must not close a new session on the same ACL.
-                if scid != LOCAL_AAP_CID {
-                    if self.avdtp_sig_remote == Some(dcid) || self.avdtp_sig_remote == Some(scid) {
-                        self.avdtp_sig_remote = None;
-                        self.avdtp_pending_sig = None;
-                    }
-                    return false;
-                }
-                true
+                scid == LOCAL_AAP_CID
             }
             _ => false,
         }
@@ -1134,7 +1232,7 @@ fn build_acl_l2cap_rx(handle: u16, cid: u16, body: &[u8]) -> Vec<u8> {
     acl
 }
 
-fn describe_avdtp_set_configuration(caps: &[u8]) -> Option<String> {
+fn describe_avdtp_codec(caps: &[u8]) -> Option<String> {
     let mut off = 0usize;
     while off + 2 <= caps.len() {
         let cat = caps[off];
@@ -1146,18 +1244,15 @@ fn describe_avdtp_set_configuration(caps: &[u8]) -> Option<String> {
         if cat == 0x07 && body.len() >= 2 {
             let codec = body[1];
             return Some(match codec {
-                0x00 if body.len() >= 6 => format!(
-                    "A2DP AVDTP SET_CONFIGURATION: SBC bitpool={}..{}",
-                    body[4], body[5]
-                ),
+                0x00 if body.len() >= 6 => format!("SBC bitpool={}..{}", body[4], body[5]),
                 0x02 if body.len() >= 8 => {
                     let vbr = (body[5] & 0x80) != 0;
                     let bitrate = (u32::from(body[5] & 0x7F) << 16)
                         | (u32::from(body[6]) << 8)
                         | u32::from(body[7]);
-                    format!("A2DP AVDTP SET_CONFIGURATION: AAC bitrate={bitrate} vbr={vbr}")
+                    format!("AAC bitrate={bitrate} vbr={vbr}")
                 }
-                other => format!("A2DP AVDTP SET_CONFIGURATION: codec=0x{other:02X}"),
+                other => format!("codec=0x{other:02X}"),
             });
         }
         off += 2 + len;
@@ -1826,6 +1921,72 @@ mod tests {
     }
 
     #[test]
+    fn avdtp_start_uses_only_accepted_configuration_after_media_reset() {
+        let mut m = connected();
+        let forward = |m: &mut L2capMitm, cid, body: &[u8]| {
+            assert_eq!(
+                m.on_acl_rx(&make_acl_rx(1, cid, body)),
+                MitmAclRxAction::Forward
+            );
+        };
+        // The earbuds initiate signaling (remote 0x55, local 0x41).
+        forward(&mut m, 1, &[2, 1, 4, 0, 0x19, 0, 0x55, 0]);
+        m.begin_windows_tx(&make_acl_rx(
+            1,
+            1,
+            &[3, 1, 8, 0, 0x41, 0, 0x55, 0, 0, 0, 0, 0],
+        ));
+        let command = |m: &mut L2capMitm, body: &[u8]| {
+            assert!(m.begin_windows_tx(&make_acl_rx(1, 0x55, body)));
+        };
+        command(
+            &mut m,
+            &[0x10, 3, 4, 4, 7, 8, 0, 2, 0x80, 1, 0x8c, 3, 0x21, 0x45],
+        );
+        assert!(m.drain_diag_events()[0].contains("requested"));
+        // Ignore an unrelated transaction label, a media packet, and a response for another signal.
+        forward(&mut m, 0x41, &[0x22, 3]);
+        forward(&mut m, 0x55, &[0x12, 3]);
+        forward(&mut m, 0x41, &[0x12, 5]);
+        assert!(m.drain_diag_events().is_empty());
+        forward(&mut m, 0x41, &[0x12, 3]);
+        let aac = "AAC bitrate=205125 vbr=false";
+        assert_eq!(
+            m.drain_diag_events(),
+            [format!("A2DP AVDTP configuration accepted: {aac}")]
+        );
+
+        // Media disconnect has local 0x55, identical to the remote signaling CID.
+        forward(&mut m, 1, &[6, 2, 4, 0, 0x55, 0, 0x56, 0]);
+        command(&mut m, &[0x20, 5, 4, 7, 6, 0, 0, 0x21, 0x15, 2, 35]);
+        forward(&mut m, 0x41, &[0x23, 5, 7, 0x29]);
+        command(&mut m, &[0x30, 7, 4]);
+        forward(&mut m, 0x41, &[0x32, 7]);
+        assert_eq!(
+            m.drain_diag_events(),
+            [
+                "A2DP AVDTP RECONFIGURE: SBC bitpool=2..35 (requested)",
+                "A2DP AVDTP rejected signal=0x05",
+                "A2DP AVDTP START accepted: AAC bitrate=205125 vbr=false",
+            ]
+        );
+        command(&mut m, &[0x40, 5, 4, 7, 6, 0, 0, 0x21, 0x15, 2, 35]);
+        forward(&mut m, 0x41, &[0x42, 5]);
+        command(&mut m, &[0x50, 7, 4]);
+        forward(&mut m, 0x41, &[0x52, 7]);
+        assert_eq!(
+            m.drain_diag_events(),
+            [
+                "A2DP AVDTP RECONFIGURE: SBC bitpool=2..35 (requested)",
+                "A2DP AVDTP configuration accepted: SBC bitpool=2..35",
+                "A2DP AVDTP START accepted: SBC bitpool=2..35",
+            ]
+        );
+        forward(&mut m, 1, &[6, 3, 4, 0, 0x41, 0, 0x55, 0]);
+        assert!(m.avdtp.channel.is_none() && m.avdtp.accepted.is_none());
+    }
+
+    #[test]
     fn logs_avdtp_codec_and_sco_diagnostics_without_pii() {
         let mut m = L2capMitm::new(0xAABB_CCDD_EEFF);
         m.acl_handle = Some(0x0002);
@@ -1866,9 +2027,9 @@ mod tests {
         assert_eq!(
             diags,
             vec![
-                "A2DP AVDTP SET_CONFIGURATION: SBC bitpool=2..35",
-                "A2DP AVDTP SET_CONFIGURATION: AAC bitrate=256000 vbr=true",
-                "A2DP AVDTP SET_CONFIGURATION: SBC bitpool=2..53",
+                "A2DP AVDTP SET_CONFIGURATION: SBC bitpool=2..35 (requested)",
+                "A2DP AVDTP SET_CONFIGURATION: AAC bitrate=256000 vbr=true (requested)",
+                "A2DP AVDTP SET_CONFIGURATION: SBC bitpool=2..53 (requested)",
                 "HCI SCO 0x2C status=0x00 link_type=2 air_mode=3",
             ]
         );

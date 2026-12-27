@@ -226,7 +226,9 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
         eprintln!("[watchdog] PANIC: {info} — detaching USB/IP and restoring Bluetooth!");
         detach_usbip_all();
         let _ = restore_original_bluetooth_driver();
-        let _ = watchdog::ensure_bluetooth_radio_on();
+        if let Err(e) = watchdog::ensure_bluetooth_radio_on() {
+            eprintln!("[watchdog] Radio recovery warning: {e}");
+        }
     }));
 
     let mut adapter = discover_usb_bt_adapter()
@@ -578,7 +580,9 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                 eprintln!("[watchdog] Bluetooth driver restore error: {err}");
             }
         }
-        let _ = watchdog::ensure_bluetooth_radio_on();
+        if let Err(e) = watchdog::ensure_bluetooth_radio_on() {
+            eprintln!("[watchdog] Radio recovery warning: {e}");
+        }
     }
     if let Some(err) = fatal_err {
         return Err(err);

@@ -609,12 +609,13 @@ fn run_install_or_verify(action: SetupAction) -> Result<(), i32> {
         if let Err(re) = set_service_start_type(&svc, SERVICE_DEMAND_START) {
             eprintln!("Warning: failed to revert {SERVICE_NAME} to manual start: {re}");
         }
-        let _ = wait_for_proxy_exit();
-        if let Err(re) = restore_native_bluetooth() {
-            eprintln!("Warning: failed to restore native Bluetooth: {re}");
-        }
+        // Preserve the actual start failure before any secondary rollback warnings.
+        let stopped = wait_for_proxy_exit();
         print_last_service_error(&state_dir);
         eprintln!("{e}");
+        if let Err(re) = stopped.and_then(|_| restore_native_bluetooth()) {
+            eprintln!("Warning: failed to restore native Bluetooth: {re}");
+        }
         return Err(1);
     }
 
