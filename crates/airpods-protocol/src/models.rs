@@ -24,6 +24,7 @@ pub enum AirPodsModel {
     AirPodsPro3,
     AirPodsMaxLightning,
     AirPodsMaxUsbC,
+    AirPodsMax2,
     Unknown(u16),
 }
 
@@ -59,6 +60,7 @@ impl AirPodsModel {
             0x2027 => Self::AirPodsPro3,
             0x200A => Self::AirPodsMaxLightning,
             0x201F => Self::AirPodsMaxUsbC,
+            0x202D => Self::AirPodsMax2,
             other => Self::Unknown(other),
         }
     }
@@ -78,6 +80,7 @@ impl AirPodsModel {
             Self::AirPodsPro3 => 0x2027,
             Self::AirPodsMaxLightning => 0x200A,
             Self::AirPodsMaxUsbC => 0x201F,
+            Self::AirPodsMax2 => 0x202D,
             Self::Unknown(pid) => pid,
         }
     }
@@ -97,6 +100,7 @@ impl AirPodsModel {
             Self::AirPodsPro3 => "AirPods Pro 3",
             Self::AirPodsMaxLightning => "AirPods Max (Lightning)",
             Self::AirPodsMaxUsbC => "AirPods Max (USB-C)",
+            Self::AirPodsMax2 => "AirPods Max 2",
             Self::Unknown(_) => "Unknown Apple Audio",
         }
     }
@@ -183,17 +187,17 @@ impl AirPodsModel {
                     has_head_gestures: true,
                 }
             }
-            Self::AirPodsMaxLightning | Self::AirPodsMaxUsbC => AirPodsCapabilities {
+            Self::AirPodsMaxLightning | Self::AirPodsMaxUsbC | Self::AirPodsMax2 => AirPodsCapabilities {
                 has_case: false,
                 has_case_speaker: false,
                 is_over_ear: true,
                 has_anc: true,
                 has_transparency: true,
-                has_adaptive_audio: false,
-                has_conversation_awareness: false,
-                has_personalized_volume: false,
+                has_adaptive_audio: matches!(self, Self::AirPodsMax2),
+                has_conversation_awareness: matches!(self, Self::AirPodsMax2),
+                has_personalized_volume: matches!(self, Self::AirPodsMax2),
                 has_swipe_volume: false,
-                has_head_gestures: false,
+                has_head_gestures: matches!(self, Self::AirPodsMax2),
             },
             Self::Unknown(_) => AirPodsCapabilities {
                 has_case: true,

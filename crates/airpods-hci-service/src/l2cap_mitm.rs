@@ -2,7 +2,9 @@ use airpods_protocol::aap::{
     AAP_L2CAP_PSM, encode_claim_connection, encode_enable_features, encode_handshake,
     encode_subscribe_notifications,
 };
+use airpods_protocol::studio::MAX2_MOTION_POLL;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Weak;
 
 /// Private high Local CID reserved for our injected AAP L2CAP channel so it never collides
 /// with Windows `BthPort.sys` dynamic CIDs (`0x0040..0x0FFF`).
@@ -270,6 +272,8 @@ pub struct L2capMitm {
     pending_incoming_acl: bool,
     /// Outbound HCI ACL frames ready to transmit directly to the physical USB Bulk OUT pipe.
     tx_queue: VecDeque<Vec<u8>>,
+    /// At most one deferred sample request. Control and signaling PDUs take priority.
+    motion_poll: Option<Weak<()>>,
     /// Decoded inbound raw AAP payloads ready to broadcast to Named Pipe IPC clients.
     inbound_aap: VecDeque<Vec<u8>>,
     avdtp: AvdtpMonitor,
@@ -310,6 +314,7 @@ impl L2capMitm {
             last_disconnect_reason: None,
             pending_incoming_acl: false,
             tx_queue: VecDeque::new(),
+            motion_poll: None,
             inbound_aap: VecDeque::new(),
             avdtp: AvdtpMonitor::default(),
             diag_events: VecDeque::new(),
@@ -363,7 +368,15 @@ impl L2capMitm {
     }
 
     pub fn has_pending_aap_tx(&self) -> bool {
-        !self.tx_queue.is_empty() && self.windows_fragment_remaining == 0
+        self.windows_fragment_remaining == 0
+            && (!self.tx_queue.is_empty()
+                || self.motion_poll.as_ref().is_some_and(|p| p.strong_count() != 0))
+    }
+
+    pub fn queue_motion_poll(&mut self, request: Weak<()>) {
+        if self.is_aap_open() && !self.safe_mode {
+            self.motion_poll = Some(request);
+        }
     }
 
     pub fn at_classic_credit_cap(&self) -> bool {
@@ -461,6 +474,11 @@ impl L2capMitm {
         if self.windows_fragment_remaining != 0 || self.at_classic_credit_cap() {
             return None;
         }
+        // Materialize the single-fragment poll only when we can submit it now.
+        if self.tx_queue.is_empty() {
+            let _live = self.motion_poll.take()?.upgrade()?;
+            self.queue_aap_payload(&MAX2_MOTION_POLL).ok()?;
+        }
         let packet = self.tx_queue.pop_front()?;
         self.in_flight.push_back(AclOwner::Aap);
         self.last_tx = Some(LastTx::Target);
@@ -537,6 +555,7 @@ impl L2capMitm {
         self.windows_fragment_remaining = 0;
         self.pending_incoming_acl = false;
         self.tx_queue.clear();
+        self.motion_poll = None;
         self.inbound_aap.clear();
         self.rx_reassembly.clear();
         self.rx_buffering_for_us = false;
@@ -598,6 +617,7 @@ impl L2capMitm {
     }
 
     pub fn disconnect_aap_cleanly(&mut self) {
+        self.motion_poll = None;
         if let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) {
             let sig_id = self.alloc_sig_id();
             let mut body = Vec::with_capacity(8);
@@ -1058,6 +1078,7 @@ impl L2capMitm {
                 rsp.extend_from_slice(&dcid.to_le_bytes());
                 rsp.extend_from_slice(&scid.to_le_bytes());
                 self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &rsp);
+                self.motion_poll = None;
                 self.state = L2capState::Idle;
                 self.aap_stage = AapInitStage::NotStarted;
                 self.settings_burst_seen = false;
@@ -1262,6 +1283,35 @@ mod tests {
         m.acl_handle = Some(1);
         m.state = L2capState::Open { remote_cid: 0x0509 };
         m
+    }
+
+    #[test]
+    fn poll_waits_for_credit_and_never_delays_control_or_survives_cancellation() {
+        use std::sync::Arc;
+        let mut m = connected();
+        let token = Arc::new(());
+        m.classic_max_buffers = 1;
+        m.in_flight.push_back(AclOwner::Windows);
+        for _ in 0..50 {
+            m.queue_motion_poll(Arc::downgrade(&token));
+            assert!(m.pop_tx_acl().is_none());
+        }
+        assert_eq!(m.packets_tx, 0);
+        assert!(m.tx_queue.is_empty());
+        m.queue_aap_payload(&[0x09]).unwrap();
+        let complete = [0x13, 5, 1, 1, 0, 1, 0];
+        m.on_hci_event(&complete);
+        assert_eq!(&m.pop_tx_acl().unwrap()[8..], &[0x09]);
+        m.on_hci_event(&complete);
+        assert_eq!(&m.pop_tx_acl().unwrap()[8..], &[4, 0, 4, 0, 0x56, 0]);
+        assert!(!m.has_pending_aap_tx());
+        m.queue_motion_poll(Arc::downgrade(&token));
+        drop(token);
+        m.on_hci_event(&complete);
+        assert!(!m.has_pending_aap_tx());
+        assert!(m.pop_tx_acl().is_none());
+        assert_eq!(m.packets_tx, 2);
+        assert_eq!(m.total_classic_in_flight(), 0);
     }
 
     #[test]

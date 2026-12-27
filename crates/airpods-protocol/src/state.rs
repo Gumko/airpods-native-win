@@ -1374,8 +1374,46 @@ mod tests {
     use crate::ble::{parse_apple_manufacturer_data, parse_proximity_pairing};
 
     #[test]
+    fn max_battery_follows_the_live_component_even_when_it_drops() {
+        let start = Instant::now();
+        for pid in [0x200a, 0x201f, 0x202d] {
+            let mut f = TelemetryFusion::new(FusionConfig::default());
+            f.update_pnp(None, Some(pid), true, true);
+            let report = |records: &[u8]| {
+                let mut frame = vec![4, 0, 4, 0, 4, 0, (records.len() / 5) as u8];
+                frame.extend_from_slice(records);
+                decode_aap_packet(&frame).unwrap()
+            };
+            for (seconds, records, level, charging) in [
+                (0, &[4, 1, 80, 2, 1, 2, 1, 0, 4, 1][..], 80, false),
+                (1, &[4, 1, 79, 2, 1, 2, 1, 0, 4, 1], 79, false),
+                (2, &[4, 1, 255, 4, 1, 2, 1, 19, 2, 1], 19, false),
+                (3, &[2, 1, 9, 2, 1], 9, false),
+                (4, &[1, 1, 15, 1, 1], 15, true),
+                (5, &[4, 1, 0, 2, 1], 0, false),
+            ] {
+                let now = start + Duration::from_secs(seconds);
+                f.ingest_aap_event(&report(records), now);
+                let s = f.snapshot(now);
+                assert_eq!(s.left, s.right);
+                assert_eq!(s.left.level, BatteryLevel::Percent(level));
+                assert_eq!(s.left.charging, charging);
+                assert!(!s.left.level_cached);
+            }
+            let now = start + Duration::from_secs(6);
+            f.ingest_aap_event(&report(&[2, 1, 255, 4, 1]), now);
+            let cached = f.snapshot(now);
+            assert!(cached.left.level_cached && cached.right.level_cached);
+            assert_eq!(cached.left.level, BatteryLevel::Percent(0));
+            let expired = f.snapshot(now + f.cfg.battery_cache_ttl);
+            assert_eq!(expired.left.level, BatteryLevel::Unknown);
+            assert_eq!(expired.right.level, BatteryLevel::Unknown);
+        }
+    }
+
+    #[test]
     fn max_keeps_ble_precision_until_a_real_battery_report() {
-        for id in [0x0A, 0x1F] {
+        for id in [0x0A, 0x1F, 0x2D] {
             let now = Instant::now();
             let ble = parse_proximity_pairing(&[1, id, 0x20, 2, 0x90, 0, 8, 0]).unwrap();
             let mut f = TelemetryFusion::new(FusionConfig::default());

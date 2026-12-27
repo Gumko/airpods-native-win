@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, AutoPauseMode, Language, WidgetMode, is_autostart_enabled};
 use crate::i18n::{
     auto_pause_label_for, click_speed_label, ear_state_label, hold_duration_label,
-    listening_mode_label, mic_mode_label, nc_off_head_hint, tr, wear_state_label,
+    listening_mode_label, mic_mode_label, nc_off_head_hint, studio_sensor_label, tr, wear_state_label,
     widget_mode_label,
 };
 use crate::studio_runner::{StudioPhase, StudioSnapshot};
@@ -2753,13 +2753,13 @@ impl FlyoutRenderer {
             );
 
             let sub_info = if let Some(sid) = studio.sensor_id {
+                let mut label = studio_sensor_label(cfg.language, sid);
                 if studio.active_spatial {
-                    format!("● RTBuddy #{sid} · Spatial")
+                    label.push_str(" · Spatial");
                 } else if studio.active_opentrack {
-                    format!("● RTBuddy #{sid} · UDP :4242")
-                } else {
-                    format!("● RTBuddy #{sid} · 100 Hz")
+                    label.push_str(" · UDP :4242");
                 }
+                label
             } else {
                 s.studio_spatial_hint.to_string()
             };

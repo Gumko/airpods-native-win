@@ -1,12 +1,16 @@
+use airpods_protocol::studio::{
+    MAX2_MOTION_SERVICE, MotionRecord, motion_rate_hz, motion_service_allowed,
+    parse_rtbuddy_motion_records,
+};
 use airpods_protocol::{
     AAP_IPC_PIPE_NAME, ClientToService, ServiceToClient, decode_hex, encode_hex_compact,
 };
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
     LocalFree, WAIT_OBJECT_0,
@@ -35,11 +39,12 @@ const PIPE_IO_TIMEOUT_MS: u32 = 1500;
 #[derive(Debug, Clone)]
 pub enum IpcInboundCmd {
     SendAap(Vec<u8>),
+    PollMotion(Weak<()>),
     SetSafeMode(bool),
 }
 
 fn private_frame(raw: &[u8]) -> bool {
-    matches!(raw, [4, 0, 4, 0, 0x58 | 0x17, 0, ..])
+    matches!(raw, [4, 0, 4, 0, 0x58 | 0x17 | 0x56, 0, ..])
 }
 
 struct StreamOwner {
@@ -47,6 +52,10 @@ struct StreamOwner {
     frames: mpsc::SyncSender<ServiceToClient>,
     mic: bool,
     motion: u8,
+}
+
+fn motion_period_us(id: u8) -> u32 {
+    motion_rate_hz(id).map_or(0, |hz| 1_000_000 / hz)
 }
 
 fn motion_command(id: u8, enabled: bool) -> Vec<u8> {
@@ -75,19 +84,29 @@ fn motion_command(id: u8, enabled: bool) -> Vec<u8> {
         5,
         1,
     ];
-    packet.extend_from_slice(&(if enabled { 10000u32 } else { 0 }).to_le_bytes());
+    let period = if enabled { motion_period_us(id) } else { 0 };
+    packet.extend_from_slice(&period.to_le_bytes());
     packet
 }
 
 // Registration and publication share the session lock, so a replay cannot
 // overwrite a newer control notification. Never replay wear or case events.
 struct Session {
+    max2: bool,
+    max2_catalogued: bool,
+    next_poll: Option<Instant>,
+    // Dropping the sole strong reference cancels a request anywhere before Bulk OUT.
+    poll_token: Option<Arc<()>>,
     studio: Option<StreamOwner>,
     status: ServiceToClient,
     settings: std::collections::BTreeMap<u8, ServiceToClient>,
 }
 
 impl Session {
+    fn max2_motion(&self) -> bool {
+        self.max2 && self.max2_catalogued
+    }
+
     fn stream(
         &mut self,
         client: usize,
@@ -97,7 +116,7 @@ impl Session {
         motion: u8,
     ) {
         if Self::active_handle(&self.status).is_none()
-            || !matches!(motion, 0 | 14..=16 | 255)
+            || !(matches!(motion, 0 | 255) || motion_service_allowed(motion, self.max2_motion()))
             || self.studio.as_ref().is_some_and(|s| s.client != client)
         {
             return;
@@ -109,8 +128,13 @@ impl Session {
             .studio
             .as_ref()
             .map_or((false, 0), |s| (s.mic, s.motion));
-        if old_motion != motion && matches!(old_motion, 14..=16) {
-            send(motion_command(old_motion, false));
+        if old_motion != motion {
+            self.poll_token = None;
+            if !matches!(old_motion, 0 | 255) {
+                send(motion_command(old_motion, false));
+            }
+            self.next_poll = (motion == MAX2_MOTION_SERVICE)
+                .then(|| Instant::now() + Duration::from_millis(200));
         }
         if mic != old_mic {
             send(if mic {
@@ -135,6 +159,68 @@ impl Session {
         });
     }
 
+    fn forward_private(&mut self, raw: &[u8]) {
+        if raw[4] == 0x17 {
+            self.observe_motion(raw, Instant::now());
+        }
+        if let Some(owner) = &self.studio
+            && ((raw[4] == 0x58 && owner.mic) || (raw[4] == 0x17 && owner.motion != 0))
+        {
+            let max2_motion = raw[4] == 0x17 && owner.motion == 255 && self.max2_motion();
+            let _ = owner.frames.try_send(ServiceToClient::AapFrame {
+                hex: encode_hex_compact(raw),
+                max2_motion,
+            });
+        }
+    }
+
+    fn observe_motion(&mut self, raw: &[u8], now: Instant) {
+        if !self.max2
+            || !matches!(
+                self.studio.as_ref().map(|s| s.motion),
+                Some(255 | MAX2_MOTION_SERVICE)
+            )
+        {
+            return;
+        }
+        for record in parse_rtbuddy_motion_records(raw) {
+            match record {
+                MotionRecord::CatalogService(MAX2_MOTION_SERVICE) => self.max2_catalogued = true,
+                // Unsolicited reports suppress polling. A response to a poll
+                // uses field 3 instead and must not suppress the next request.
+                MotionRecord::Sample {
+                    service: MAX2_MOTION_SERVICE,
+                    ..
+                } if self.next_poll.is_some() => {
+                    self.poll_token = None;
+                    self.next_poll = Some(now + Duration::from_millis(160));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn poll_motion(&mut self, client: usize, now: Instant, tx: &Sender<IpcInboundCmd>) {
+        let Some(due) = self.next_poll else { return };
+        if now < due
+            || !self
+                .studio
+                .as_ref()
+                .is_some_and(|s| s.client == client && s.motion == MAX2_MOTION_SERVICE)
+        {
+            return;
+        }
+        // Only this session (under the lock) creates weak references. The request
+        // owns one until the dispatcher and USB worker have finished with it.
+        let token = self.poll_token.get_or_insert_with(Arc::default);
+        if Arc::weak_count(token) == 0 {
+            let _ = tx.send(IpcInboundCmd::PollMotion(Arc::downgrade(token)));
+        }
+        // Skip missed deadlines instead of sending a burst after a stalled client.
+        let period = Duration::from_micros(u64::from(motion_period_us(MAX2_MOTION_SERVICE)));
+        self.next_poll = Some((due + period).max(now + period / 2));
+    }
+
     fn new() -> Self {
         let status = ServiceToClient::Status {
             container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
@@ -151,6 +237,10 @@ impl Session {
         };
 
         Self {
+            max2: false,
+            max2_catalogued: false,
+            next_poll: None,
+            poll_token: None,
             studio: None,
             status,
             settings: Default::default(),
@@ -173,6 +263,9 @@ impl Session {
         if Self::active_handle(&status) != Self::active_handle(&self.status) {
             self.settings.clear();
             self.studio = None;
+            self.max2_catalogued = false;
+            self.next_poll = None;
+            self.poll_token = None;
         }
         self.status = status;
     }
@@ -224,10 +317,12 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    pub fn start() -> (Self, Receiver<IpcInboundCmd>) {
+    pub fn start(product_id: Option<u16>) -> (Self, Receiver<IpcInboundCmd>) {
         let (cmd_tx, cmd_rx) = mpsc::channel::<IpcInboundCmd>();
         let clients: Arc<Mutex<Vec<Sender<ServiceToClient>>>> = Arc::new(Mutex::new(Vec::new()));
-        let last_status = Arc::new(Mutex::new(Session::new()));
+        let mut session = Session::new();
+        session.max2 = product_id == Some(airpods_protocol::AirPodsModel::AirPodsMax2.product_id());
+        let last_status = Arc::new(Mutex::new(session));
         let running = Arc::new(AtomicBool::new(true));
 
         let clients_bg = Arc::clone(&clients);
@@ -251,18 +346,15 @@ impl IpcServer {
     }
 
     pub fn broadcast_aap_frame(&self, raw: &[u8]) {
-        let msg = ServiceToClient::AapFrame {
-            hex: encode_hex_compact(raw),
-        };
         if let Ok(mut session) = self.last_status.lock() {
             if private_frame(raw) {
-                if let Some(owner) = &session.studio
-                    && ((raw[4] == 0x58 && owner.mic) || (raw[4] == 0x17 && owner.motion != 0))
-                {
-                    let _ = owner.frames.try_send(msg);
-                }
+                session.forward_private(raw);
                 return;
             }
+            let msg = ServiceToClient::AapFrame {
+                hex: encode_hex_compact(raw),
+                max2_motion: false,
+            };
             session.remember(raw, &msg);
             self.broadcast(msg);
         }
@@ -382,7 +474,7 @@ fn create_secure_pipe_instance_named(name: &str, buf_size: u32) -> Option<HANDLE
     }
 }
 
-fn is_active_console_client(pipe: HANDLE) -> bool {
+fn client_in_session(pipe: HANDLE, active_session: u32) -> bool {
     unsafe {
         let mut pid = 0u32;
         if GetNamedPipeClientProcessId(pipe, &mut pid).is_err() || pid == 0 {
@@ -392,7 +484,6 @@ fn is_active_console_client(pipe: HANDLE) -> bool {
         if ProcessIdToSessionId(pid, &mut client_session).is_err() {
             return false;
         }
-        let active_session = WTSGetActiveConsoleSessionId();
         active_session != u32::MAX && client_session == active_session
     }
 }
@@ -551,7 +642,10 @@ fn serve_pipe_client(
     running: Arc<AtomicBool>,
     session: Arc<Mutex<Session>>,
 ) {
-    serve_pipe_client_with_timeout(pipe, rx, cmd_tx, running, session, PIPE_IO_TIMEOUT_MS);
+    let active_session = unsafe { WTSGetActiveConsoleSessionId() };
+    serve_pipe_client_with_timeout(
+        pipe, rx, cmd_tx, running, session, active_session, PIPE_IO_TIMEOUT_MS,
+    );
 }
 
 fn serve_pipe_client_with_timeout(
@@ -560,6 +654,7 @@ fn serve_pipe_client_with_timeout(
     cmd_tx: Sender<IpcInboundCmd>,
     running: Arc<AtomicBool>,
     session: Arc<Mutex<Session>>,
+    active_session: u32,
     io_timeout_ms: u32,
 ) {
     let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
@@ -569,7 +664,7 @@ fn serve_pipe_client_with_timeout(
         }
         return;
     };
-    let studio_allowed = is_active_console_client(pipe);
+    let studio_allowed = client_in_session(pipe, active_session);
     let (frames, media) = mpsc::sync_channel(24);
     let client = pipe.0 as usize;
     let mut read_buf = Vec::<u8>::with_capacity(2048);
@@ -592,6 +687,9 @@ fn serve_pipe_client_with_timeout(
             break;
         }
 
+        if studio_allowed && let Ok(mut state) = session.lock() {
+            state.poll_motion(client, Instant::now(), &cmd_tx);
+        }
         // 2. Peek and read inbound commands from UI client
         let mut avail = 0u32;
         if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut avail), None) }.is_err() {
@@ -637,7 +735,11 @@ fn serve_pipe_client_with_timeout(
                                 if (is_cacheable_ctrl || is_rename)
                                     && let Ok(mut state) = session.lock()
                                 {
-                                    state.remember(&raw, &ServiceToClient::AapFrame { hex });
+                                    let msg = ServiceToClient::AapFrame {
+                                        hex,
+                                        max2_motion: false,
+                                    };
+                                    state.remember(&raw, &msg);
                                 }
                                 let _ = cmd_tx.send(IpcInboundCmd::SendAap(raw));
                             }
@@ -668,6 +770,138 @@ fn serve_pipe_client_with_timeout(
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn max2_polling_requires_catalog_and_owner_and_stops_with_session() {
+        let mut s = Session::new();
+        let mut status = s.status.clone();
+        if let ServiceToClient::Status {
+            aap_connected,
+            acl_handle,
+            ..
+        } = &mut status
+        {
+            *aap_connected = true;
+            *acl_handle = Some(42);
+        }
+        s.update(status);
+        let (tx, rx) = mpsc::channel();
+        let (frames, reader) = mpsc::sync_channel(1);
+        s.stream(1, &frames, &tx, false, 6);
+        assert!(rx.try_recv().is_err());
+        s.max2 = true;
+        s.stream(1, &frames, &tx, false, 6);
+        assert!(rx.try_recv().is_err());
+        s.stream(1, &frames, &tx, false, 255);
+        assert_eq!(rx.try_iter().count(), 2);
+        let wrap = |field: u8, data: &[u8]| {
+            let mut packet = airpods_protocol::studio::AAP_RTBUDDY_PREFIX.to_vec();
+            packet.extend([data.len() as u8 + 2, 0, field, data.len() as u8]);
+            packet.extend(data);
+            packet
+        };
+        let marker = b"AccessoryService\x0a\x00\x00\x09devmotion6";
+        let mut record = vec![8, 6, 18, marker.len() as u8];
+        record.extend(marker);
+        let catalog = wrap(42, &record);
+        s.max2 = false;
+        s.forward_private(&catalog);
+        assert!(matches!(
+            reader.try_recv().unwrap(),
+            ServiceToClient::AapFrame { max2_motion: false, .. }
+        ));
+        assert!(!s.max2_catalogued);
+        s.max2 = true;
+        s.forward_private(&catalog);
+        assert!(matches!(
+            reader.try_recv().unwrap(),
+            ServiceToClient::AapFrame { max2_motion: true, .. }
+        ));
+        s.stream(1, &frames, &tx, false, 6);
+        let IpcInboundCmd::SendAap(start) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(&start[23..], &20_000u32.to_le_bytes());
+        for id in 14..=16 {
+            assert_eq!(&motion_command(id, true)[23..], &10_000u32.to_le_bytes());
+        }
+        let due = s.next_poll.unwrap();
+        s.poll_motion(2, due, &tx);
+        s.poll_motion(1, due - Duration::from_millis(1), &tx);
+        assert!(rx.try_recv().is_err());
+        s.poll_motion(1, due, &tx);
+        let IpcInboundCmd::PollMotion(poll) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(private_frame(&airpods_protocol::studio::MAX2_MOTION_POLL));
+        let mut compact = [0; 60];
+        compact[0] = 6;
+        compact[2] = 1;
+        compact[23] = 32;
+        s.observe_motion(&wrap(26, &compact), due);
+        assert_eq!(s.next_poll, Some(due + Duration::from_millis(20)));
+        let mut regular = vec![8, 6, 26, 58];
+        regular.extend(&compact[2..]);
+        let mut invalid = regular.clone();
+        invalid[24..26].copy_from_slice(&42i16.to_le_bytes());
+        s.observe_motion(&wrap(58, &invalid), due);
+        assert_eq!(s.next_poll, Some(due + Duration::from_millis(20)));
+        assert!(poll.upgrade().is_some());
+        s.observe_motion(&wrap(58, &regular), due);
+        assert!(poll.upgrade().is_none());
+        assert_eq!(s.next_poll, Some(due + Duration::from_millis(160)));
+        s.poll_motion(1, due + Duration::from_millis(20), &tx);
+        assert!(rx.try_recv().is_err());
+        s.stream(1, &frames, &tx, false, 0);
+        let IpcInboundCmd::SendAap(stop) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(stop, motion_command(6, false));
+        assert!(s.next_poll.is_none());
+        s.stream(1, &frames, &tx, false, 6);
+        assert!(s.next_poll.is_some());
+        s.update(Session::new().status);
+        assert!(s.studio.is_none() && !s.max2_catalogued && s.next_poll.is_none());
+    }
+
+    #[test]
+    fn blocked_polls_coalesce_and_cannot_survive_a_stop_or_reconnect() {
+        let mut s = Session::new();
+        if let ServiceToClient::Status { aap_connected, acl_handle, .. } = &mut s.status {
+            *aap_connected = true;
+            *acl_handle = Some(42);
+        }
+        s.max2 = true;
+        s.max2_catalogued = true;
+        let (tx, rx) = mpsc::channel();
+        let (frames, _reader) = mpsc::sync_channel(1);
+        let take_poll = || {
+            let IpcInboundCmd::PollMotion(request) = rx.try_recv().unwrap() else {
+                panic!("expected poll")
+            };
+            request
+        };
+        s.stream(1, &frames, &tx, false, 6);
+        assert_eq!(rx.try_iter().count(), 1);
+        let due = s.next_poll.unwrap();
+        for tick in 0..50 {
+            s.poll_motion(1, due + Duration::from_millis(tick * 20), &tx);
+        }
+        let pending = take_poll();
+        assert!(rx.try_recv().is_err());
+        s.stream(1, &frames, &tx, false, 0);
+        assert!(pending.upgrade().is_none());
+        s.stream(1, &frames, &tx, false, 6);
+        assert_eq!(rx.try_iter().count(), 2);
+        assert!(pending.upgrade().is_none());
+        s.poll_motion(1, s.next_poll.unwrap(), &tx);
+        drop(take_poll()); // USB worker consumed it. The next period can request another.
+        s.poll_motion(1, s.next_poll.unwrap(), &tx);
+        let pending = take_poll();
+        s.update(Session::new().status);
+        assert!(pending.upgrade().is_none());
+    }
+
     #[test]
     fn media_is_exclusive_and_disconnect_stops_both_streams() {
         let mut s = Session::new();
@@ -716,6 +950,7 @@ mod session_tests {
         session.update(status.clone());
         let frame = |raw: &[u8]| ServiceToClient::AapFrame {
             hex: encode_hex_compact(raw),
+            max2_motion: false,
         };
         let latest = [4, 0, 4, 0, 9, 0, 13, 2, 0, 0, 0];
         let h2 = [4, 0, 4, 0, 9, 0, 37, 1, 0, 0, 0];
@@ -797,7 +1032,12 @@ mod session_tests {
         let server_thread = thread::spawn(move || {
             let p = HANDLE(pipe_raw as *mut c_void);
             assert!(connect_pipe_overlapped(p, &run_srv));
-            serve_pipe_client_with_timeout(p, srv_rx, cmd_tx, run_srv, sess_srv, 200);
+            // Both ends live in this test process, even on a headless CI/SSH worker.
+            let mut test_session = 0;
+            unsafe { ProcessIdToSessionId(std::process::id(), &mut test_session) }.unwrap();
+            assert!(!client_in_session(p, u32::MAX));
+            assert!(!client_in_session(p, test_session ^ 1));
+            serve_pipe_client_with_timeout(p, srv_rx, cmd_tx, run_srv, sess_srv, test_session, 200);
         });
 
         // Connect client, claim Studio {mic:true, motion:15}, then intentionally NEVER read.
@@ -837,6 +1077,7 @@ mod session_tests {
         for _ in 0..8 {
             let _ = srv_tx.send(ServiceToClient::AapFrame {
                 hex: payload.clone(),
+                max2_motion: false,
             });
         }
 

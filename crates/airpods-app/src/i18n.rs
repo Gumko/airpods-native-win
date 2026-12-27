@@ -1,4 +1,5 @@
 use crate::config::{AutoPauseMode, Language, WidgetMode};
+use airpods_protocol::studio::motion_rate_hz;
 use airpods_protocol::{ClickSpeed, EarState, HoldDuration, ListeningMode, MicMode};
 
 pub struct Strings {
@@ -272,9 +273,9 @@ const RU: Strings = Strings {
     hint_studio_clean: "Речевой фильтр 95 Гц, адаптивный шумодав (-18 дБ на фоне) и мягкое автоусиление AGC. Обработка идёт на ПК, переключается на лету.",
     hint_studio_mute: "Мгновенно отключает/включает передачу голоса в виртуальный кабель без остановки сессии.",
     hint_studio_level: "Живой индикатор громкости HD-микрофона: заполняется зелёным при разговоре во время активной сессии Studio.",
-    hint_studio_track: "Отслеживание поворота, наклона и крена головы через гироскоп Apple RTBuddy (100 Гц). ⚡ Увеличивает расход батареи наушников.",
-    hint_studio_opentrack: "Отправляет углы головы в OpenTrack по UDP 127.0.0.1:4242 (48 байт). ⚡ Использует гироскоп 100 Гц — увеличивает расход батареи.",
-    hint_studio_spatial: "Пространственное стерео с ITD/ILD (плеер -> CABLE Input, вместо микрофона). ⚡ Использует гироскоп 100 Гц — увеличивает расход батареи.",
+    hint_studio_track: "Датчики Apple RTBuddy отслеживают поворот, наклон и крен головы. ⚡ Увеличивает расход заряда наушников.",
+    hint_studio_opentrack: "Отправляет углы поворота головы в OpenTrack по UDP 127.0.0.1:4242 (48 байт). ⚡ Увеличивает расход заряда наушников.",
+    hint_studio_spatial: "Пространственное стерео с ITD/ILD (плеер -> CABLE Input, вместо микрофона). ⚡ Увеличивает расход заряда наушников.",
     hint_studio_width: "Ширина виртуальной стереосцены (50%–150%). Меняется на лету без остановки воспроизведения.",
     hint_studio_center: "Сбрасывает текущее положение головы в ноль (центр) для OpenTrack и Spatial.",
     hint_studio_run: "Запускает или останавливает выбранные потоки Studio. После остановки HD-микрофона автоматически восстанавливает стерео A2DP на оба наушника.",
@@ -435,9 +436,9 @@ const EN: Strings = Strings {
     hint_studio_clean: "95 Hz high-pass filter, adaptive downward expander (-18 dB floor), and gentle speech AGC. Runs on PC CPU, live-tunable.",
     hint_studio_mute: "Instantly mutes/unmutes voice output to VB-CABLE without dropping the session.",
     hint_studio_level: "Live HD Microphone level meter: fills green while speaking during an active Studio session.",
-    hint_studio_track: "100 Hz head orientation tracking via Apple RTBuddy IMU gyro/accelerometer. ⚡ Increases earbud battery drain.",
-    hint_studio_opentrack: "Streams yaw, pitch, and roll to OpenTrack on UDP 127.0.0.1:4242 (48B). ⚡ Uses 100 Hz IMU — increases earbud battery drain.",
-    hint_studio_spatial: "Head-tracked Spatial stereo (route player -> CABLE Input, mutually exclusive with HD Mic). ⚡ Uses 100 Hz IMU — increases battery drain.",
+    hint_studio_track: "Tracks yaw, pitch, and roll using the Apple RTBuddy motion sensors. ⚡ Uses more battery.",
+    hint_studio_opentrack: "Streams yaw, pitch, and roll to OpenTrack on UDP 127.0.0.1:4242 (48 bytes). ⚡ Uses more battery.",
+    hint_studio_spatial: "Head-tracked Spatial stereo (route player -> CABLE Input, mutually exclusive with HD Mic). ⚡ Uses more battery.",
     hint_studio_width: "Adjusts virtual speaker stage width (50%–150%) live while playing.",
     hint_studio_center: "Recenters current head orientation to 0° for OpenTrack and Spatial.",
     hint_studio_run: "Starts or stops selected Studio streams. Automatically cycles A2DP after HD Mic stop so both earbuds stay stereo.",
@@ -562,6 +563,17 @@ pub const fn auto_pause_label_for(
     }
 }
 
+pub fn studio_sensor_label(lang: Language, id: u8) -> String {
+    let unit = match lang {
+        Language::En => "Hz",
+        Language::Ru => "Гц",
+    };
+    match motion_rate_hz(id) {
+        Some(hz) => format!("● RTBuddy #{id} · {hz} {unit}"),
+        None => format!("● RTBuddy #{id}"),
+    }
+}
+
 pub const fn widget_mode_label(lang: Language, mode: WidgetMode) -> &'static str {
     match (lang, mode) {
         (Language::Ru, WidgetMode::Compact) => "Компактный",
@@ -634,6 +646,15 @@ pub const fn hold_duration_label(lang: Language, dur: Option<HoldDuration>) -> &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_labels_follow_the_motion_service_rate() {
+        assert_eq!(studio_sensor_label(Language::En, 6), "● RTBuddy #6 · 50 Hz");
+        assert_eq!(studio_sensor_label(Language::Ru, 6), "● RTBuddy #6 · 50 Гц");
+        assert_eq!(studio_sensor_label(Language::En, 15), "● RTBuddy #15 · 100 Hz");
+        assert_eq!(studio_sensor_label(Language::Ru, 14), "● RTBuddy #14 · 100 Гц");
+        assert_eq!(studio_sensor_label(Language::En, 7), "● RTBuddy #7");
+    }
 
     #[test]
     fn over_ear_labels_distinguish_headphones_from_earbuds() {
