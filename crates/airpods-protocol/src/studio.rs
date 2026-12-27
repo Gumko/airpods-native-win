@@ -5,6 +5,22 @@ pub const AAP_MIC_HEADER: [u8; 8] = [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x01, 0
 pub const AAP_RTBUDDY_PREFIX: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00];
 pub const AAC_ELD_ASC: [u8; 4] = [0xF8, 0xE6, 0x30, 0x00];
 pub const OPENTRACK_DEFAULT_ADDR: &str = "127.0.0.1:4242";
+pub const MAX2_MOTION_SERVICE: u8 = 6;
+pub const MAX2_MOTION_POLL: [u8; 6] = [4, 0, 4, 0, 0x56, 0];
+
+/// Nominal rate requested from each supported RTBuddy service.
+pub const fn motion_rate_hz(id: u8) -> Option<u32> {
+    match id {
+        MAX2_MOTION_SERVICE => Some(50),
+        14..=16 => Some(100),
+        _ => None,
+    }
+}
+
+/// Only a proxy that verified both the Max 2 PID and its catalog can enable service 6.
+pub const fn motion_service_allowed(id: u8, max2_motion: bool) -> bool {
+    motion_rate_hz(id).is_some() && (id != MAX2_MOTION_SERVICE || max2_motion)
+}
 
 const DEVMOTION6_MARKER: &[u8] = b"AccessoryService\x0a\x00\x00\x09devmotion6";
 const MAX_STEP_DEG: f64 = 65.0;
@@ -15,6 +31,20 @@ const SWAP_CONFIRM_FRAMES: u32 = 5;
 pub enum MotionRecord {
     CatalogService(u8),
     Sample { service: u8, xyz: [i16; 3] },
+    /// Field 3 contains the service word and one bare input report.
+    CompactSample {
+        service: u8,
+        xyz: [i16; 3],
+    },
+}
+
+impl MotionRecord {
+    pub fn catalog_service(self, max2_motion: bool) -> Option<u8> {
+        match self {
+            Self::CatalogService(id) if motion_service_allowed(id, max2_motion) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 enum ProtoVal<'a> {
@@ -69,7 +99,27 @@ fn parse_proto_fields(buf: &[u8]) -> Option<Vec<(u64, ProtoVal<'_>)>> {
     Some(out)
 }
 
-/// Parses an AAP RTBuddy `0x17` packet for `devmotion6` catalog IDs (field 5) and Q15 attitude samples (field 7).
+// Only samples that can advance tracker calibration count as stream activity.
+fn q15_vector(xyz: [i16; 3]) -> Option<([f64; 3], f64)> {
+    let v = xyz.map(|n| f64::from(n) / 32768.0);
+    let norm = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    (0.01 < norm && norm < 1.01).then_some((v, norm))
+}
+
+fn attitude(report: &[u8]) -> Option<[i16; 3]> {
+    if report.len() != 58 || report[0] != 1 {
+        return None;
+    }
+    let xyz = [
+        i16::from_le_bytes([report[20], report[21]]),
+        i16::from_le_bytes([report[22], report[23]]),
+        i16::from_le_bytes([report[24], report[25]]),
+    ];
+    q15_vector(xyz)?;
+    Some(xyz)
+}
+
+/// Parses devmotion6 catalog IDs (field 5) and normal (7) or compact (3) Q15 reports.
 pub fn parse_rtbuddy_motion_records(packet: &[u8]) -> Vec<MotionRecord> {
     if packet.len() < 12 || !packet.starts_with(&AAP_RTBUDDY_PREFIX) {
         return Vec::new();
@@ -86,6 +136,17 @@ pub fn parse_rtbuddy_motion_records(packet: &[u8]) -> Vec<MotionRecord> {
         let ProtoVal::Bytes(body) = val else {
             continue;
         };
+        if kind == 3 {
+            if let [MAX2_MOTION_SERVICE, 0, report @ ..] = body
+                && let Some(xyz) = attitude(report)
+            {
+                out.push(MotionRecord::CompactSample {
+                    service: MAX2_MOTION_SERVICE,
+                    xyz,
+                });
+            }
+            continue;
+        }
         if kind != 5 && kind != 7 {
             continue;
         }
@@ -97,7 +158,9 @@ pub fn parse_rtbuddy_motion_records(packet: &[u8]) -> Vec<MotionRecord> {
         let mut payload: Option<&[u8]> = None;
         for (f, v) in rec {
             match (f, v) {
-                (1, ProtoVal::Varint(n)) if (14..=16).contains(&n) => service = Some(n as u8),
+                (1, ProtoVal::Varint(n)) => {
+                    service = u8::try_from(n).ok().filter(|&id| motion_rate_hz(id).is_some());
+                }
                 (2, ProtoVal::Bytes(b)) => meta = Some(b),
                 (3, ProtoVal::Bytes(b)) => payload = Some(b),
                 _ => {}
@@ -113,18 +176,9 @@ pub fn parse_rtbuddy_motion_records(packet: &[u8]) -> Vec<MotionRecord> {
             out.push(MotionRecord::CatalogService(svc));
         }
         if kind == 7
-            && let Some(p) = payload
-            && p.len() == 58
-            && p[0] == 1
-            && p[20..32].iter().any(|&b| b != 0)
+            && let Some(xyz) = payload.and_then(attitude)
         {
-            let x = i16::from_le_bytes([p[20], p[21]]);
-            let y = i16::from_le_bytes([p[22], p[23]]);
-            let z = i16::from_le_bytes([p[24], p[25]]);
-            out.push(MotionRecord::Sample {
-                service: svc,
-                xyz: [x, y, z],
-            });
+            out.push(MotionRecord::Sample { service: svc, xyz });
         }
     }
     out
@@ -304,13 +358,7 @@ impl HeadTracker {
 
     /// Feeds one Q15 XYZ sample. Returns `Some([yaw, pitch, roll])` in degrees once calibrated.
     pub fn update(&mut self, xyz: [i16; 3]) -> Option<[f64; 3]> {
-        let vx = xyz[0] as f64 / 32768.0;
-        let vy = xyz[1] as f64 / 32768.0;
-        let vz = xyz[2] as f64 / 32768.0;
-        let norm = vx * vx + vy * vy + vz * vz;
-        if !(0.01 < norm && norm < 1.01) {
-            return None;
-        }
+        let ([vx, vy, vz], norm) = q15_vector(xyz)?;
         let orientation = Quat {
             x: vx,
             y: vy,
@@ -362,8 +410,8 @@ impl HeadTracker {
         }
 
         self.spike_streak = 0;
-        for i in 0..3 {
-            self.angles[i] = wrap_deg(self.angles[i] + 0.45 * diff[i]);
+        for (angle, delta) in self.angles.iter_mut().zip(diff) {
+            *angle = wrap_deg(*angle + 0.45 * delta);
         }
         Some(self.angles)
     }
@@ -409,6 +457,113 @@ mod tests {
         let mut out = encode_varint(field << 3);
         out.extend_from_slice(&encode_varint(val));
         out
+    }
+
+    #[test]
+    fn motion_rates_do_not_authorize_unknown_or_unverified_services() {
+        assert_eq!(motion_rate_hz(6), Some(50));
+        assert!(!motion_service_allowed(6, false));
+        assert!(motion_service_allowed(6, true));
+        for id in 14..=16 {
+            assert_eq!(motion_rate_hz(id), Some(100));
+            assert!(motion_service_allowed(id, false));
+        }
+        for id in [0, 7, 13, 17, 255] {
+            assert_eq!(motion_rate_hz(id), None);
+            assert!(!motion_service_allowed(id, true));
+        }
+    }
+
+    #[test]
+    fn discovery_skips_unapproved_max2_service_in_a_mixed_catalog() {
+        let mut body = Vec::new();
+        for id in [6, 15] {
+            let mut catalog = pb_field_varint(1, id);
+            catalog.extend(pb_field_bytes(2, DEVMOTION6_MARKER));
+            body.extend(pb_field_bytes(5, &catalog));
+        }
+        let mut packet = AAP_RTBUDDY_PREFIX.to_vec();
+        packet.extend((body.len() as u16).to_le_bytes());
+        packet.extend(body);
+        let select = |approved| {
+            parse_rtbuddy_motion_records(&packet)
+                .into_iter()
+                .find_map(|rec| rec.catalog_service(approved))
+        };
+        assert_eq!(select(false), Some(15));
+        assert_eq!(select(true), Some(6));
+    }
+
+    #[test]
+    fn parses_max2_catalog_and_both_motion_formats() {
+        let mut catalog = pb_field_varint(1, 6);
+        catalog.extend(pb_field_bytes(2, DEVMOTION6_MARKER));
+        let mut report = [0u8; 58];
+        report[0] = 1;
+        report[20..26].copy_from_slice(&[0, 4, 0, 0xf8, 0, 0x20]);
+        let mut regular = pb_field_varint(1, 6);
+        regular.extend(pb_field_bytes(3, &report));
+        let mut body = pb_field_bytes(5, &catalog);
+        body.extend(pb_field_bytes(7, &regular));
+        let compact = [&[6, 0][..], &report].concat();
+        body.extend(pb_field_bytes(3, &compact));
+        body.extend(pb_field_bytes(3, &compact));
+        let mut packet = AAP_RTBUDDY_PREFIX.to_vec();
+        packet.extend((body.len() as u16).to_le_bytes());
+        packet.extend(body);
+        let xyz = [1024, -2048, 8192];
+        assert_eq!(
+            parse_rtbuddy_motion_records(&packet),
+            [
+                MotionRecord::CatalogService(6),
+                MotionRecord::Sample { service: 6, xyz },
+                MotionRecord::CompactSample { service: 6, xyz },
+                MotionRecord::CompactSample { service: 6, xyz },
+            ]
+        );
+        for len in 0..packet.len() {
+            assert!(parse_rtbuddy_motion_records(&packet[..len]).is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_q15_vectors_cannot_keep_motion_alive() {
+        for xyz in [[42i16, 0, 0], [0, 0, 0], [32767, 32767, 0]] {
+            let mut report = [0u8; 58];
+            report[0] = 1;
+            report[20..26].copy_from_slice(xyz.map(i16::to_le_bytes).as_flattened());
+            report[26] = 1;
+            let mut regular = pb_field_varint(1, 6);
+            regular.extend(pb_field_bytes(3, &report));
+            let mut body = pb_field_bytes(7, &regular);
+            body.extend(pb_field_bytes(3, &[&[6, 0][..], &report].concat()));
+            let mut packet = AAP_RTBUDDY_PREFIX.to_vec();
+            packet.extend((body.len() as u16).to_le_bytes());
+            packet.extend(body);
+            assert!(parse_rtbuddy_motion_records(&packet).is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_and_malformed_compact_reports() {
+        for (id, format, len, data) in [
+            (7u16, 1, 60, 42),
+            (0x106, 1, 60, 42),
+            (6, 2, 60, 42),
+            (6, 1, 59, 42),
+            (6, 1, 61, 42),
+            (6, 1, 60, 0),
+        ] {
+            let mut report = vec![0; len];
+            report[..2].copy_from_slice(&id.to_le_bytes());
+            report[2] = format;
+            report[23] = data;
+            let body = pb_field_bytes(3, &report);
+            let mut packet = AAP_RTBUDDY_PREFIX.to_vec();
+            packet.extend((body.len() as u16).to_le_bytes());
+            packet.extend(body);
+            assert!(parse_rtbuddy_motion_records(&packet).is_empty());
+        }
     }
 
     #[test]

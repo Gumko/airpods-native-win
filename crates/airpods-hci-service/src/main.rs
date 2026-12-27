@@ -286,7 +286,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
     let pcap = Arc::new(Mutex::new(pcap_writer));
     let mitm = Arc::new(Mutex::new(L2capMitm::new(airpods.bt_address)));
     let aap_waker = Arc::new(AapTxWaker::default());
-    let (ipc_raw, ipc_cmds) = IpcServer::start();
+    let (ipc_raw, ipc_cmds) = IpcServer::start(airpods.product_id);
     let ipc = Arc::new(ipc_raw);
 
     let running = Arc::new(AtomicBool::new(true));
@@ -311,6 +311,12 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
     let _ = thread::spawn(move || {
         while run_cmd.load(Ordering::Relaxed) {
             match ipc_cmds.recv_timeout(Duration::from_millis(100)) {
+                Ok(IpcInboundCmd::PollMotion(request)) => {
+                    if let Ok(mut m) = mitm_cmd.lock() {
+                        m.queue_motion_poll(request);
+                    }
+                    waker_cmd.notify();
+                }
                 Ok(IpcInboundCmd::SendAap(bytes)) => {
                     let mut queued = false;
                     if let Ok(mut m) = mitm_cmd.lock() {

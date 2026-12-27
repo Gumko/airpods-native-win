@@ -31,6 +31,9 @@ pub enum ServiceToClient {
     AapFrame {
         /// Uppercase hex-encoded AAP L2CAP payload (`04 00 04 00 ...`).
         hex: String,
+        /// Only set on private discovery frames after the proxy verified Max 2 service 6.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        max2_motion: bool,
     },
     BleProximity {
         /// RSSI in dBm reported directly by the Bluetooth HCI controller.
@@ -99,6 +102,14 @@ mod tests {
         let line = r#"{"type":"status","aap_connected":false,"adapter_taken":true,"safe_mode":false,"acl_handle":null,"packets_rx":0,"packets_tx":0,"last_error":null}"#;
         assert!(matches!(serde_json::from_str::<ServiceToClient>(line),
             Ok(ServiceToClient::Status { ble_proximity: false, .. })));
+    }
+
+    #[test]
+    fn old_aap_frames_do_not_authorize_max2_motion() {
+        let line = r#"{"type":"aap_frame","hex":"040004001700"}"#;
+        let frame: ServiceToClient = serde_json::from_str(line).unwrap();
+        assert!(matches!(frame, ServiceToClient::AapFrame { max2_motion: false, .. }));
+        assert_eq!(serde_json::to_string(&frame).unwrap(), line);
     }
 
     #[test]
