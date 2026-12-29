@@ -2,6 +2,7 @@ use airpods_protocol::studio::{
     MAX2_MOTION_SERVICE, MotionRecord, motion_rate_hz, motion_service_allowed,
     parse_rtbuddy_motion_records,
 };
+use airpods_protocol::ipc::SwitchOutcome;
 use airpods_protocol::{
     AAP_IPC_PIPE_NAME, AirPodsModel, ClientToService, ServiceToClient, decode_hex, encode_hex_compact,
 };
@@ -38,6 +39,11 @@ const PIPE_IO_TIMEOUT_MS: u32 = 1500;
 /// Inbound command delivered from `airpods.exe` to the HCI/L2CAP service loop.
 #[derive(Debug, Clone)]
 pub enum IpcInboundCmd {
+    SelectDevice {
+        container: [u8; 16],
+        deadline: Instant,
+        reply: mpsc::SyncSender<SwitchOutcome>,
+    },
     SendAap(Vec<u8>),
     PollMotion(Weak<()>),
     SetSafeMode(bool),
@@ -109,6 +115,8 @@ fn motion_command(id: u8, enabled: bool) -> Vec<u8> {
 // Registration and publication share the session lock, so a replay cannot
 // overwrite a newer control notification. Never replay wear or case events.
 struct Session {
+    epoch: u64,
+    switching: bool,
     model: Option<AirPodsModel>,
     max2_catalogued: bool,
     next_poll: Option<Instant>,
@@ -272,6 +280,7 @@ impl Session {
         let status = ServiceToClient::Status {
             container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
             product_id: None,
+            can_switch: false,
             ble_proximity: true,
             le_scan_enabled: None,
             last_disconnect_reason: None,
@@ -285,6 +294,8 @@ impl Session {
         };
 
         Self {
+            epoch: 0,
+            switching: false,
             model: None,
             max2_catalogued: false,
             next_poll: None,
@@ -293,6 +304,35 @@ impl Session {
             status,
             settings: Default::default(),
         }
+    }
+
+    fn reserve_switch(
+        &mut self,
+        allowed: bool,
+        previous: Option<[u8; 16]>,
+        target: [u8; 16],
+    ) -> Result<(), SwitchOutcome> {
+        if !allowed {
+            return Err(SwitchOutcome::Unsupported);
+        }
+        if self.switching || self.has_studio_owner() {
+            return Err(SwitchOutcome::Busy);
+        }
+        if !matches!(&self.status, ServiceToClient::Status {
+            adapter_taken: true, container, .. } if *container == previous)
+            || previous == Some(target) || target == [0; 16]
+        {
+            return Err(SwitchOutcome::Unavailable);
+        }
+        self.switching = true;
+        Ok(())
+    }
+
+    fn retarget(&mut self, product_id: Option<u16>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.model = product_id.map(AirPodsModel::from_product_id);
+        self.clear_session();
+        self.switching = false;
     }
 
     fn active_handle(status: &ServiceToClient) -> Option<u16> {
@@ -414,6 +454,9 @@ impl IpcServer {
 
     pub fn broadcast_aap_frame(&self, raw: &[u8]) {
         if let Ok(mut session) = self.last_status.lock() {
+            if session.switching {
+                return;
+            }
             if private_frame(raw) {
                 session.forward_private(raw);
                 return;
@@ -442,11 +485,40 @@ impl IpcServer {
         self.broadcast(ServiceToClient::Diagnostic { message });
     }
 
+    // Lock order is always link -> session -> clients. A switch retires all
+    // old pipes so that delayed commands and media cannot cross devices.
+    pub fn commit_switch(
+        &self,
+        link: &crate::l2cap_mitm::L2capMitm,
+        container: [u8; 16],
+        product_id: Option<u16>,
+    ) {
+        let mut session = self.last_status.lock().unwrap();
+        *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap() = Some(container);
+        session.retarget(product_id);
+        self.clients.lock().unwrap().clear();
+        self.publish_status(&mut session, link, None);
+    }
+
+    pub fn cancel_switch(&self) {
+        if let Ok(mut s) = self.last_status.lock() {
+            s.switching = false;
+        }
+    }
+
     pub fn broadcast_status(&self, link: &crate::l2cap_mitm::L2capMitm, last_error: Option<String>) {
-        let Ok(mut session) = self.last_status.lock() else { return };
+        if let Ok(mut session) = self.last_status.lock() {
+            self.publish_status(&mut session, link, last_error);
+        }
+    }
+
+    fn publish_status(
+        &self, session: &mut Session, link: &crate::l2cap_mitm::L2capMitm, last_error: Option<String>,
+    ) {
         let status = ServiceToClient::Status {
             container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
             product_id: session.model.map(AirPodsModel::product_id),
+            can_switch: true,
             ble_proximity: true,
             le_scan_enabled: link.le_scan_enabled(),
             last_disconnect_reason: link.last_disconnect_reason(),
@@ -692,11 +764,13 @@ fn accept_loop(
         // Use the same decision for this pipe's capability announcement and commands.
         let studio_allowed = client_in_session(pipe, unsafe { WTSGetActiveConsoleSessionId() });
         let (tx, rx) = mpsc::channel::<ServiceToClient>();
+        let mut epoch = 0;
         if let Ok(st) = last_status.lock()
             && let Ok(mut list) = clients.lock()
         {
             st.replay(&tx);
             list.push(tx);
+            epoch = st.epoch;
         }
 
         let cmd_tx_c = cmd_tx.clone();
@@ -712,11 +786,16 @@ fn accept_loop(
                     cmd_tx_c,
                     run_c,
                     session,
-                    studio_allowed,
+                    PipeAccess { studio_allowed, epoch },
                     PIPE_IO_TIMEOUT_MS,
                 );
             });
     }
+}
+
+struct PipeAccess {
+    studio_allowed: bool,
+    epoch: u64,
 }
 
 fn serve_pipe_client(
@@ -725,7 +804,7 @@ fn serve_pipe_client(
     cmd_tx: Sender<IpcInboundCmd>,
     running: Arc<AtomicBool>,
     session: Arc<Mutex<Session>>,
-    studio_allowed: bool,
+    access: PipeAccess,
     io_timeout_ms: u32,
 ) {
     let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
@@ -735,12 +814,16 @@ fn serve_pipe_client(
         }
         return;
     };
+    let PipeAccess { studio_allowed, epoch } = access;
     let (frames, media) = mpsc::sync_channel(24);
     let client = pipe.0 as usize;
     let mut read_buf = Vec::<u8>::with_capacity(2048);
     let mut chunk = [0u8; 1024];
 
     'serve: while running.load(Ordering::Relaxed) {
+        if !session.lock().is_ok_and(|s| s.epoch == epoch) {
+            break;
+        }
         // 1. Flush outbound service events to UI client with bounded timeout so a hung
         // client cannot pin `session.studio` and keep the AirPods mic open indefinitely.
         let mut broken = false;
@@ -787,7 +870,46 @@ fn serve_pipe_client(
                 };
                 if let Ok(cmd) = serde_json::from_str::<ClientToService>(line.trim()) {
                     let Ok(mut state) = session.lock() else { break 'serve };
+                    if state.epoch != epoch {
+                        break 'serve;
+                    }
+                    if state.switching && !matches!(cmd, ClientToService::SelectDevice { .. }) {
+                        continue;
+                    }
                     match cmd {
+                        ClientToService::SelectDevice { previous, container } => {
+                            let allowed = studio_allowed
+                                && client_in_session(pipe, unsafe { WTSGetActiveConsoleSessionId() });
+                            let outcome = match state.reserve_switch(allowed, previous, container) {
+                                Err(reason) => { drop(state); reason }
+                                Ok(()) => {
+                                    let (reply, result) = mpsc::sync_channel(1);
+                                    let deadline = Instant::now() + Duration::from_secs(4);
+                                    if cmd_tx.send(IpcInboundCmd::SelectDevice { container, deadline, reply }).is_err() {
+                                        state.switching = false;
+                                        break 'serve;
+                                    }
+                                    drop(state);
+                                    result.recv_timeout(Duration::from_secs(5)).unwrap_or(SwitchOutcome::TimedOut)
+                                }
+                            };
+                            let reply = ServiceToClient::DeviceSelected { container, outcome };
+                            if let Ok(mut line) = serde_json::to_vec(&reply) {
+                                line.push(b'\n');
+                                if write_pipe_timeout(pipe, &line, io_event, io_timeout_ms) {
+                                    // DisconnectNamedPipe discards unread bytes. Give this
+                                    // single-use client time to read and close without an
+                                    // unbounded FlushFileBuffers on a hung process.
+                                    let end = Instant::now() + Duration::from_millis(750);
+                                    while Instant::now() < end && running.load(Ordering::Relaxed)
+                                        && unsafe { PeekNamedPipe(pipe, None, 0, None, None, None) }.is_ok()
+                                    {
+                                        thread::sleep(Duration::from_millis(10));
+                                    }
+                                }
+                            }
+                            break 'serve; // Selection uses a single-use pipe.
+                        }
                         ClientToService::Studio { mic, motion } => {
                             if studio_allowed || (!mic && motion == 0) {
                                 state.stream(client, &frames, &cmd_tx, mic, motion);
@@ -833,7 +955,7 @@ fn serve_pipe_client(
         }
     }
 
-    if let Ok(mut state) = session.lock() {
+    if let Ok(mut state) = session.lock() && state.epoch == epoch {
         state.release_client(client, &frames, &cmd_tx);
     }
     unsafe {
@@ -1086,6 +1208,36 @@ mod session_tests {
         assert_eq!(packets[3][10], 3);
     }
     #[test]
+    fn switching_requires_an_idle_console_session_and_retires_old_model_state() {
+        let mut s = Session::new();
+        let from = Some([1; 16]);
+        let to = [2; 16];
+        if let ServiceToClient::Status { container, adapter_taken, aap_connected, acl_handle, .. } = &mut s.status {
+            *container = from;
+            *adapter_taken = true;
+            *aap_connected = true;
+            *acl_handle = Some(1);
+        }
+        assert_eq!(s.reserve_switch(false, from, to), Err(SwitchOutcome::Unsupported));
+        assert_eq!(s.reserve_switch(true, None, to), Err(SwitchOutcome::Unavailable));
+        assert_eq!(s.reserve_switch(true, from, [0;16]), Err(SwitchOutcome::Unavailable));
+        s.model = Some(AirPodsModel::AirPodsMax2);
+        s.max2_catalogued = true;
+        let (tx, _) = mpsc::channel();
+        let (frames, _) = mpsc::sync_channel(1);
+        s.stream(1, &frames, &tx, true, 0);
+        assert_eq!(s.reserve_switch(true, from, to), Err(SwitchOutcome::Busy));
+        s.stream(1, &frames, &tx, false, 0);
+        s.settings.insert(1, s.status.clone());
+        s.reserve_switch(true, from, to).unwrap();
+        assert_eq!(s.reserve_switch(true, from, to), Err(SwitchOutcome::Busy));
+        s.retarget(Some(0x2027));
+        assert_eq!(s.epoch, 1);
+        assert!(s.settings.is_empty() && !s.max2_catalogued && !s.switching);
+        assert_eq!(s.model, Some(AirPodsModel::AirPodsPro3));
+    }
+
+    #[test]
     fn replay_latest_settings_only_for_current_channel() {
         let mut session = Session::new();
         let mut status = session.status.clone();
@@ -1189,7 +1341,7 @@ mod session_tests {
             assert!(!client_in_session(p, u32::MAX));
             assert!(!client_in_session(p, test_session ^ 1));
             let allowed = client_in_session(p, test_session);
-            serve_pipe_client(p, srv_rx, cmd_tx, run_srv, sess_srv, allowed, 200);
+            serve_pipe_client(p, srv_rx, cmd_tx, run_srv, sess_srv, PipeAccess { studio_allowed: allowed, epoch: 0 }, 200);
         });
 
         // Connect client, claim Studio {mic:true, motion:15}, then intentionally NEVER read.

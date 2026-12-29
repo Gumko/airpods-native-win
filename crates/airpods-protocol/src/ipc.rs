@@ -3,6 +3,17 @@ use serde::{Deserialize, Serialize};
 /// Windows Named Pipe exposed by `airpods-hci-service` for Tier 1 AAP communication.
 pub const AAP_IPC_PIPE_NAME: &str = r"\\.\pipe\airpods-aap-v1";
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchOutcome {
+    Selected,
+    Busy,
+    Unavailable,
+    Unsupported,
+    RestoreFailed,
+    TimedOut,
+}
+
 /// JSON-line message sent from `airpods-hci-service` -> `airpods-app`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -13,6 +24,8 @@ pub enum ServiceToClient {
         /// Model verified against the current Classic address by the proxy.
         #[serde(default)]
         product_id: Option<u16>,
+        #[serde(default)]
+        can_switch: bool,
         /// Older proxies forward AAP only. Do not start active discovery for them.
         #[serde(default)]
         ble_proximity: bool,
@@ -30,6 +43,10 @@ pub enum ServiceToClient {
         packets_rx: u64,
         packets_tx: u64,
         last_error: Option<String>,
+    },
+    DeviceSelected {
+        container: [u8; 16],
+        outcome: SwitchOutcome,
     },
     AapFrame {
         /// Uppercase hex-encoded AAP L2CAP payload (`04 00 04 00 ...`).
@@ -57,6 +74,12 @@ pub enum ServiceToClient {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientToService {
+    /// The service resolves the Windows container independently. Clients cannot
+    /// choose an arbitrary Bluetooth address, connection handle or product ID.
+    SelectDevice {
+        previous: Option<[u8; 16]>,
+        container: [u8; 16],
+    },
     /// Exclusive, pipe-scoped stream. Motion 255 requests the directory, 0 stops.
     Studio { mic: bool, motion: u8 },
     SendAap {
@@ -105,10 +128,21 @@ mod tests {
         let line = r#"{"type":"status","aap_connected":false,"adapter_taken":true,"safe_mode":false,"acl_handle":null,"packets_rx":0,"packets_tx":0,"last_error":null}"#;
         assert!(matches!(serde_json::from_str::<ServiceToClient>(line),
             Ok(ServiceToClient::Status {
+                can_switch: false,
                 product_id: None,
                 ble_proximity: false,
                 ..
             })));
+    }
+
+    #[test]
+    fn switch_is_scoped_to_two_containers() {
+        let cmd = ClientToService::SelectDevice { previous: Some([1; 16]), container: [2; 16] };
+        let wire = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(serde_json::from_str::<ClientToService>(&wire).unwrap(), cmd);
+        assert!(serde_json::from_str::<ClientToService>(r#"{"type":"select_device","container":[1]}"#).is_err());
+        let reply = ServiceToClient::DeviceSelected { container: [2; 16], outcome: SwitchOutcome::Selected };
+        assert_eq!(serde_json::from_slice::<ServiceToClient>(&serde_json::to_vec(&reply).unwrap()).unwrap(), reply);
     }
 
     #[test]

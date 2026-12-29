@@ -50,6 +50,12 @@ pub trait DeviceTransport: Send {
     fn send_aap_command(&self, cmd: AapCommand) -> Result<(), String>;
     fn set_safe_mode(&self, enabled: bool) -> Result<(), String>;
     fn is_aap_service_online(&self) -> bool;
+    fn can_switch_device(&self) -> bool { false }
+    /// Pin the selected device for local discovery. An online proxy must
+    /// acknowledge its own selection before this can succeed.
+    fn adopt_device(&self, _pair: &pnp::PairedAirPodsInfo, _via_proxy: bool) -> bool {
+        false
+    }
     fn set_classic_audio_connected(&self, connect: bool) -> Result<(), String>;
     fn stop(&mut self);
 }

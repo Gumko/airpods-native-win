@@ -367,6 +367,9 @@ pub struct TelemetryFusion {
     cfg: FusionConfig,
     target_address: u64,
     target_pid: Option<u16>,
+    // Anonymous Continuity packets contain a PID, but no Classic device identity.
+    // None marks a model seen on multiple containers during this app session.
+    ble_containers: std::collections::BTreeMap<u16, Option<[u8; 16]>>,
     aap_device_name: Option<String>,
     snapshot: AirPodsSnapshot,
     pnp_connected: bool,
@@ -405,6 +408,7 @@ impl TelemetryFusion {
             cfg,
             target_address: 0,
             target_pid: None,
+            ble_containers: Default::default(),
             aap_device_name: None,
             snapshot: AirPodsSnapshot::default(),
             pnp_connected: false,
@@ -584,6 +588,38 @@ impl TelemetryFusion {
         seen_recently
     }
 
+    /// Remember ambiguity across handoffs and transient PnP omissions.
+    pub fn note_paired_model(&mut self, pid: u16, container: [u8; 16]) {
+        if AirPodsModel::from_product_id(pid).is_known() && container != [0; 16] {
+            let first = self.ble_containers.entry(pid).or_insert(Some(container));
+            if *first != Some(container) {
+                *first = None;
+            }
+        }
+    }
+
+    fn fresh_device(&mut self) -> Self {
+        let mut fresh = Self::new(self.cfg.clone());
+        fresh.ble_containers = std::mem::take(&mut self.ble_containers);
+        fresh
+    }
+
+    /// Apply the service identity before accepting any settings from its
+    /// new channel, even if a periodic PnP enumeration is still in flight.
+    pub fn select_container(&mut self, container: [u8; 16], product_id: Option<u16>) {
+        if let Some(pid) = product_id {
+            self.note_paired_model(pid, container);
+        }
+        if self.snapshot.container != Some(container) {
+            *self = self.fresh_device();
+            self.snapshot.container = Some(container);
+            if let Some(pid) = product_id {
+                self.target_pid = Some(pid);
+                self.snapshot.model = AirPodsModel::from_product_id(pid);
+            }
+        }
+    }
+
     pub fn select_device(&mut self, address: u64, container: Option<[u8; 16]>) {
         if (address != 0 && self.target_address != 0 && address != self.target_address)
             || self
@@ -592,7 +628,7 @@ impl TelemetryFusion {
                 .zip(container)
                 .is_some_and(|(a, b)| a != b)
         {
-            *self = Self::new(self.cfg.clone());
+            *self = self.fresh_device();
         }
         if address != 0 {
             self.target_address = address;
@@ -603,7 +639,7 @@ impl TelemetryFusion {
     // A provisional BLE model may be corrected after IPC has already connected.
     // Keep the link for this device, but discard measurements from the old model.
     fn reset_model_telemetry(&mut self) {
-        let mut fresh = Self::new(self.cfg.clone());
+        let mut fresh = self.fresh_device();
         fresh.select_device(self.target_address, self.snapshot.container);
         fresh.ipc_online = self.ipc_online;
         fresh.hci_acl_connected = self.hci_acl_connected;
@@ -650,6 +686,9 @@ impl TelemetryFusion {
                 self.snapshot.last_exact_case = None;
                 self.snapshot.last_case_signal_at = None;
             }
+            if let Some(container) = self.snapshot.container {
+                self.note_paired_model(p, container);
+            }
             self.target_pid = Some(p);
             self.snapshot.model = AirPodsModel::from_product_id(p);
         }
@@ -674,7 +713,9 @@ impl TelemetryFusion {
         rssi_dbm: i16,
         now: Instant,
     ) -> Option<Vec<AirPodsEvent>> {
-        if rssi_dbm < self.cfg.min_rssi_dbm {
+        if rssi_dbm < self.cfg.min_rssi_dbm
+            || self.ble_containers.get(&pkt.model.product_id()) == Some(&None)
+        {
             return None;
         }
 
@@ -2328,6 +2369,57 @@ mod tests {
             .unwrap();
         assert!(evs.contains(&AirPodsEvent::CaseLidOpened { counter: 2 }));
         assert!(f.snapshot(t0 + Duration::from_millis(4000)).lid_open);
+    }
+
+    #[test]
+    fn explicit_switch_discards_the_old_pair_before_pnp_catches_up() {
+        let now = Instant::now();
+        let mut f = TelemetryFusion::new(FusionConfig::default());
+        f.select_device(1, Some([1; 16]));
+        f.update_pnp(Some("Previous".into()), Some(0x2027), true, true);
+        f.set_ipc_status(true, true, true, false, None, now);
+        f.snapshot.left.level = BatteryLevel::Percent(31);
+        f.snapshot.listening_mode = ListeningMode::NoiseCancellation;
+        f.select_container([2; 16], Some(0x202d));
+        let s = f.snapshot(now);
+        assert_eq!(s.container, Some([2; 16]));
+        assert_eq!(s.model, AirPodsModel::AirPodsMax2);
+        assert_eq!(s.left.level, BatteryLevel::Unknown);
+        assert_eq!(s.listening_mode, ListeningMode::Unknown);
+        assert!(!s.aap_connected);
+        assert_ne!(s.device_name, "Previous");
+        f.set_ipc_status(true, true, true, false, None, now);
+        f.select_container([2; 16], Some(0x202d));
+        f.select_device(2, Some([2; 16]));
+        assert!(f.snapshot(now).aap_connected);
+    }
+
+    #[test]
+    fn same_model_handoffs_reject_anonymous_packets_but_accept_live_aap() {
+        let mut f = TelemetryFusion::new(FusionConfig::default());
+        let now = Instant::now();
+        let adv = parse_proximity_pairing(&[1, 0x27, 0x20, 0x73, 0x99, 0x32, 1, 0]).unwrap();
+        f.select_device(1, Some([1; 16]));
+        f.update_pnp(None, Some(0x2027), true, true);
+        assert!(f.ingest_ble(&adv, -50, now).is_some());
+        for id in [2, 1] {
+            f.select_container([id; 16], Some(0x2027));
+            f.select_device(u64::from(id), Some([id; 16]));
+            f.update_pnp(None, Some(0x2027), true, true);
+            for online in [false, true] {
+                f.set_ipc_status(online, online, online, false, None, now);
+                assert!(f.ingest_ble(&adv, -40, now).is_none());
+                let s = f.snapshot(now);
+                assert!(!s.lid_open && s.case_level == BatteryLevel::Unknown);
+                assert_eq!(s.left.level, BatteryLevel::Unknown);
+            }
+            let battery = decode_aap_packet(&[4, 0, 4, 0, 4, 0, 1, 4, 1, 67, 2, 1]).unwrap();
+            f.ingest_aap_event(&battery, now);
+            assert_eq!(f.snapshot(now).left.level, BatteryLevel::Percent(67));
+        }
+        f.select_container([3; 16], Some(0x2024));
+        let unique = parse_proximity_pairing(&[1, 0x24, 0x20, 0x73, 0x99, 0x32, 1, 0]).unwrap();
+        assert!(f.ingest_ble(&unique, -50, now).is_some());
     }
 
     #[test]

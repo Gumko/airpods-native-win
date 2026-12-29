@@ -211,11 +211,61 @@ fn select_best_airpods(
         .max_by_key(candidate_rank)
 }
 
-// The service owns one Bluetooth link for the lifetime of the proxy.
+// The active selection scopes normal polling. The picker and the service's
+// independent validation must enumerate beyond this container.
 pub static SERVICE_CONTAINER: std::sync::Mutex<Option<[u8; 16]>> = std::sync::Mutex::new(None);
 
-/// Discovers paired Apple AirPods via Windows PnP (`VID 0x004C`) and Classic Bluetooth device table.
-pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
+#[derive(Default)]
+struct Inventory {
+    containers: BTreeMap<u64, [u8; 16]>,
+    pnp_entries: Vec<ApplePnpEntry>,
+    bt_devices: Vec<ClassicBtDevice>,
+}
+
+impl Inventory {
+    // Collect before pinning to one container. Duplicate nodes for one pair
+    // must not look like a second set of earbuds.
+    fn paired_models(&self) -> Vec<(u16, [u8; 16])> {
+        self.pnp_entries.iter().filter_map(|node| {
+            let id = self.containers.get(&node.bt_address?)?;
+            Some((node.product_id?, *id))
+        }).collect()
+    }
+
+    fn selectable(&self) -> Vec<PairedAirPodsInfo> {
+        let mut pairs = BTreeMap::new();
+        for dev in &self.bt_devices {
+            let address = dev.bt_address;
+            let Some(&id) = self.containers.get(&address) else { continue };
+            if address == 0 || id == [0; 16]
+                || self.containers.values().filter(|&&other| other == id).count() != 1
+            {
+                continue;
+            }
+            let nodes: Vec<_> = self.pnp_entries.iter()
+                .filter(|e| e.bt_address == Some(address)).cloned().collect();
+            let Some(mut pair) = select_best_airpods(&nodes, std::slice::from_ref(dev)) else {
+                continue;
+            };
+            if !is_known_airpods_pid(pair.link_product_id()) {
+                continue;
+            }
+            pair.container = Some(id);
+            pairs.entry(id).or_insert(pair);
+        }
+        let mut pairs: Vec<_> = pairs.into_values().collect();
+        pairs.sort_by_cached_key(|pair| pair.name.to_lowercase());
+        pairs
+    }
+}
+
+/// List paired, address-verified AirPods including offline and renamed pairs.
+/// A name or anonymous model hint alone cannot authorize a switch.
+pub fn paired_airpods() -> Vec<PairedAirPodsInfo> {
+    scan_devices(true).selectable()
+}
+
+fn scan_devices(paired_only: bool) -> Inventory {
     let mut containers = BTreeMap::new();
     let mut pnp_entries = Vec::new();
 
@@ -261,7 +311,10 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
                         && kind == DEVPROP_TYPE_GUID
                         && bytes != [0; 16]
                     {
-                        containers.insert(addr, bytes);
+                        // Conflicting container IDs cannot safely identify an audio endpoint.
+                        containers.entry(addr).and_modify(|id| {
+                            if *id != bytes { *id = [0; 16]; }
+                        }).or_insert(bytes);
                     }
                     pnp_entries.push(entry);
                 }
@@ -289,11 +342,13 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
         };
         if let Ok(find_handle) = BluetoothFindFirstDevice(&params, &mut info) {
             loop {
-                bt_devices.push(ClassicBtDevice {
-                    name: wide_z_to_string(&info.szName),
-                    bt_address: info.Address.Anonymous.ullLong,
-                    connected: info.fConnected.as_bool(),
-                });
+                if !paired_only || info.fAuthenticated.as_bool() || info.fRemembered.as_bool() {
+                    bt_devices.push(ClassicBtDevice {
+                        name: wide_z_to_string(&info.szName),
+                        bt_address: info.Address.Anonymous.ullLong,
+                        connected: info.fConnected.as_bool(),
+                    });
+                }
 
                 info = BLUETOOTH_DEVICE_INFO {
                     dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
@@ -307,6 +362,23 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
         }
     }
 
+    containers.retain(|_, id| *id != [0; 16]);
+    Inventory { containers, pnp_entries, bt_devices }
+}
+
+/// Discovers the current pair. A missing pinned device must never select another.
+pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
+    current_pair(scan_devices(false))
+}
+
+pub(crate) fn discover_for_telemetry() -> (Option<PairedAirPodsInfo>, Vec<(u16, [u8; 16])>) {
+    let inventory = scan_devices(false);
+    let models = inventory.paired_models();
+    (current_pair(inventory), models)
+}
+
+fn current_pair(inventory: Inventory) -> Option<PairedAirPodsInfo> {
+    let Inventory { containers, mut pnp_entries, mut bt_devices } = inventory;
     if let Some(target) = *SERVICE_CONTAINER.lock().ok()? {
         pnp_entries.retain(|e| {
             e.bt_address
@@ -322,6 +394,62 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_blocks_ambiguous_ble_even_before_the_first_handoff() {
+        use airpods_protocol::{FusionConfig, TelemetryFusion, parse_proximity_pairing};
+        let mut inventory = Inventory::default();
+        let mut fusion = TelemetryFusion::new(FusionConfig::default());
+        let adv = parse_proximity_pairing(&[1, 0x27, 0x20, 0x73, 0x99, 0x32, 1, 0]).unwrap();
+        for addr in [1, 1, 2] {
+            inventory.containers.insert(addr, [addr as u8; 16]);
+            inventory.pnp_entries.push(ApplePnpEntry {
+                bt_address: Some(addr), product_id: Some(0x2027), is_aap: true,
+            });
+            for (pid, container) in inventory.paired_models() {
+                fusion.note_paired_model(pid, container);
+            }
+            let accepted = fusion.ingest_ble(&adv, -50, std::time::Instant::now()).is_some();
+            assert_eq!(accepted, addr == 1);
+        }
+    }
+
+    #[test]
+    fn picker_lists_distinct_paired_devices_and_rejects_ambiguous_identities() {
+        let mut inventory = Inventory::default();
+        for (addr, pid) in [(1, 0x2027), (2, 0x202d), (3, 0x0269), (4, 0x2027), (5, 0x2024)] {
+            inventory.bt_devices.push(ClassicBtDevice {
+                name: "Headphones".into(), bt_address: addr, connected: addr == 2,
+            });
+            inventory.containers.insert(addr, [addr as u8; 16]);
+            inventory.pnp_entries.push(ApplePnpEntry {
+                bt_address: Some(addr), product_id: Some(pid), is_aap: false,
+            });
+        }
+        inventory.bt_devices.push(inventory.bt_devices[0].clone());
+        inventory.containers.insert(5, [4; 16]);
+        let pairs = inventory.selectable();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].container, Some([1; 16]));
+        assert_eq!(pairs[1].link_product_id(), Some(0x202d));
+        assert!(!pairs[0].classic_connected && pairs[1].classic_connected);
+        inventory.pnp_entries.push(ApplePnpEntry {
+            bt_address: Some(1), product_id: Some(0x202d), is_aap: true,
+        });
+        inventory.containers.remove(&2);
+        assert!(inventory.selectable().is_empty());
+    }
+
+    #[test]
+    #[ignore = "Reads the local paired-device inventory without connecting"]
+    fn live_picker_inventory() {
+        let pairs = paired_airpods();
+        for pair in &pairs {
+            println!("Picker model {:?}, connected={}", pair.link_product_id().map(AirPodsModel::from_product_id), pair.classic_connected);
+            assert!(pair.container.is_some() && pair.bt_address != 0);
+        }
+        assert!(!pairs.is_empty());
+    }
 
     #[test]
     fn anonymous_hint_filters_neighbors_without_authorizing_studio() {

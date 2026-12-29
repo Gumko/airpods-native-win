@@ -4,6 +4,7 @@ use crate::config::{
 };
 use crate::low_battery::LowBatteryNotifier;
 use crate::studio_runner::StudioController;
+use crate::ui::device_picker::{self, Selected};
 use crate::ui::popup::{CaseOpenPopup, PopupReason};
 use crate::ui::rename_dialog::show_rename_dialog;
 use crate::ui::renderer::{
@@ -15,6 +16,7 @@ use crate::ui::tray::TrayController;
 use crate::ui::{
     HOTKEY_CYCLE_NOISE, HOTKEY_TOGGLE_CONNECT, HOTKEY_TOGGLE_FLYOUT, IDM_ABOUT, IDM_AUTOSTART,
     IDM_CONNECT_TOGGLE, IDM_EXIT, IDM_OPEN, IDM_SET_DEFAULT_AUDIO, IDM_SHOW_TRAY, IDM_STUDIO,
+    IDM_SWITCH_AIRPODS,
     IDM_STYLE_COMPACT, IDM_STYLE_DETAILED, IDM_STYLE_MINIMAL, IDM_TASKBAR_WIDGET, WM_AIRPODS_EVENT,
     WM_CONNECT_DONE, WM_STUDIO_UPDATED, WM_TELEMETRY_UPDATED, WM_TRAY_ICON, WM_WIDGET_CLICK,
     WM_WIDGET_MCLICK, WM_WIDGET_RCLICK, Win11Theme, compute_flyout_rect, monitor_dpi_for_anchor,
@@ -31,7 +33,9 @@ use airpods_protocol::{
     AirPodsEvent, AirPodsSnapshot, ClickSpeed, EarState, FusionConfig, HoldDuration, ListeningMode,
     MicMode,
 };
+use airpods_protocol::ipc::SwitchOutcome;
 use airpods_transport::ble_watcher::BleWatcherTransport;
+use airpods_transport::pnp::{PairedAirPodsInfo, SERVICE_CONTAINER, paired_airpods};
 use airpods_transport::mock::MockTransport;
 use airpods_transport::{AapCommand, DeviceTransport};
 use std::collections::VecDeque;
@@ -100,6 +104,8 @@ const WM_FOREGROUND_SYNC: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP 
 const RESUME_GRACE_WINDOW: Duration = Duration::from_secs(5 * 60);
 
 enum AudioResult {
+    Devices(Vec<PairedAirPodsInfo>),
+    Selection(Result<Selected, SwitchOutcome>),
     Request {
         auto: bool,
         result: Result<(), String>,
@@ -397,6 +403,9 @@ impl AppHost {
     }
 
     fn sync_taskbar_and_tray(&mut self) {
+        if self.ui.picker.selecting.is_some() {
+            return;
+        }
         self.sync_update_ring();
         if self.reconcile_pending_mode() {
             self.repaint();
@@ -553,6 +562,10 @@ impl AppHost {
     }
 
     fn sync_audio(&mut self) {
+        if self.ui.picker.selecting.is_some() {
+            self.advance_picker();
+            return;
+        }
         if self.demo_mode {
             return;
         }
@@ -721,6 +734,113 @@ impl AppHost {
         });
     }
 
+    fn open_picker(&mut self) {
+        if self.demo_mode || self.ui.picker.selecting.is_some() {
+            return;
+        }
+        self.ui.tab = FlyoutTab::Devices;
+        self.ui.hovered_index = None;
+        self.ui.status_toast = None;
+        self.ui.picker.page = 0;
+        self.ui.picker.loading = true;
+        self.advance_picker();
+        self.repaint();
+    }
+
+    fn choose_device(&mut self, id: [u8; 16]) {
+        if self.demo_mode || self.ui.picker.loading
+            || !self.ui.picker.devices.iter().any(|pair| pair.container == Some(id))
+        {
+            return;
+        }
+        self.ui.hovered_index = None;
+        if self.snapshot().container == Some(id)
+            && self.audio_status.airpods_is_default_render_all_roles
+        {
+            self.ui.tab = FlyoutTab::Home;
+            return;
+        }
+        if self.ui.connect_busy || !self.transport.can_switch_device() {
+            let s = crate::i18n::tr(self.config.language);
+            self.ui.status_toast = Some(if self.ui.connect_busy { s.picker_retry } else { s.picker_unsupported }.into());
+            return;
+        }
+        self.ui.picker.selecting = Some(id);
+        self.keepalive.set_device_ready(false);
+        self.chime.stop();
+        self.wear_mute.restore();
+        self.ducker.set_speaking(false);
+        self.forget_pause();
+        self.pending_unified_mode = None;
+        self.ui.pending_listening_mode = None;
+        self.ui.mode_timeout = None;
+        self.popup.dismiss_fast();
+        if self.studio.is_active() {
+            // Pipe close cancels polls. Wait for the
+            // old mic repair worker to finish before choosing a new endpoint.
+            self.studio.request_stop();
+        }
+        self.advance_picker();
+    }
+
+    fn advance_picker(&mut self) {
+        if self.ui.connect_busy {
+            return;
+        }
+        if self.ui.picker.loading {
+            if !self.start_audio_job(|| AudioResult::Devices(paired_airpods())) {
+                self.ui.picker.loading = false;
+            }
+            return;
+        }
+        let Some(id) = self.ui.picker.selecting else { return };
+        if self.studio.is_active() {
+            return;
+        }
+        if let Some(saved) = self.saved_hd_mic_capture.take() {
+            let _ = restore_default_capture(&saved);
+        }
+        self.hd_mic_route_active = false;
+        let previous = *SERVICE_CONTAINER.lock().unwrap();
+        let expect_service = self.transport.is_aap_service_online();
+        if !self.start_audio_job(move || AudioResult::Selection(
+            device_picker::select(id, previous, expect_service)
+        )) {
+            self.ui.picker.selecting = None;
+        }
+    }
+
+    fn finish_selection(&mut self, result: Result<Selected, SwitchOutcome>) {
+        self.ui.picker.selecting = None;
+        self.ui.hovered_index = None;
+        let s = crate::i18n::tr(self.config.language);
+        let message = match result {
+            Ok(selected) if self.transport.adopt_device(&selected.pair, selected.via_proxy) => {
+                self.preferred_listening_mode = None;
+                self.recovery = AudioRecovery::default();
+                self.audio_status = AudioStatusSnapshot::default();
+                self.last_both_in_case_at = None;
+                self.was_lid_closed = false;
+                self.case_popup_shown = false;
+                self.popup.reset_cooldown();
+                self.low_battery.reset();
+                self.ui.tab = FlyoutTab::Home;
+                if selected.routed { s.picker_done } else { s.picker_audio_failed }
+            }
+            Ok(_) | Err(SwitchOutcome::TimedOut) => s.picker_timeout,
+            Err(SwitchOutcome::Busy) => s.picker_in_use,
+            Err(SwitchOutcome::Unsupported) => s.picker_unsupported,
+            Err(SwitchOutcome::RestoreFailed) => s.picker_restore_failed,
+            Err(SwitchOutcome::Unavailable | SwitchOutcome::Selected) => s.picker_offline,
+        };
+        self.ui.status_toast = Some(message.into());
+        // Ignore events that belonged to the old selection. The new snapshot
+        // is already current and the normal polling cycle resumes below.
+        if let Ok(mut events) = self.event_queue.lock() {
+            events.clear();
+        }
+    }
+
     fn finish_audio_job(&mut self) {
         self.ui.connect_busy = false;
         let job = self
@@ -729,6 +849,13 @@ impl AppHost {
             .ok()
             .and_then(|mut slot| slot.take());
         match job {
+            Some(AudioResult::Devices(devices)) => {
+                self.ui.picker.loading = false;
+                self.ui.picker.devices = devices;
+                self.ui.picker.page = 0;
+                self.ui.hovered_index = None;
+            }
+            Some(AudioResult::Selection(result)) => self.finish_selection(result),
             Some(AudioResult::Request {
                 auto: false,
                 result,
@@ -765,6 +892,7 @@ impl AppHost {
             }
             _ => {}
         }
+        self.advance_picker();
         self.sync_audio();
         self.sync_taskbar_and_tray();
         self.repaint();
@@ -778,6 +906,9 @@ impl AppHost {
             q.drain(..).collect()
         };
 
+        if self.ui.picker.selecting.is_some() {
+            return;
+        }
         for ev in pending {
             match ev {
                 AirPodsEvent::IncomingAclRequest => {
@@ -971,8 +1102,21 @@ impl AppHost {
     }
 
     fn handle_action(&mut self, action: UiAction) {
+        if self.ui.picker.selecting.is_some() {
+            return;
+        }
         self.ui.status_toast = None;
         match action {
+            UiAction::ToggleDevicePicker if self.ui.tab == FlyoutTab::Devices => {
+                self.ui.tab = FlyoutTab::Home;
+                self.ui.hovered_index = None;
+            }
+            UiAction::ToggleDevicePicker | UiAction::RefreshDevices => self.open_picker(),
+            UiAction::SelectDevice(id) => self.choose_device(id),
+            UiAction::DevicePage(page) => {
+                self.ui.picker.page = page.min(self.ui.picker.pages() - 1);
+                self.ui.hovered_index = None;
+            }
             UiAction::SelectTab(tab) => {
                 self.ui.tab = tab;
                 self.ui.hovered_index = None;
@@ -1458,6 +1602,10 @@ impl AppHost {
     fn handle_menu_cmd(&mut self, id: u32) {
         match id {
             IDM_OPEN => self.show_flyout(),
+            IDM_SWITCH_AIRPODS => {
+                self.show_flyout();
+                self.open_picker();
+            }
             IDM_CONNECT_TOGGLE => self.handle_action(UiAction::ToggleConnect),
             IDM_SET_DEFAULT_AUDIO => self.handle_action(UiAction::SetDefaultAudio),
             IDM_STUDIO => self.handle_action(UiAction::OpenStudio),
@@ -1598,6 +1746,7 @@ pub fn run(demo_mode: bool) -> windows::core::Result<()> {
         popup,
         renderer,
         ui: UiState {
+            picker: device_picker::Picker { enabled: !demo_mode, ..Default::default() },
             case_history: if demo_mode { Default::default() } else { super::case_history::CaseHistory::load() },
             ..Default::default()
         },
@@ -1758,6 +1907,7 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
             return LRESULT(0);
         }
         WM_STUDIO_UPDATED => {
+            host.advance_picker();
             host.repaint();
             return LRESULT(0);
         }
@@ -1777,7 +1927,7 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         }
         WM_WIDGET_RCLICK => {
             let snap = host.snapshot();
-            host.tray.show_context_menu(&snap, &host.config);
+            host.tray.show_context_menu(&snap, &host.config, host.ui.picker.enabled);
             return LRESULT(0);
         }
         WM_WIDGET_MCLICK => {
@@ -1790,7 +1940,7 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 WM_LBUTTONUP => host.toggle_flyout(),
                 WM_RBUTTONUP => {
                     let snap = host.snapshot();
-                    host.tray.show_context_menu(&snap, &host.config);
+                    host.tray.show_context_menu(&snap, &host.config, host.ui.picker.enabled);
                 }
                 _ => {}
             }
@@ -1830,7 +1980,11 @@ extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                host.hide_flyout();
+                if host.ui.tab == FlyoutTab::Devices && host.ui.picker.selecting.is_none() {
+                    host.handle_action(UiAction::ToggleDevicePicker);
+                } else {
+                    host.hide_flyout();
+                }
             }
             return LRESULT(0);
         }

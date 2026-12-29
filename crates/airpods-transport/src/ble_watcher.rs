@@ -1,5 +1,5 @@
 use crate::ipc_client::{AapIpcClient, BleCallback, IpcServiceStatus};
-use crate::pnp::discover_paired_airpods;
+use crate::pnp::{PairedAirPodsInfo, SERVICE_CONTAINER, discover_for_telemetry};
 use crate::{
     AapCommand, DeviceTransport, EventCallback, LogCallback, SnapshotCallback, TransportTier,
 };
@@ -78,7 +78,12 @@ impl BleWatcherTransport {
         let last_sig = Mutex::new(None);
         // 2-slot dedup handles alternating Left (0x75) and Right (0x15) transmitters cleanly.
         let last_packets = Mutex::new([None::<(Vec<u8>, Instant)>, None::<(Vec<u8>, Instant)>]);
+        let inventory_ready = Arc::new(AtomicBool::new(false));
+        let ready = Arc::clone(&inventory_ready);
         let on_ble: BleCallback = Arc::new(move |rssi, bytes| {
+            if !ready.load(Ordering::Acquire) {
+                return;
+            }
             let now = Instant::now();
             for tlv in parse_apple_manufacturer_data(bytes) {
                 if tlv.msg_type != CONTINUITY_TYPE_PROXIMITY_PAIRING {
@@ -180,6 +185,12 @@ impl BleWatcherTransport {
                 supports_ble.store(st.forwards_ble, Ordering::Relaxed);
                 le_scan_st.store(encode_opt_bool(st.le_scan_enabled), Ordering::Relaxed);
                 if let Ok(mut f) = fusion_st.lock() {
+                    if st.service_online {
+                        *SERVICE_CONTAINER.lock().unwrap() = st.container;
+                        if let Some(id) = st.container {
+                            f.select_container(id, st.product_id);
+                        }
+                    }
                     let events = f.set_ipc_status(
                         st.service_online,
                         st.acl_connected,
@@ -221,6 +232,7 @@ impl BleWatcherTransport {
             .spawn(move || {
                 run_ble_loop(
                     fusion_bg,
+                    inventory_ready,
                     state_bg,
                     notify_bg,
                     running_bg,
@@ -298,6 +310,29 @@ impl DeviceTransport for BleWatcherTransport {
 
     fn is_aap_service_online(&self) -> bool {
         self.ipc.is_service_online()
+    }
+
+    fn can_switch_device(&self) -> bool {
+        self.ipc.can_switch_device()
+    }
+
+    fn adopt_device(&self, pair: &PairedAirPodsInfo, via_proxy: bool) -> bool {
+        let Some(id) = pair.container else { return false };
+        let Ok(mut f) = self.fusion.lock() else { return false };
+        {
+            let mut pinned = SERVICE_CONTAINER.lock().unwrap();
+            if (via_proxy || self.ipc.is_service_online()) && *pinned != Some(id) {
+                return false;
+            }
+            *pinned = Some(id);
+        }
+        f.select_container(id, pair.link_product_id());
+        f.select_device(pair.bt_address, Some(id));
+        let events = f.update_pnp(
+            Some(pair.name.clone()), pair.product_id, pair.classic_connected, pair.aap_service_present,
+        );
+        publish(&f, &self.state, &self.last_ui_notify, &self.on_update, &self.on_event, events);
+        true
     }
 
     fn set_classic_audio_connected(&self, _connect: bool) -> Result<(), String> {
@@ -494,6 +529,7 @@ fn stop_ble_watcher(slot: &mut Option<(BluetoothLEAdvertisementWatcher, EventReg
 #[allow(clippy::too_many_arguments)]
 fn run_ble_loop(
     fusion: Arc<Mutex<TelemetryFusion>>,
+    inventory_ready: Arc<AtomicBool>,
     shared: Arc<RwLock<AirPodsSnapshot>>,
     last_ui_notify: Arc<Mutex<Instant>>,
     running: Arc<AtomicBool>,
@@ -511,26 +547,27 @@ fn run_ble_loop(
         log(format!("BLE WinRT initialization failed: {err}"));
     }
 
-    // Initial synchronous PnP discovery so target PID (e.g. 0x2030) is known before first BLE packet.
-    if let Some(info) = discover_paired_airpods()
-        && let Ok(mut f) = fusion.lock()
-    {
-        f.select_device(info.bt_address, info.container);
-        let events = f.update_pnp(
-            Some(info.name),
-            info.product_id,
-            info.classic_connected,
-            info.aap_service_present,
-        );
-        publish(
-            &f,
-            &shared,
-            &last_ui_notify,
-            &on_update,
-            &on_event,
-            events,
-        );
-    }
+    // IPC can already forward advertisements while the initial inventory runs.
+    let refresh_pair = || {
+        let (pair, models) = discover_for_telemetry();
+        let Ok(mut f) = fusion.lock() else { return };
+        for (pid, container) in models {
+            f.note_paired_model(pid, container);
+        }
+        let events = if let Some(info) = pair {
+            // A switch may have completed while SetupDi was enumerating.
+            if SERVICE_CONTAINER.lock().unwrap().is_some_and(|id| Some(id) != info.container) {
+                return;
+            }
+            f.select_device(info.bt_address, info.container);
+            f.update_pnp(Some(info.name), info.product_id, info.classic_connected, info.aap_service_present)
+        } else {
+            f.update_pnp(None, None, false, false)
+        };
+        publish(&f, &shared, &last_ui_notify, &on_update, &on_event, events);
+    };
+    refresh_pair();
+    inventory_ready.store(true, Ordering::Release);
 
     let mut watcher = create_and_start_ble_watcher(&on_ble);
     let mut fallback = crate::ble_fallback::BleFallback::default();
@@ -577,35 +614,7 @@ fn run_ble_loop(
             .read()
             .is_ok_and(|s| s.classic_connected && !s.aap_connected);
         if ticks.is_multiple_of(40) || (fast_pnp && ticks.is_multiple_of(10)) {
-            if let Some(info) = discover_paired_airpods()
-                && let Ok(mut f) = fusion.lock()
-            {
-                f.select_device(info.bt_address, info.container);
-                let events = f.update_pnp(
-                    Some(info.name),
-                    info.product_id,
-                    info.classic_connected,
-                    info.aap_service_present,
-                );
-                publish(
-                    &f,
-                    &shared,
-                    &last_ui_notify,
-                    &on_update,
-                    &on_event,
-                    events,
-                );
-            } else if let Ok(mut f) = fusion.lock() {
-                let events = f.update_pnp(None, None, false, false);
-                publish(
-                    &f,
-                    &shared,
-                    &last_ui_notify,
-                    &on_update,
-                    &on_event,
-                    events,
-                );
-            }
+            refresh_pair();
         }
 
         // Listen through teardown and as soon as neither bud is worn.

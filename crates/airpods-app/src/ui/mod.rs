@@ -1,4 +1,5 @@
 mod case_history;
+mod device_picker;
 pub mod flyout;
 pub mod popup;
 pub mod rename_dialog;
@@ -52,6 +53,7 @@ pub const IDM_OPEN: u32 = 3001;
 pub const IDM_CONNECT_TOGGLE: u32 = 3002;
 pub const IDM_SET_DEFAULT_AUDIO: u32 = 3003;
 pub const IDM_STUDIO: u32 = 3004;
+pub const IDM_SWITCH_AIRPODS: u32 = 3005;
 pub const IDM_TASKBAR_WIDGET: u32 = 3010;
 pub const IDM_SHOW_TRAY: u32 = 3011;
 pub const IDM_STYLE_COMPACT: u32 = 3020;

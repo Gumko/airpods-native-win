@@ -109,6 +109,8 @@ pub struct AudioStatusSnapshot {
     pub airpods_render_mix: Option<(u16, u32)>,
     pub airpods_has_distinct_stereo: bool,
     pub airpods_is_default_render: bool,
+    /// Explicit selection also owns the console and communications roles.
+    pub airpods_is_default_render_all_roles: bool,
     pub airpods_hfp_render_default: bool,
     pub airpods_hfp_capture_default: bool,
     pub fallback_mic_id: Option<String>,
@@ -140,25 +142,27 @@ impl Drop for ComGuard {
 
 static TARGET: std::sync::Mutex<Option<GUID>> = std::sync::Mutex::new(None);
 
+fn container_guid(bytes: [u8; 16]) -> GUID {
+    GUID::from_values(
+        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+        u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+        u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+        bytes[8..].try_into().unwrap(),
+    )
+}
+
 pub fn set_airpods_container(container: Option<[u8; 16]>) {
     if let Ok(mut target) = TARGET.lock() {
-        *target = container.map(|bytes| {
-            GUID::from_values(
-                u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-                u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
-                u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
-                bytes[8..].try_into().unwrap(),
-            )
-        });
+        *target = container.map(container_guid);
     }
 }
 
-fn matches_target(dev: &IMMDevice, lower: &str) -> bool {
+fn matches_target(dev: &IMMDevice, lower: &str, target: Option<GUID>) -> bool {
     use windows::Win32::{
         Devices::FunctionDiscovery::PKEY_Device_ContainerId,
         System::Com::StructuredStorage::PropVariantToGUID,
     };
-    let Some(target) = *TARGET.lock().unwrap() else {
+    let Some(target) = target else {
         return is_airpods_name(lower);
     };
     unsafe {
@@ -275,6 +279,11 @@ unsafe fn read_endpoint_volume(dev: &IMMDevice) -> Option<(u8, bool)> {
 }
 
 pub fn query_audio_status() -> AudioStatusSnapshot {
+    let target = *TARGET.lock().unwrap();
+    query_for(target)
+}
+
+fn query_for(target: Option<GUID>) -> AudioStatusSnapshot {
     let _com = ComGuard::enter();
     let mut out = AudioStatusSnapshot::default();
 
@@ -321,7 +330,7 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                     continue;
                 };
                 let lower = name.to_lowercase();
-                if !matches_target(&dev, &lower) {
+                if !matches_target(&dev, &lower, target) {
                     continue;
                 }
                 let is_def = def_render_media
@@ -361,6 +370,14 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                 volume,
             }) = stereo
             {
+                out.airpods_is_default_render_all_roles = all_render_roles_match(
+                    &id,
+                    [
+                        def_render_console.as_deref(),
+                        def_render_media.as_deref(),
+                        def_render_comms.as_deref(),
+                    ],
+                );
                 out.airpods_render_id = Some(id);
                 out.airpods_render_name = Some(name);
                 out.airpods_render_mix = mix;
@@ -407,7 +424,7 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                 }
                 // Windows 11 names the AirPods mic "Микрофон (AirPods)" without
                 // Hands-Free. Any AirPods capture endpoint can pull the radio into HFP.
-                if matches_target(&dev, &lower) {
+                if matches_target(&dev, &lower, target) {
                     out.airpods_capture_id = Some(id.clone());
                     if is_def {
                         out.airpods_hfp_capture_default = true;
@@ -428,6 +445,11 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
 /// Natively connects or disconnects the paired AirPods A2DP audio device in user-mode
 /// (zero administrator privileges) via `IDeviceTopology` + `IKsControl` (`KSPROPSETID_BtAudio`).
 pub fn connect_or_disconnect_airpods_audio(connect: bool) -> Result<(), String> {
+    let target = *TARGET.lock().unwrap();
+    request_connection(target, connect)
+}
+
+fn request_connection(target: Option<GUID>, connect: bool) -> Result<(), String> {
     let _com = ComGuard::enter();
 
     unsafe {
@@ -450,7 +472,7 @@ pub fn connect_or_disconnect_airpods_audio(connect: bool) -> Result<(), String> 
                 continue;
             };
             let lower = name.to_lowercase();
-            if matches_target(&dev, &lower) && !is_hfp_name(&lower) {
+            if matches_target(&dev, &lower, target) && !is_hfp_name(&lower) {
                 let active = dev.GetState().ok() == Some(DEVICE_STATE_ACTIVE);
                 if active || target_dev.is_none() {
                     target_dev = Some(dev);
@@ -535,6 +557,59 @@ fn set_default_endpoint_all_roles(device_id: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn all_render_roles_match(id: &str, defaults: [Option<&str>; 3]) -> bool {
+    defaults.into_iter().all(|role| role == Some(id))
+}
+
+fn stereo_id(status: &AudioStatusSnapshot) -> Option<&str> {
+    status.airpods_render_id.as_deref().filter(|_| status.airpods_has_distinct_stereo)
+}
+
+/// Prepare a paired endpoint on a worker without changing the current target,
+/// disconnecting any other pair or opening an audio stream.
+pub fn prepare_stereo_output(container: [u8; 16]) -> Result<(), String> {
+    if container == [0; 16] {
+        return Err("Missing audio device identity".into());
+    }
+    let target = Some(container_guid(container));
+    let status = query_for(target);
+    if stereo_id(&status).is_some() {
+        return Ok(());
+    }
+    // An active hands-free endpoint may be in use by a call. Leave it alone.
+    if status.airpods_render_id.is_none() {
+        request_connection(target, true)?;
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(200));
+        if stereo_id(&query_for(target)).is_some() {
+            return Ok(());
+        }
+    }
+    Err("Selected AirPods stereo output did not become available".into())
+}
+
+/// Re-enumerate after the proxy handoff. Never fall back to a device name,
+/// a stale endpoint ID or the hands-free endpoint.
+pub fn select_stereo_output(container: [u8; 16]) -> Result<(), String> {
+    if container == [0; 16] {
+        return Err("Missing audio device identity".into());
+    }
+    let target = Some(container_guid(container));
+    let status = query_for(target);
+    let id = stereo_id(&status).ok_or("Selected stereo endpoint disappeared")?;
+    set_default_endpoint_all_roles(id)?;
+    for _ in 0..10 {
+        let current = query_for(target);
+        if current.airpods_is_default_render_all_roles && stereo_id(&current) == Some(id) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    Err("Windows did not confirm the selected stereo output".into())
 }
 
 /// Switches Windows default playback (all roles) to the active AirPods A2DP Stereo endpoint.
@@ -780,6 +855,36 @@ impl ConversationDucker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_render_roles_allow_a_second_selection() {
+        let mut roles = [Some("new"), Some("new"), Some("old")];
+        assert!(!all_render_roles_match("new", roles));
+        roles[2] = Some("new");
+        assert!(all_render_roles_match("new", roles));
+        for missing in 0..3 {
+            let mut partial = roles;
+            partial[missing] = None;
+            assert!(!all_render_roles_match("new", partial));
+        }
+    }
+
+    #[test]
+    fn explicit_switch_requires_a_stereo_endpoint_and_nonzero_identity() {
+        assert!(prepare_stereo_output([0; 16]).is_err());
+        assert!(select_stereo_output([0; 16]).is_err());
+        let mut status = AudioStatusSnapshot {
+            airpods_render_id: Some("call".into()),
+            airpods_is_default_render: true,
+            ..Default::default()
+        };
+        assert_eq!(stereo_id(&status), None);
+        status.airpods_has_distinct_stereo = true;
+        status.airpods_render_id = Some("stereo".into());
+        assert_eq!(stereo_id(&status), Some("stereo"));
+        let id = container_guid([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]);
+        assert_eq!(id, GUID::from_u128(0x04030201_0605_0807_090a_0b0c0d0e0f10));
+    }
+
     #[test]
     fn ducking_never_increases_low_volume_or_panics() {
         for cur in 0..=100 {

@@ -5,6 +5,8 @@ use airpods_protocol::aap::{
 use airpods_protocol::studio::MAX2_MOTION_POLL;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Weak;
+mod switching;
+use switching::ClassicLink;
 
 /// Private high Local CID reserved for our injected AAP L2CAP channel so it never collides
 /// with Windows `BthPort.sys` dynamic CIDs (`0x0040..0x0FFF`).
@@ -446,8 +448,8 @@ enum AclOwner {
 /// Apple Accessory Protocol (`PSM 0x1001`) alongside Windows' native Bluetooth stack.
 ///
 /// Key isolation guarantees:
-/// - Only inspects the single `acl_handle` matching `target_bd_addr` (the paired AirPods).
-/// - Leaves every other connected device (Xbox gamepad, mice, keyboards, BLE) 100% untouched.
+/// - Only injects AAP on the selected encrypted Classic ACL.
+/// - Passes all other devices through untouched, tracking Classic handles for handoff.
 /// - Reconciles `HCI_Number_Of_Completed_Packets` (`0x13`) credits for all injected TX packets
 ///   so Windows `BthPort.sys` controller flow control stays exact.
 pub struct L2capMitm {
@@ -464,9 +466,9 @@ pub struct L2capMitm {
     classic_max_buffers: usize,
     /// Actual Bulk OUT submission order on the target handle. Queued packets have no credits.
     in_flight: VecDeque<AclOwner>,
-    /// In-flight packet counts for non-target Classic ACL handles (`0x03` `link_type == 0x01`),
-    /// keeping LE mouse/keyboard/Xbox handles (`0x3E`, separate 16-slot LE pool) isolated.
-    other_classic_in_flight: HashMap<u16, usize>,
+    other_classic: HashMap<u16, ClassicLink>,
+    switch_target: Option<(u64, u16)>,
+    switch_close: Option<(u8, u16)>,
     last_tx: Option<LastTx>,
     /// Remaining bytes of a Windows L2CAP PDU. AAP must not split its ACL fragments.
     windows_fragment_remaining: usize,
@@ -514,7 +516,9 @@ impl L2capMitm {
             acl_frag_size: DEFAULT_ACL_FRAG_SIZE,
             classic_max_buffers: DEFAULT_CLASSIC_MAX_BUFFERS,
             in_flight: VecDeque::new(),
-            other_classic_in_flight: HashMap::new(),
+            other_classic: HashMap::new(),
+            switch_target: None,
+            switch_close: None,
             last_tx: None,
             windows_fragment_remaining: 0,
             rx_reassembly: Vec::new(),
@@ -575,7 +579,7 @@ impl L2capMitm {
     }
 
     pub fn total_classic_in_flight(&self) -> usize {
-        self.in_flight.len() + self.other_classic_in_flight.values().sum::<usize>()
+        self.in_flight.len() + self.other_classic.values().map(|link| link.outstanding).sum::<usize>()
     }
 
     pub fn has_pending_aap_tx(&self) -> bool {
@@ -710,8 +714,9 @@ impl L2capMitm {
         let flags = u16::from_le_bytes([acl[0], acl[1]]);
         let handle = flags & 0x0fff;
         if self.acl_handle != Some(handle) {
-            if let Some(other_cnt) = self.other_classic_in_flight.get_mut(&handle) {
-                *other_cnt += 1;
+            if let Some(link) = self.other_classic.get_mut(&handle) {
+                link.outstanding += 1;
+                link.observe(true, (flags >> 12) & 3, &acl[4..]);
                 self.last_tx = Some(LastTx::OtherClassic(handle));
                 return true;
             }
@@ -721,20 +726,29 @@ impl L2capMitm {
         let pb = (flags >> 12) & 3;
         self.last_tx = Some(LastTx::Target);
         self.inspect_avdtp(true, pb, data);
-        self.windows_fragment_remaining = match pb {
-            1 => self.windows_fragment_remaining.saturating_sub(data.len()),
-            0 | 2 if data.len() >= 2 => {
-                let total = 4 + u16::from_le_bytes([data[0], data[1]]) as usize;
-                total.saturating_sub(data.len())
-            }
-            _ => 0,
-        };
+        self.windows_fragment_remaining = switching::remaining(self.windows_fragment_remaining, pb, data);
         self.in_flight.push_back(AclOwner::Windows);
         true
     }
 
     pub fn finish_bulk_write(&mut self) {
-        self.last_tx = None;
+        if let Some(LastTx::OtherClassic(handle)) = self.last_tx.take()
+            && let Some(link) = self.other_classic.get_mut(&handle)
+        {
+            for update in std::mem::take(&mut link.avdtp.deferred) {
+                match update {
+                    AvdtpWrite::Connection { id, body } => {
+                        link.avdtp.signaling(true, L2CAP_CONN_RSP, id, &body);
+                    }
+                    AvdtpWrite::Disconnect { code, id, body } => {
+                        link.avdtp.signaling(true, code, id, &body);
+                    }
+                    AvdtpWrite::Reply { cid, header } => {
+                        link.avdtp.observe(true, cid, &header);
+                    }
+                }
+            }
+        }
     }
 
     pub fn awaiting_avdtp_write(&self) -> bool {
@@ -761,8 +775,10 @@ impl L2capMitm {
         match self.last_tx.take() {
             None => return, // The handle was reset during the write.
             Some(LastTx::OtherClassic(handle)) => {
-                if let Some(cnt) = self.other_classic_in_flight.get_mut(&handle) {
-                    *cnt = cnt.saturating_sub(1);
+                if let Some(link) = self.other_classic.get_mut(&handle) {
+                    link.outstanding = link.outstanding.saturating_sub(1);
+                    link.remaining = 0;
+                    link.avdtp.deferred.clear();
                 }
                 return;
             }
@@ -780,7 +796,14 @@ impl L2capMitm {
         }
     }
 
+    pub fn reset_controller(&mut self) {
+        self.switch_target = None;
+        self.other_classic.clear();
+        self.reset_link();
+    }
+
     pub fn reset_link(&mut self) {
+        self.switch_close = None;
         self.acl_handle = None;
         self.encrypted = false;
         self.state = L2capState::Idle;
@@ -788,7 +811,11 @@ impl L2capMitm {
         self.settings_burst_seen = false;
         self.settings_reasked = false;
         self.in_flight.clear();
-        self.last_tx = None;
+        // The other link can be in WinUSB while the interrupt reader resets
+        // this one. Preserve its rollback record and the handoff barrier.
+        if !matches!(self.last_tx, Some(LastTx::OtherClassic(h)) if self.other_classic.contains_key(&h)) {
+            self.last_tx = None;
+        }
         self.windows_fragment_remaining = 0;
         self.pending_incoming_acl = false;
         self.tx_queue.clear();
@@ -876,6 +903,9 @@ impl L2capMitm {
         self.motion_poll = None;
         if let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) {
             let sig_id = self.alloc_sig_id();
+            if self.switch_target.is_some() {
+                self.switch_close = Some((sig_id, remote_cid));
+            }
             let mut body = Vec::with_capacity(8);
             body.push(L2CAP_DISCONN_REQ);
             body.push(sig_id);
@@ -921,19 +951,27 @@ impl L2capMitm {
                 let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
                 let link_type = params[9]; // 0x01 = ACL
                 if status == 0 && link_type == 0x01 {
+                    // A recycled handle cannot inherit a previous transfer.
+                    if self.last_tx == Some(LastTx::OtherClassic(handle)) {
+                        self.last_tx = None;
+                    }
                     if params[3..9] == self.target_bd_addr {
-                        self.other_classic_in_flight.remove(&handle);
+                        self.other_classic.remove(&handle);
                         self.reset_link();
                         self.last_disconnect_reason = None;
                         self.acl_handle = Some(handle);
                         self.state = L2capState::WaitingForEncryption;
                         let enc_enabled = params[10];
                         self.encrypted = enc_enabled != 0;
-                        if enc_enabled != 0 && !self.safe_mode {
+                        if enc_enabled != 0 && !self.safe_mode && self.switch_target.is_none() {
                             self.initiate_l2cap_aap(handle);
                         }
                     } else {
-                        self.other_classic_in_flight.insert(handle, 0);
+                        self.other_classic.insert(handle, ClassicLink {
+                            address: params[3..9].try_into().unwrap(),
+                            encrypted: params[10] != 0,
+                            ..Default::default()
+                        });
                     }
                 }
                 MitmEventAction::Forward(evt.to_vec())
@@ -943,8 +981,12 @@ impl L2capMitm {
                 let status = params[0];
                 let handle = u16::from_le_bytes([params[1], params[2]]) & 0x0FFF;
                 let enc_enabled = params[3];
-                if status == 0 && self.acl_handle == Some(handle) {
-                    self.encrypted = enc_enabled != 0;
+                if status == 0 {
+                    if self.acl_handle == Some(handle) {
+                        self.encrypted = enc_enabled != 0;
+                    } else if let Some(link) = self.other_classic.get_mut(&handle) {
+                        link.encrypted = enc_enabled != 0;
+                    }
                 }
                 if status == 0
                     && enc_enabled != 0
@@ -953,7 +995,7 @@ impl L2capMitm {
                         self.state,
                         L2capState::WaitingForEncryption | L2capState::Idle
                     )
-                    && !self.safe_mode
+                    && !self.safe_mode && self.switch_target.is_none()
                 {
                     self.initiate_l2cap_aap(handle);
                 }
@@ -968,14 +1010,18 @@ impl L2capMitm {
                         self.last_disconnect_reason = Some(reason);
                         self.reset_link();
                     } else {
-                        self.other_classic_in_flight.remove(&handle);
+                        self.other_classic.remove(&handle);
+                        if self.last_tx == Some(LastTx::OtherClassic(handle)) {
+                            self.last_tx = None;
+                        }
                     }
                 }
                 MitmEventAction::Forward(evt.to_vec())
             }
             // Successful HCI Reset (opcode 0x0C03) invalidates all connection handles & disables LE scan.
             HCI_EVT_COMMAND_COMPLETE if matches!(params, [_, 0x03, 0x0c, 0]) => {
-                self.other_classic_in_flight.clear();
+                self.switch_target = None;
+                self.other_classic.clear();
                 if self.le_scan_enabled.is_some() {
                     self.le_scan_enabled = Some(false);
                 }
@@ -998,7 +1044,7 @@ impl L2capMitm {
             }
             HCI_EVT_NUM_COMPLETED_PACKETS
                 if !params.is_empty()
-                    && (!self.in_flight.is_empty() || !self.other_classic_in_flight.is_empty()) =>
+                    && (!self.in_flight.is_empty() || !self.other_classic.is_empty()) =>
             {
                 self.reconcile_completed_packets_event(evt)
             }
@@ -1024,22 +1070,21 @@ impl L2capMitm {
         if acl.len() < 4 {
             return MitmAclRxAction::Forward;
         }
-        let Some(target_handle) = self.acl_handle else {
-            return MitmAclRxAction::Forward;
-        };
-
         let handle_flags = u16::from_le_bytes([acl[0], acl[1]]);
         let handle = handle_flags & 0x0FFF;
-        if handle != target_handle {
-            return MitmAclRxAction::Forward;
-        }
-
         let pb_flag = (handle_flags >> 12) & 0x03;
         let data_len = u16::from_le_bytes([acl[2], acl[3]]) as usize;
         if acl.len() < 4 + data_len {
             return MitmAclRxAction::Forward;
         }
         let payload = &acl[4..4 + data_len];
+        if self.acl_handle != Some(handle) {
+            if let Some(link) = self.other_classic.get_mut(&handle) {
+                link.observe(false, pb_flag, payload);
+            }
+            return MitmAclRxAction::Forward;
+        }
+        let target_handle = handle;
         if self.safe_mode {
             // A2DP can start, suspend or reopen while AAP is closed. Keep its
             // signaling state current, but pass every packet through untouched.
@@ -1321,6 +1366,9 @@ impl L2capMitm {
                 if dcid != LOCAL_AAP_CID {
                     return false;
                 }
+                if self.switch_close.is_some_and(|(_, cid)| cid == scid) {
+                    self.switch_close = None;
+                }
                 let mut rsp = Vec::with_capacity(8);
                 rsp.push(L2CAP_DISCONN_RSP);
                 rsp.push(id);
@@ -1337,6 +1385,10 @@ impl L2capMitm {
             }
             L2CAP_DISCONN_RSP if data.len() >= 4 => {
                 let scid = u16::from_le_bytes([data[2], data[3]]);
+                let dcid = u16::from_le_bytes([data[0], data[1]]);
+                if scid == LOCAL_AAP_CID && self.switch_close == Some((id, dcid)) {
+                    self.switch_close = None;
+                }
                 // disconnect_aap_cleanly already moved to Idle. A delayed
                 // response must not close a new session on the same ACL.
                 scid == LOCAL_AAP_CID
@@ -1460,8 +1512,8 @@ impl L2capMitm {
                 if count == 0 {
                     continue;
                 }
-            } else if let Some(other_cnt) = self.other_classic_in_flight.get_mut(&handle) {
-                *other_cnt = other_cnt.saturating_sub(count as usize);
+            } else if let Some(link) = self.other_classic.get_mut(&handle) {
+                link.outstanding = link.outstanding.saturating_sub(count as usize);
             }
             rebuilt.extend_from_slice(&pair[..2]);
             rebuilt.extend_from_slice(&count.to_le_bytes());

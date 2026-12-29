@@ -19,6 +19,7 @@ use crate::watchdog::{
     restore_original_bluetooth_driver,
 };
 use crate::winusb_host::WinUsbHost;
+use airpods_protocol::ipc::SwitchOutcome;
 use airpods_transport::pnp::discover_paired_airpods;
 use std::path::PathBuf;
 use std::process::Command;
@@ -215,6 +216,60 @@ fn open_winusb_with_reenum_grace(
     Err(last_err)
 }
 
+fn switch_pair(
+    container: [u8; 16],
+    deadline: std::time::Instant,
+    mitm: &Mutex<L2capMitm>,
+    ipc: &IpcServer,
+    waker: &AapTxWaker,
+    running: &AtomicBool,
+) -> SwitchOutcome {
+    // Resolve outside the link lock. Only a paired device on this controller
+    // with an already encrypted ACL can become the new private AAP owner.
+    let Some(pair) = airpods_transport::pnp::paired_airpods().into_iter()
+        .find(|p| p.container == Some(container)) else {
+        return SwitchOutcome::Unavailable;
+    };
+    // Windows can publish the audio endpoint slightly before the final
+    // encryption event. Also allow a fragmented inbound PDU to finish.
+    let ready_by = deadline.min(std::time::Instant::now() + Duration::from_millis(750));
+    loop {
+        if !running.load(Ordering::Relaxed) || std::time::Instant::now() >= deadline {
+            return SwitchOutcome::TimedOut;
+        }
+        {
+            let mut link = mitm.lock().unwrap();
+            if link.begin_switch(pair.bt_address) {
+                ipc.broadcast_status(&link, None);
+                break;
+            }
+        }
+        if std::time::Instant::now() >= ready_by {
+            return SwitchOutcome::Unavailable;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    waker.notify();
+    while running.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+        {
+            let mut link = mitm.lock().unwrap();
+            if link.finish_switch(pair.bt_address) {
+                ipc.commit_switch(&link, container, pair.link_product_id());
+                drop(link);
+                waker.notify();
+                return SwitchOutcome::Selected;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut link = mitm.lock().unwrap();
+    link.cancel_switch();
+    ipc.broadcast_status(&link, None);
+    drop(link);
+    waker.notify();
+    SwitchOutcome::RestoreFailed
+}
+
 fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), String> {
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(ctrl_c_handler), true);
@@ -330,6 +385,13 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                         waker_cmd.notify();
                     }
                 }
+                Ok(IpcInboundCmd::SelectDevice { container, deadline, reply }) => {
+                    let outcome = switch_pair(container, deadline, &mitm_cmd, &ipc_cmd, &waker_cmd, &run_cmd);
+                    if outcome != SwitchOutcome::Selected {
+                        ipc_cmd.cancel_switch();
+                    }
+                    let _ = reply.send(outcome);
+                }
                 Ok(IpcInboundCmd::SetSafeMode(enabled)) => {
                     if let Ok(mut m) = mitm_cmd.lock() {
                         m.set_safe_mode(enabled);
@@ -402,7 +464,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
         }
 
         if let Ok(mut m) = mitm.lock() {
-            m.reset_link();
+            m.reset_controller();
         }
 
         // Clear any stale USB Selective Suspend flags on the virtual usbip-win2 BT instance so
