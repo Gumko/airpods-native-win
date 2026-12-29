@@ -19,7 +19,6 @@ use crate::watchdog::{
     restore_original_bluetooth_driver,
 };
 use crate::winusb_host::WinUsbHost;
-use airpods_protocol::ServiceToClient;
 use airpods_transport::pnp::discover_paired_airpods;
 use std::path::PathBuf;
 use std::process::Command;
@@ -286,7 +285,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
     let pcap = Arc::new(Mutex::new(pcap_writer));
     let mitm = Arc::new(Mutex::new(L2capMitm::new(airpods.bt_address)));
     let aap_waker = Arc::new(AapTxWaker::default());
-    let (ipc_raw, ipc_cmds) = IpcServer::start(airpods.product_id);
+    let (ipc_raw, ipc_cmds) = IpcServer::start(airpods.link_product_id());
     let ipc = Arc::new(ipc_raw);
 
     let running = Arc::new(AtomicBool::new(true));
@@ -323,21 +322,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                         match m.queue_aap_payload(&bytes) {
                             Ok(()) => queued = true,
                             Err(err) => {
-                                ipc_cmd.broadcast_status(ServiceToClient::Status {
-                                    container: *airpods_transport::pnp::SERVICE_CONTAINER
-                                        .lock()
-                                        .unwrap(),
-                                    ble_proximity: true,
-                                    le_scan_enabled: m.le_scan_enabled(),
-                                    last_disconnect_reason: m.last_disconnect_reason(),
-                                    aap_connected: m.is_aap_open(),
-                                    adapter_taken: true,
-                                    safe_mode: m.is_safe_mode(),
-                                    acl_handle: m.acl_handle(),
-                                    packets_rx: m.packets_rx,
-                                    packets_tx: m.packets_tx,
-                                    last_error: Some(err.to_string()),
-                                });
+                                ipc_cmd.broadcast_status(&m, Some(err.to_string()));
                             }
                         }
                     }
@@ -348,19 +333,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                 Ok(IpcInboundCmd::SetSafeMode(enabled)) => {
                     if let Ok(mut m) = mitm_cmd.lock() {
                         m.set_safe_mode(enabled);
-                        ipc_cmd.broadcast_status(ServiceToClient::Status {
-                            container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
-                            ble_proximity: true,
-                            le_scan_enabled: m.le_scan_enabled(),
-                            last_disconnect_reason: m.last_disconnect_reason(),
-                            aap_connected: m.is_aap_open(),
-                            adapter_taken: true,
-                            safe_mode: m.is_safe_mode(),
-                            acl_handle: m.acl_handle(),
-                            packets_rx: m.packets_rx,
-                            packets_tx: m.packets_tx,
-                            last_error: None,
-                        });
+                        ipc_cmd.broadcast_status(&m, None);
                     }
                     waker_cmd.notify();
                 }

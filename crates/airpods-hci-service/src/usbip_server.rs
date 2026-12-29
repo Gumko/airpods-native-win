@@ -2,7 +2,6 @@ use crate::ipc_server::IpcServer;
 use crate::l2cap_mitm::{L2capMitm, MitmAclRxAction, MitmEventAction};
 use crate::pcap::{H4PacketType, HciDirection, PcapNgWriter};
 use crate::winusb_host::{UsbDeviceMetadata, UsbPipeError, WinUsbHost};
-use airpods_protocol::ServiceToClient;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -1281,19 +1280,7 @@ fn publish_mitm_status_throttled(mitm: &Arc<Mutex<L2capMitm>>, ipc: &IpcServer, 
     LAST_STATUS_PUBLISH_MS.store(now_ms, Ordering::Relaxed);
 
     if let Ok(m) = mitm.lock() {
-        ipc.broadcast_status(ServiceToClient::Status {
-            container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
-            ble_proximity: true,
-            le_scan_enabled: m.le_scan_enabled(),
-            last_disconnect_reason: m.last_disconnect_reason(),
-            aap_connected: m.is_aap_open(),
-            adapter_taken: true,
-            safe_mode: m.is_safe_mode(),
-            acl_handle: m.acl_handle(),
-            packets_rx: m.packets_rx,
-            packets_tx: m.packets_tx,
-            last_error: None,
-        });
+        ipc.broadcast_status(&m, None);
     }
 }
 

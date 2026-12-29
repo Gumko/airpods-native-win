@@ -267,6 +267,7 @@ impl Session {
     fn new() -> Self {
         let status = ServiceToClient::Status {
             container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
+            product_id: None,
             ble_proximity: true,
             le_scan_enabled: None,
             last_disconnect_reason: None,
@@ -418,11 +419,24 @@ impl IpcServer {
         self.broadcast(ServiceToClient::Diagnostic { message });
     }
 
-    pub fn broadcast_status(&self, status: ServiceToClient) {
-        if let Ok(mut guard) = self.last_status.lock() {
-            guard.update(status.clone());
-            self.broadcast(status);
-        }
+    pub fn broadcast_status(&self, link: &crate::l2cap_mitm::L2capMitm, last_error: Option<String>) {
+        let Ok(mut session) = self.last_status.lock() else { return };
+        let status = ServiceToClient::Status {
+            container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
+            product_id: session.model.map(AirPodsModel::product_id),
+            ble_proximity: true,
+            le_scan_enabled: link.le_scan_enabled(),
+            last_disconnect_reason: link.last_disconnect_reason(),
+            aap_connected: link.is_aap_open(),
+            adapter_taken: true,
+            safe_mode: link.is_safe_mode(),
+            acl_handle: link.acl_handle(),
+            packets_rx: link.packets_rx,
+            packets_tx: link.packets_tx,
+            last_error,
+        };
+        session.update(status.clone());
+        self.broadcast(status);
     }
 
     fn broadcast(&self, msg: ServiceToClient) {

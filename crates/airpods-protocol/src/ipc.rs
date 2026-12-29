@@ -10,6 +10,9 @@ pub enum ServiceToClient {
     Status {
         #[serde(default)]
         container: Option<[u8; 16]>,
+        /// Model verified against the current Classic address by the proxy.
+        #[serde(default)]
+        product_id: Option<u16>,
         /// Older proxies forward AAP only. Do not start active discovery for them.
         #[serde(default)]
         ble_proximity: bool,
@@ -101,7 +104,7 @@ mod tests {
     fn older_proxy_does_not_trigger_active_ble_scanning() {
         let line = r#"{"type":"status","aap_connected":false,"adapter_taken":true,"safe_mode":false,"acl_handle":null,"packets_rx":0,"packets_tx":0,"last_error":null}"#;
         assert!(matches!(serde_json::from_str::<ServiceToClient>(line),
-            Ok(ServiceToClient::Status { ble_proximity: false, .. })));
+            Ok(ServiceToClient::Status { product_id: None, ble_proximity: false, .. })));
     }
 
     #[test]
