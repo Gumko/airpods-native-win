@@ -1036,7 +1036,10 @@ fn with_driver_rollback(
     })
 }
 
-pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<String, String> {
+pub fn bind_adapter_to_inbox_winusb(
+    adapter: &DetectedUsbBtAdapter,
+    container: Option<[u8; 16]>,
+) -> Result<String, String> {
     check_takeover(&adapter.instance_id)?;
     if adapter.current_service.eq_ignore_ascii_case("WINUSB") {
         return Ok(format!("Adapter {} is already bound to WinUSB", adapter.instance_id));
@@ -1045,8 +1048,10 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
     // Exercise the same list and lookup as the actual install before releasing BTHUSB.
     probe_inbox_winusb_driver_nodes(adapter)?;
     record_watchdog_strike_or_trip(adapter)?;
-    let _ = airpods_audio::connect_or_disconnect_airpods_audio(false);
-    std::thread::sleep(std::time::Duration::from_millis(700));
+    match airpods_audio::coreaudio::disconnect_for_takeover(container) {
+        Ok(()) => std::thread::sleep(std::time::Duration::from_millis(700)),
+        Err(e) => eprintln!("[watchdog] Continuing without an audio disconnect: {e}"),
+    }
     with_driver_rollback(|| {
         // Even a failed restart after NULL installation needs a verified rollback.
         set_null_driver(&adapter.instance_id)?;

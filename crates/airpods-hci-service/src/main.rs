@@ -263,7 +263,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
     if !adapter.current_service.eq_ignore_ascii_case("WINUSB") {
         if auto_takeover {
             println!("Binding adapter to Microsoft inbox winusb.inf (Secure Boot stays ON)...");
-            let msg = bind_adapter_to_inbox_winusb(&adapter)?;
+            let msg = bind_adapter_to_inbox_winusb(&adapter, airpods.container)?;
             println!("{msg}");
             switched_driver = true;
             // Give PnP a brief moment to enable the WinUSB device interface
@@ -663,7 +663,8 @@ fn main() {
                 eprintln!("ERROR: No USB Bluetooth adapter found");
                 std::process::exit(1);
             };
-            match bind_adapter_to_inbox_winusb(&adapter) {
+            let container = discover_paired_airpods().and_then(|p| p.container);
+            match bind_adapter_to_inbox_winusb(&adapter, container) {
                 Ok(msg) => println!("OK: {msg}"),
                 Err(err) => {
                     eprintln!("ERROR: {err}");

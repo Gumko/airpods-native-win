@@ -140,25 +140,27 @@ impl Drop for ComGuard {
 
 static TARGET: std::sync::Mutex<Option<GUID>> = std::sync::Mutex::new(None);
 
+fn container_guid(bytes: [u8; 16]) -> GUID {
+    GUID::from_values(
+        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+        u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
+        u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
+        bytes[8..].try_into().unwrap(),
+    )
+}
+
 pub fn set_airpods_container(container: Option<[u8; 16]>) {
     if let Ok(mut target) = TARGET.lock() {
-        *target = container.map(|bytes| {
-            GUID::from_values(
-                u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-                u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
-                u16::from_le_bytes(bytes[6..8].try_into().unwrap()),
-                bytes[8..].try_into().unwrap(),
-            )
-        });
+        *target = container.map(container_guid);
     }
 }
 
-fn matches_target(dev: &IMMDevice, lower: &str) -> bool {
+fn matches_target(dev: &IMMDevice, lower: &str, target: Option<GUID>) -> bool {
     use windows::Win32::{
         Devices::FunctionDiscovery::PKEY_Device_ContainerId,
         System::Com::StructuredStorage::PropVariantToGUID,
     };
-    let Some(target) = *TARGET.lock().unwrap() else {
+    let Some(target) = target else {
         return is_airpods_name(lower);
     };
     unsafe {
@@ -275,6 +277,11 @@ unsafe fn read_endpoint_volume(dev: &IMMDevice) -> Option<(u8, bool)> {
 }
 
 pub fn query_audio_status() -> AudioStatusSnapshot {
+    let target = *TARGET.lock().unwrap();
+    query_for(target)
+}
+
+fn query_for(target: Option<GUID>) -> AudioStatusSnapshot {
     let _com = ComGuard::enter();
     let mut out = AudioStatusSnapshot::default();
 
@@ -321,7 +328,7 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                     continue;
                 };
                 let lower = name.to_lowercase();
-                if !matches_target(&dev, &lower) {
+                if !matches_target(&dev, &lower, target) {
                     continue;
                 }
                 let is_def = def_render_media
@@ -407,7 +414,7 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
                 }
                 // Windows 11 names the AirPods mic "Микрофон (AirPods)" without
                 // Hands-Free. Any AirPods capture endpoint can pull the radio into HFP.
-                if matches_target(&dev, &lower) {
+                if matches_target(&dev, &lower, target) {
                     out.airpods_capture_id = Some(id.clone());
                     if is_def {
                         out.airpods_hfp_capture_default = true;
@@ -425,9 +432,21 @@ pub fn query_audio_status() -> AudioStatusSnapshot {
     out
 }
 
+/// Disconnect only the pair identified by the service's PnP scan. A name
+/// match or the process-wide playback target could belong to another pair.
+pub fn disconnect_for_takeover(container: Option<[u8; 16]>) -> Result<(), String> {
+    let id = container.filter(|id| *id != [0; 16]).ok_or("No unique AirPods audio container")?;
+    request_connection(Some(container_guid(id)), false)
+}
+
 /// Natively connects or disconnects the paired AirPods A2DP audio device in user-mode
 /// (zero administrator privileges) via `IDeviceTopology` + `IKsControl` (`KSPROPSETID_BtAudio`).
 pub fn connect_or_disconnect_airpods_audio(connect: bool) -> Result<(), String> {
+    let target = *TARGET.lock().unwrap();
+    request_connection(target, connect)
+}
+
+fn request_connection(target: Option<GUID>, connect: bool) -> Result<(), String> {
     let _com = ComGuard::enter();
 
     unsafe {
@@ -450,7 +469,7 @@ pub fn connect_or_disconnect_airpods_audio(connect: bool) -> Result<(), String> 
                 continue;
             };
             let lower = name.to_lowercase();
-            if matches_target(&dev, &lower) && !is_hfp_name(&lower) {
+            if matches_target(&dev, &lower, target) && !is_hfp_name(&lower) {
                 let active = dev.GetState().ok() == Some(DEVICE_STATE_ACTIVE);
                 if active || target_dev.is_none() {
                     target_dev = Some(dev);
@@ -804,6 +823,12 @@ mod tests {
         assert!(mix_looks_like_hfp(2, 16_000));
         assert!(mix_looks_like_hfp(1, 48_000));
         assert!(!mix_looks_like_hfp(2, 48_000));
+    }
+
+    #[test]
+    fn takeover_cannot_disconnect_by_name_without_an_identity() {
+        assert!(disconnect_for_takeover(None).is_err());
+        assert!(disconnect_for_takeover(Some([0; 16])).is_err());
     }
 
     #[test]

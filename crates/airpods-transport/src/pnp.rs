@@ -223,7 +223,7 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
                     };
                     let mut kind = DEVPROPTYPE::default();
                     let mut bytes = [0; 16];
-                    if let Some(addr) = entry.bt_address
+                    if let Some(addr) = entry.bt_address.filter(|&addr| addr != 0)
                         && SetupDiGetDevicePropertyW(
                             dev_info,
                             &dev_data,
@@ -237,7 +237,10 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
                         && kind == DEVPROP_TYPE_GUID
                         && bytes != [0; 16]
                     {
-                        containers.insert(addr, bytes);
+                        // Conflicting container IDs cannot safely identify an audio endpoint.
+                        containers.entry(addr).and_modify(|id| {
+                            if *id != bytes { *id = [0; 16]; }
+                        }).or_insert(bytes);
                     }
                     pnp_entries.push(entry);
                 }
@@ -284,6 +287,9 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
     }
 
     if let Some(target) = *SERVICE_CONTAINER.lock().ok()? {
+        if !unique_container(&containers, target) {
+            return None;
+        }
         pnp_entries.retain(|e| {
             e.bt_address
                 .is_some_and(|a| containers.get(&a) == Some(&target))
@@ -291,8 +297,15 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
         bt_devices.retain(|b| containers.get(&b.bt_address) == Some(&target));
     }
     let mut info = select_best_airpods(&pnp_entries, &bt_devices)?;
-    info.container = containers.get(&info.bt_address).copied();
+    info.container = containers.get(&info.bt_address).copied()
+        .filter(|&id| unique_container(&containers, id));
     Some(info)
+}
+
+// Device names are mutable. Match the entire PnP inventory, including
+// addresses filtered out of the Classic device list by a pinned selection.
+fn unique_container(containers: &BTreeMap<u64, [u8; 16]>, id: [u8; 16]) -> bool {
+    id != [0; 16] && containers.values().filter(|&&other| other == id).count() == 1
 }
 
 #[cfg(test)]
@@ -329,6 +342,28 @@ mod tests {
         assert_eq!(chosen.product_id, Some(0x2030));
         assert!(chosen.aap_service_present);
         assert!(chosen.classic_connected);
+    }
+
+    #[test]
+    fn takeover_requires_a_unique_container_for_the_selected_address() {
+        let nodes = [
+            ApplePnpEntry { bt_address: Some(1), product_id: Some(0x2027), is_aap: true },
+            ApplePnpEntry { bt_address: Some(2), product_id: Some(0x202d), is_aap: false },
+        ];
+        let devices = [
+            ClassicBtDevice { bt_address: 2, name: "AirPods B".into(), connected: true },
+            ClassicBtDevice { bt_address: 1, name: "Renamed".into(), connected: true },
+        ];
+        let pair = select_best_airpods(&nodes, &devices).unwrap();
+        assert_eq!(pair.bt_address, 1);
+        let id = [1; 16];
+        let mut containers = BTreeMap::from([(1, id), (2, [2; 16])]);
+        assert!(unique_container(&containers, id));
+        containers.insert(2, id);
+        assert!(!unique_container(&containers, id));
+        containers.insert(1, [0; 16]);
+        assert!(!unique_container(&containers, [0; 16]));
+        assert!(!unique_container(&containers, [3; 16]));
     }
 
     #[test]
