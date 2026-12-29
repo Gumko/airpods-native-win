@@ -35,7 +35,9 @@ impl PipeGuard {
         if REPAIRING.load(Ordering::SeqCst) {
             POLLS_DURING_REPAIR.fetch_add(1,Ordering::SeqCst);
         }
-        Ok(vec![ServiceToClient::Status{container:None,product_id:None,aap_connected:true,safe_mode:false,acl_handle:Some(1),
+        Ok(vec![ServiceToClient::Status{
+        container:None,product_id:None,
+        aap_connected:true,safe_mode:false,acl_handle:Some(1),
         packets_rx:0,packets_tx:0,adapter_taken:true,ble_proximity:true,le_scan_enabled:None,
         last_disconnect_reason:None,last_error:None}])
     }

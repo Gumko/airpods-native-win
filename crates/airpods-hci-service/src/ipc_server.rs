@@ -47,6 +47,10 @@ fn private_frame(raw: &[u8]) -> bool {
     matches!(raw, [4, 0, 4, 0, 0x58 | 0x17 | 0x56, 0, ..])
 }
 
+fn allow_raw_command(raw: &[u8]) -> bool {
+    raw.len() <= 1024 && !private_frame(raw)
+}
+
 struct StreamOwner {
     client: usize,
     frames: mpsc::SyncSender<ServiceToClient>,
@@ -303,13 +307,32 @@ impl Session {
         }
     }
 
+    fn has_studio_owner(&self) -> bool {
+        self.studio.is_some()
+    }
+
+    fn release_client(
+        &mut self,
+        client: usize,
+        frames: &mpsc::SyncSender<ServiceToClient>,
+        commands: &Sender<IpcInboundCmd>,
+    ) {
+        if self.has_studio_owner() {
+            self.stream(client, frames, commands, false, 0);
+        }
+    }
+
+    fn clear_session(&mut self) {
+        self.settings.clear();
+        self.studio = None;
+        self.max2_catalogued = false;
+        self.next_poll = None;
+        self.poll_token = None;
+    }
+
     fn update(&mut self, status: ServiceToClient) {
         if Self::active_handle(&status) != Self::active_handle(&self.status) {
-            self.settings.clear();
-            self.studio = None;
-            self.max2_catalogued = false;
-            self.next_poll = None;
-            self.poll_token = None;
+            self.clear_session();
         }
         self.status = status;
     }
@@ -666,6 +689,8 @@ fn accept_loop(
             continue;
         }
 
+        // Use the same decision for this pipe's capability announcement and commands.
+        let studio_allowed = client_in_session(pipe, unsafe { WTSGetActiveConsoleSessionId() });
         let (tx, rx) = mpsc::channel::<ServiceToClient>();
         if let Ok(st) = last_status.lock()
             && let Ok(mut list) = clients.lock()
@@ -687,6 +712,8 @@ fn accept_loop(
                     cmd_tx_c,
                     run_c,
                     session,
+                    studio_allowed,
+                    PIPE_IO_TIMEOUT_MS,
                 );
             });
     }
@@ -698,20 +725,7 @@ fn serve_pipe_client(
     cmd_tx: Sender<IpcInboundCmd>,
     running: Arc<AtomicBool>,
     session: Arc<Mutex<Session>>,
-) {
-    let active_session = unsafe { WTSGetActiveConsoleSessionId() };
-    serve_pipe_client_with_timeout(
-        pipe, rx, cmd_tx, running, session, active_session, PIPE_IO_TIMEOUT_MS,
-    );
-}
-
-fn serve_pipe_client_with_timeout(
-    pipe: HANDLE,
-    rx: Receiver<ServiceToClient>,
-    cmd_tx: Sender<IpcInboundCmd>,
-    running: Arc<AtomicBool>,
-    session: Arc<Mutex<Session>>,
-    active_session: u32,
+    studio_allowed: bool,
     io_timeout_ms: u32,
 ) {
     let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
@@ -721,13 +735,12 @@ fn serve_pipe_client_with_timeout(
         }
         return;
     };
-    let studio_allowed = client_in_session(pipe, active_session);
     let (frames, media) = mpsc::sync_channel(24);
     let client = pipe.0 as usize;
     let mut read_buf = Vec::<u8>::with_capacity(2048);
     let mut chunk = [0u8; 1024];
 
-    while running.load(Ordering::Relaxed) {
+    'serve: while running.load(Ordering::Relaxed) {
         // 1. Flush outbound service events to UI client with bounded timeout so a hung
         // client cannot pin `session.studio` and keep the AirPods mic open indefinitely.
         let mut broken = false;
@@ -773,18 +786,16 @@ fn serve_pipe_client_with_timeout(
                     continue;
                 };
                 if let Ok(cmd) = serde_json::from_str::<ClientToService>(line.trim()) {
+                    let Ok(mut state) = session.lock() else { break 'serve };
                     match cmd {
                         ClientToService::Studio { mic, motion } => {
-                            if (studio_allowed || (!mic && motion == 0))
-                                && let Ok(mut state) = session.lock()
-                            {
+                            if studio_allowed || (!mic && motion == 0) {
                                 state.stream(client, &frames, &cmd_tx, mic, motion);
                             }
                         }
                         ClientToService::SendAap { hex } => {
                             if let Some(raw) = decode_hex(&hex)
-                                && raw.len() <= 1024
-                                && !private_frame(&raw)
+                                && allow_raw_command(&raw)
                             {
                                 // Keep cached settings fresh for non-echoing H2 0x09 config writes
                                 // (excluding ListeningMode 0x0D which AirPods echo authoritatively)
@@ -794,9 +805,7 @@ fn serve_pipe_client_with_timeout(
                                     && raw[6] != airpods_protocol::aap::CTRL_LISTENING_MODE;
                                 let is_rename =
                                     raw.len() >= 10 && raw[0..6] == [4, 0, 4, 0, 0x1A, 0];
-                                if (is_cacheable_ctrl || is_rename)
-                                    && let Ok(mut state) = session.lock()
-                                {
+                                if is_cacheable_ctrl || is_rename {
                                     let msg = ServiceToClient::AapFrame {
                                         hex,
                                         max2_motion: false,
@@ -825,7 +834,7 @@ fn serve_pipe_client_with_timeout(
     }
 
     if let Ok(mut state) = session.lock() {
-        state.stream(client, &frames, &cmd_tx, false, 0);
+        state.release_client(client, &frames, &cmd_tx);
     }
     unsafe {
         let _ = CloseHandle(io_event);
@@ -1179,7 +1188,8 @@ mod session_tests {
             unsafe { ProcessIdToSessionId(std::process::id(), &mut test_session) }.unwrap();
             assert!(!client_in_session(p, u32::MAX));
             assert!(!client_in_session(p, test_session ^ 1));
-            serve_pipe_client_with_timeout(p, srv_rx, cmd_tx, run_srv, sess_srv, test_session, 200);
+            let allowed = client_in_session(p, test_session);
+            serve_pipe_client(p, srv_rx, cmd_tx, run_srv, sess_srv, allowed, 200);
         });
 
         // Connect client, claim Studio {mic:true, motion:15}, then intentionally NEVER read.
