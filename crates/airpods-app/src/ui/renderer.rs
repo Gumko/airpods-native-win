@@ -87,6 +87,7 @@ pub enum UiAction {
     StudioLockedInfo,
     StudioToggleTrack,
     StudioToggleOpenTrack,
+    StudioToggleOsc,
     StudioToggleSpatial,
     StudioSetSpatialWidth(u8),
     StudioRecenter,
@@ -2641,7 +2642,6 @@ impl FlyoutRenderer {
             );
         }
 
-        let third_w = (inner_w - gap * 2.0) / 3.0;
         let mode_items = [
             (
                 s.studio_track,
@@ -2654,16 +2654,23 @@ impl FlyoutRenderer {
                 UiAction::StudioToggleOpenTrack,
             ),
             (
+                "OSC",
+                running && studio.active_osc,
+                UiAction::StudioToggleOsc,
+            ),
+            (
                 s.studio_spatial,
                 running && studio.active_spatial,
                 UiAction::StudioToggleSpatial,
             ),
         ];
+        let mode_w = (inner_w - gap * 3.0) / 4.0;
         for (i, (lbl, on, act)) in mode_items.into_iter().enumerate() {
+            let left = head_card.left + 10.0 + i as f32 * (mode_w + gap);
             let rc = D2D_RECT_F {
-                left: head_card.left + 10.0 + i as f32 * (third_w + gap),
+                left,
                 top: 256.0,
-                right: head_card.left + 10.0 + i as f32 * (third_w + gap) + third_w,
+                right: left + mode_w,
                 bottom: 285.0,
             };
             let idx = if running {
@@ -2768,10 +2775,12 @@ impl FlyoutRenderer {
 
             let sub_info = if let Some(sid) = studio.sensor_id {
                 let mut label = studio_sensor_label(cfg.language, sid);
-                if studio.active_spatial {
-                    label.push_str(" · Spatial");
-                } else if studio.active_opentrack {
-                    label.push_str(" · UDP :4242");
+                match (studio.active_opentrack, studio.active_osc) {
+                    (true, true) => label.push_str(" · :4242 + :8000"),
+                    (false, true) => label.push_str(" · OSC :8000"),
+                    (true, false) => label.push_str(" · UDP :4242"),
+                    _ if studio.active_spatial => label.push_str(" · Spatial"),
+                    _ => {}
                 }
                 label
             } else {
@@ -2863,6 +2872,7 @@ fn action_tooltip(action: &UiAction, lang: Language, is_connected: bool) -> Opti
         UiAction::StudioLockedInfo => Some(s.hint_studio_locked),
         UiAction::StudioToggleTrack => Some(s.hint_studio_track),
         UiAction::StudioToggleOpenTrack => Some(s.hint_studio_opentrack),
+        UiAction::StudioToggleOsc => Some(s.hint_studio_osc),
         UiAction::StudioToggleSpatial => Some(s.hint_studio_spatial),
         UiAction::StudioSetSpatialWidth(_) => Some(s.hint_studio_width),
         UiAction::StudioRecenter => Some(s.hint_studio_center),

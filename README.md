@@ -94,6 +94,7 @@ Preview the UI and animated case popup without AirPods connected:
 - **Built-in AirPods Studio (Pure Rust, 0% Idle Battery Overhead):**
   - **AAC-ELD HD Microphone (`0x58`):** native `fdk-aac-rs` decoder keeping stereo A2DP playback alive (no muffled 16 kHz HFP!), with 95 Hz high-pass filter, adaptive noise gate, speech AGC, live VU meter, and instant Mute (via VB-CABLE).
   - **Head Tracking & Spatial Stereo (`0x17`).** Studio requests 50 Hz on AirPods Max 2 (RTBuddy service 6) and 100 Hz on services 14–16. It sends head angles to **OpenTrack** (`UDP 127.0.0.1:4242`) or uses them for **Spatial Stereo** (ITD/ILD with live `50%–150%` stage width and Recenter).
+  - **OSC head tracking.** Select **Studio → Enable → OSC** to send Dolby-compatible `/ypr` messages to `127.0.0.1:8000` over UDP. In MacinDecode, select **OSC (/ypr)** as the head orientation source. Look straight ahead during calibration. **Recenter** resets the reference for all outputs. You can use OSC alongside OpenTrack without VB-CABLE. [Setup and packet format](docs/studio-osc.md).
 
 ![AirPods Studio & Settings](docs/screenshot-studio-settings.png)
 
@@ -148,7 +149,7 @@ Preview the UI and animated case popup without AirPods connected:
 - [x] Tier 0 BLE Continuity `0x07` + PnP + CoreAudio Anti-HFP + SMTC Auto-Pause + Native Taskbar Widget
 - [x] Tier 1 Secure-Boot-safe AAP L2CAP `0x1001` (`WinUSB` + `usbip-win2` Windows SCM service with 3-Strike Watchdog)
 - [x] Full Apple H2 controls (ANC, Adaptive Noise Level, Conversation Awareness, Swipe, Stem Cycle `0x1A`, Speed `0x17`, Hold `0x18`, Tone Volume `0x1F`, Case Sounds `0x31`, Rename `0x001A`, Serials `0x1D`)
-- [x] Built-in 100% Rust AirPods Studio (AAC-ELD HD Mic `fdk-aac-rs`, RTBuddy IMU at 50 or 100 Hz, OpenTrack UDP `:4242`, Spatial Stereo)
+- [x] Built-in 100% Rust AirPods Studio (AAC-ELD HD Mic `fdk-aac-rs`, RTBuddy IMU at 50 or 100 Hz, OSC `/ypr` UDP `:8000`, OpenTrack UDP `:4242`, Spatial Stereo)
 - [x] Find My Earbud (`L`/`R`) WASAPI chime, Low-Battery Windows notifications, independent Mute-on-removal, Inno Setup installer & CI
 - [ ] Optional Custom Transparency / Ambient Noise Reduction DSP tuning (`Headphone Accommodations`)
 - [ ] Configurable custom global hotkeys in Settings

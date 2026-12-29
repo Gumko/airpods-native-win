@@ -63,7 +63,7 @@ fn audit_studio_mute_indicator_matches_dsp_on_restart(){
     for _ in 0..200 {if pred(){return} thread::sleep(Duration::from_millis(5))}
     panic!("timeout");
   };
-  c.start(true,100);
+  c.start(true,100,Default::default());
   wait(&|| c.is_running());
   c.update_desired(|d| d.mic=true);
   wait(&|| c.snapshot().active_mic);

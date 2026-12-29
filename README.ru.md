@@ -94,6 +94,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 - **Встроенный AirPods Studio (чистый Rust, 0% нагрузки в простое):**
   - **HD-микрофон AAC-ELD (`0x58`):** нативный декодер `fdk-aac-rs` без сброса стерео A2DP в глухой 16 кГц HFP, с фильтром 95 Гц, адаптивным шумодавом, AGC, живым уровнем сигнала и мгновенным Mute (через VB-CABLE).
   - **Отслеживание движений головы и Spatial Stereo (`0x17`).** Для AirPods Max 2 (служба RTBuddy 6) Studio запрашивает частоту 50 Гц, а для служб 14–16 — 100 Гц. Данные о положении головы передаются в **OpenTrack** (`UDP 127.0.0.1:4242`) или используются для **Spatial Stereo** (ITD/ILD, ширина сцены `50%–150%`, сброс центра).
+  - **Отслеживание головы по OSC.** Нажми **Studio → Включить → OSC**. Приложение начнёт передавать сообщения `/ypr` в формате Dolby по UDP на `127.0.0.1:8000`. В MacinDecode выбери источник ориентации головы **OSC (/ypr)**. При калибровке смотри прямо. Кнопка **Задать центр** меняет точку отсчёта для всех выходов. OSC работает вместе с OpenTrack без VB-CABLE. [Настройка и формат пакетов (на английском)](docs/studio-osc.md).
 
 ![AirPods Studio и Настройки](docs/screenshot-studio-settings-ru.png)
 
@@ -148,7 +149,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 - [x] Tier 0 BLE Continuity `0x07` + PnP + CoreAudio Anti-HFP + SMTC автопауза + виджет панели задач
 - [x] Tier 1 AAP L2CAP `0x1001` без Test Mode (служба Windows SCM `WinUSB` + `usbip-win2` с 3-Strike Watchdog)
 - [x] Полный контроль H2 (ANC, Adaptive Noise Level, Распознавание речи, Свайп, Цикл ножки `0x1A`, Скорость `0x17`, Удержание `0x18`, Громкость звуков `0x1F`, Звуки кейса `0x31`, Переименование `0x001A`, Серийники `0x1D`)
-- [x] Встроенный AirPods Studio на чистом Rust (AAC-ELD HD-мик `fdk-aac-rs`, RTBuddy 50 или 100 Гц, OpenTrack UDP `:4242`, Spatial Stereo)
+- [x] Встроенный AirPods Studio на чистом Rust (AAC-ELD HD-мик `fdk-aac-rs`, RTBuddy 50 или 100 Гц, OSC `/ypr` UDP `:8000`, OpenTrack UDP `:4242`, Spatial Stereo)
 - [x] Поиск наушника (`L`/`R`), уведомления о низком заряде, независимый Mute при снятии, установщик Inno Setup и CI
 - [ ] Опциональная настройка «Своей прозрачности» (Headphone Accommodations DSP)
 - [ ] Настраиваемые глобальные горячие клавиши в Настройках
