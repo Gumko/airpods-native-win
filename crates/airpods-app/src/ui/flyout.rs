@@ -635,11 +635,13 @@ impl AppHost {
     }
 
     fn update_keepalive(&self) {
+        let snapshot = self.snapshot();
         self.keepalive.set_device_ready(
             !self.demo_mode
                 && self.recovery.ready()
                 && self.audio_status.airpods_is_default_render
-                && self.snapshot().any_in_ear(),
+                && !snapshot.keepalive_suspended
+                && snapshot.any_in_ear(),
         );
     }
 
@@ -1436,6 +1438,11 @@ impl AppHost {
                     self.studio
                         .set_spatial_width_pct(self.config.studio_spatial_width_pct);
                     self.save_config();
+                }
+            }
+            UiAction::StudioSetJitterBuffer(mode) => {
+                if self.studio.is_running() && self.studio.snapshot().jitter_buffer.is_some() {
+                    self.studio.update_desired(|d| d.jitter_request = Some(mode));
                 }
             }
             UiAction::StudioRecenter => {

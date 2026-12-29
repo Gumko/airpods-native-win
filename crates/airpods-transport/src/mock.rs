@@ -60,6 +60,7 @@ impl MockTransport {
             aap_available: true,
             aap_connected: true,
             safe_mode: false,
+            keepalive_suspended: false,
             last_disconnect_reason: None,
             rssi_dbm: Some(-54),
             source: TelemetrySource::AapL2cap,

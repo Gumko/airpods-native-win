@@ -481,6 +481,7 @@ static UNLINK_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 // No lock is held during WinUSB I/O, so the interrupt reader can still release credits.
 #[allow(clippy::too_many_arguments)]
 fn send_next_aap_pdu(
+    ipc: &IpcServer,
     usb: &WinUsbHost,
     mitm: &Mutex<L2capMitm>,
     pcap: &Mutex<Option<PcapNgWriter>>,
@@ -507,7 +508,7 @@ fn send_next_aap_pdu(
             }
             m.pop_tx_acl()
         });
-        if wait_credit {
+        let next = if wait_credit {
             // All 7 Classic controller slots are busy; wait briefly for 0x13 to free 1 slot
             // so AAP takes the very next slot without overflowing the controller buffer pool.
             out_queue.wait_for_credit_change(
@@ -516,32 +517,28 @@ fn send_next_aap_pdu(
                 session_alive,
                 running,
             );
-            let retry = mitm.lock().ok().and_then(|mut m| {
+            mitm.lock().ok().and_then(|mut m| {
                 if !first && !m.next_is_continuation() {
                     return None;
                 }
                 m.pop_tx_acl()
-            });
-            let Some(acl) = retry else {
-                return;
-            };
-            if !transmit_aap_acl(usb, mitm, pcap, &acl, session_alive, device_lost, writer) {
-                return;
-            }
-            first = false;
-            continue;
-        }
+            })
+        } else {
+            next
+        };
         let Some(acl) = next else {
             return;
         };
-        if !transmit_aap_acl(usb, mitm, pcap, &acl, session_alive, device_lost, writer) {
+        if !transmit_aap_acl(ipc, usb, mitm, pcap, &acl, session_alive, device_lost, writer) {
             return;
         }
         first = false;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transmit_aap_acl(
+    ipc: &IpcServer,
     usb: &WinUsbHost,
     mitm: &Mutex<L2capMitm>,
     pcap: &Mutex<Option<PcapNgWriter>>,
@@ -555,10 +552,22 @@ fn transmit_aap_acl(
     {
         let _ = w.write_hci_packet(HciDirection::Sent, H4PacketType::AclData, acl);
     }
+    let jitter = acl.len() == 19 && airpods_protocol::aap::is_jitter_buffer_control(&acl[8..]);
     let result = usb.write_pipe(usb.meta.bulk_out_ep, acl);
     if matches!(result, Ok(n) if n == acl.len()) {
         if let Ok(mut m) = mitm.lock() {
+            if jitter {
+                let held = m.keepalive_suspended();
+                m.complete_jitter_write();
+                if held != m.keepalive_suspended() {
+                    ipc.broadcast_status(&m, None);
+                }
+            }
             m.finish_bulk_write();
+        }
+        if jitter {
+            let ms = u32::from_le_bytes(acl[15..19].try_into().unwrap());
+            println!("[aap] A2DP jitter buffer request sent: {ms} ms (0x0B)");
         }
         return true;
     }
@@ -569,6 +578,9 @@ fn transmit_aap_acl(
         eprintln!("[usbip] AAP Bulk OUT device disconnected ({msg}) — ending session");
         flag_device_lost(device_lost, session_alive, writer);
     } else if !matches!(result, Err(UsbPipeError::Aborted)) {
+        if jitter && matches!(result, Err(UsbPipeError::PipeStall(_))) {
+            usb.reset_pipe(usb.meta.bulk_out_ep);
+        }
         eprintln!(
             "[usbip] AAP Bulk OUT failed (expected {} bytes): {result:?}",
             acl.len()
@@ -685,6 +697,7 @@ fn run_urb_loop(
         .spawn(move || {
             while alive_out.load(Ordering::Relaxed) && run_out.load(Ordering::Relaxed) {
                 send_next_aap_pdu(
+                    &ipc_out,
                     &usb_out,
                     &mitm_out,
                     &pcap_out,
@@ -747,8 +760,12 @@ fn run_urb_loop(
                     if !written {
                         m.abort_tx();
                     } else if avdtp_write {
+                        let held = m.keepalive_suspended();
                         m.complete_avdtp_write();
                         m.finish_bulk_write();
+                        if held != m.keepalive_suspended() {
+                            ipc_out.broadcast_status(&m, None);
+                        }
                         let diags = m.drain_diag_events();
                         drop(m);
                         for msg in diags {
@@ -1095,6 +1112,7 @@ fn run_in_pipe_reader(
                         m.acl_handle(),
                         m.is_safe_mode(),
                         m.last_disconnect_reason(),
+                        m.keepalive_suspended(),
                     );
                     let prev_in_flight = m.total_classic_in_flight();
                     let act = m.on_hci_event(slice);
@@ -1105,6 +1123,7 @@ fn run_in_pipe_reader(
                         m.acl_handle(),
                         m.is_safe_mode(),
                         m.last_disconnect_reason(),
+                        m.keepalive_suspended(),
                     );
                     let wake =
                         m.has_pending_aap_tx() || m.total_classic_in_flight() < prev_in_flight;
@@ -1146,6 +1165,7 @@ fn run_in_pipe_reader(
                         m.acl_handle(),
                         m.is_safe_mode(),
                         m.last_disconnect_reason(),
+                        m.keepalive_suspended(),
                     );
                     let act = m.on_acl_rx(slice);
                     let mut frames = Vec::new();
@@ -1157,6 +1177,7 @@ fn run_in_pipe_reader(
                         m.acl_handle(),
                         m.is_safe_mode(),
                         m.last_disconnect_reason(),
+                        m.keepalive_suspended(),
                     );
                     (
                         act,

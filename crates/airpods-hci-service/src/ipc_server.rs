@@ -1,3 +1,4 @@
+use airpods_protocol::aap::{JitterBuffer, is_jitter_buffer_control};
 use airpods_protocol::studio::{
     MAX2_MOTION_SERVICE, MotionRecord, motion_rate_hz, motion_service_allowed,
     parse_rtbuddy_motion_records,
@@ -40,6 +41,7 @@ const PIPE_IO_TIMEOUT_MS: u32 = 1500;
 pub enum IpcInboundCmd {
     SendAap(Vec<u8>),
     PollMotion(Weak<()>),
+    SetJitterBuffer(JitterBuffer, Weak<()>),
     SetSafeMode(bool),
 }
 
@@ -48,7 +50,7 @@ fn private_frame(raw: &[u8]) -> bool {
 }
 
 fn allow_raw_command(raw: &[u8]) -> bool {
-    raw.len() <= 1024 && !private_frame(raw)
+    raw.len() <= 1024 && !private_frame(raw) && !is_jitter_buffer_control(raw)
 }
 
 struct StreamOwner {
@@ -115,11 +117,52 @@ struct Session {
     // Dropping the sole strong reference cancels a request anywhere before Bulk OUT.
     poll_token: Option<Arc<()>>,
     studio: Option<StreamOwner>,
+    jitter_owner: Option<(usize, Arc<()>)>,
     status: ServiceToClient,
     settings: std::collections::BTreeMap<u8, ServiceToClient>,
 }
 
 impl Session {
+    fn supports_jitter_buffer(&self) -> bool {
+        self.model == Some(AirPodsModel::AirPodsPro3) && Self::active_handle(&self.status).is_some()
+    }
+
+    // Independent of mic and motion. Their normal stop/restart operations must
+    // neither change the buffer nor keep it active after the owning pipe closes.
+    fn set_jitter_buffer(
+        &mut self,
+        client: usize,
+        mode: JitterBuffer,
+        request_id: u64,
+        commands: &Sender<IpcInboundCmd>,
+    ) -> Option<ServiceToClient> {
+        if !self.supports_jitter_buffer() {
+            return None;
+        }
+        if self.jitter_owner.as_ref().is_some_and(|(id, _)| *id != client) {
+            return Some(ServiceToClient::JitterBuffer {
+                request_id,
+                requested: JitterBuffer::Standard,
+                busy: true,
+            });
+        }
+        let token = if mode == JitterBuffer::Standard {
+            self.jitter_owner.take();
+            Weak::new()
+        } else {
+            let (_, token) = self.jitter_owner.get_or_insert_with(|| (client, Arc::new(())));
+            Arc::downgrade(token)
+        };
+        commands.send(IpcInboundCmd::SetJitterBuffer(mode, token)).ok()?;
+        Some(ServiceToClient::JitterBuffer { request_id, requested: mode, busy: false })
+    }
+
+    fn release_jitter_buffer(&mut self, client: usize, commands: &Sender<IpcInboundCmd>) {
+        if self.jitter_owner.as_ref().is_some_and(|(id, _)| *id == client) {
+            self.set_jitter_buffer(client, JitterBuffer::Standard, 0, commands);
+        }
+    }
+
     fn max2_motion(&self) -> bool {
         self.model == Some(AirPodsModel::AirPodsMax2) && self.max2_catalogued
     }
@@ -276,6 +319,7 @@ impl Session {
             le_scan_enabled: None,
             last_disconnect_reason: None,
             aap_connected: false,
+            keepalive_suspended: false,
             adapter_taken: false,
             safe_mode: false,
             acl_handle: None,
@@ -290,6 +334,7 @@ impl Session {
             next_poll: None,
             poll_token: None,
             studio: None,
+            jitter_owner: None,
             status,
             settings: Default::default(),
         }
@@ -308,7 +353,7 @@ impl Session {
     }
 
     fn has_studio_owner(&self) -> bool {
-        self.studio.is_some()
+        self.studio.is_some() || self.jitter_owner.is_some()
     }
 
     fn release_client(
@@ -318,6 +363,7 @@ impl Session {
         commands: &Sender<IpcInboundCmd>,
     ) {
         if self.has_studio_owner() {
+            self.release_jitter_buffer(client, commands);
             self.stream(client, frames, commands, false, 0);
         }
     }
@@ -325,6 +371,7 @@ impl Session {
     fn clear_session(&mut self) {
         self.settings.clear();
         self.studio = None;
+        self.jitter_owner = None;
         self.max2_catalogued = false;
         self.next_poll = None;
         self.poll_token = None;
@@ -364,8 +411,15 @@ impl Session {
         self.settings.insert(key, msg.clone());
     }
 
-    fn replay(&self, tx: &Sender<ServiceToClient>) {
+    fn replay(&self, tx: &Sender<ServiceToClient>, studio_allowed: bool) {
         let _ = tx.send(self.status.clone());
+        if studio_allowed && self.supports_jitter_buffer() {
+            let _ = tx.send(ServiceToClient::JitterBuffer {
+                request_id: 0,
+                requested: JitterBuffer::Standard,
+                busy: self.jitter_owner.is_some(),
+            });
+        }
         for msg in self.settings.values() {
             let _ = tx.send(msg.clone());
         }
@@ -451,6 +505,7 @@ impl IpcServer {
             le_scan_enabled: link.le_scan_enabled(),
             last_disconnect_reason: link.last_disconnect_reason(),
             aap_connected: link.is_aap_open(),
+            keepalive_suspended: link.keepalive_suspended(),
             adapter_taken: true,
             safe_mode: link.is_safe_mode(),
             acl_handle: link.acl_handle(),
@@ -695,7 +750,7 @@ fn accept_loop(
         if let Ok(st) = last_status.lock()
             && let Ok(mut list) = clients.lock()
         {
-            st.replay(&tx);
+            st.replay(&tx, studio_allowed);
             list.push(tx);
         }
 
@@ -793,6 +848,20 @@ fn serve_pipe_client(
                                 state.stream(client, &frames, &cmd_tx, mic, motion);
                             }
                         }
+                        ClientToService::SetJitterBuffer { mode, request_id } => {
+                            if !studio_allowed {
+                                continue;
+                            }
+                            let reply = state.set_jitter_buffer(client, mode, request_id, &cmd_tx);
+                            drop(state);
+                            if let Some(reply) = reply {
+                                let Ok(mut line) = serde_json::to_vec(&reply) else { break 'serve };
+                                line.push(b'\n');
+                                if !write_pipe_timeout(pipe, &line, io_event, io_timeout_ms) {
+                                    break 'serve;
+                                }
+                            }
+                        }
                         ClientToService::SendAap { hex } => {
                             if let Some(raw) = decode_hex(&hex)
                                 && allow_raw_command(&raw)
@@ -846,6 +915,102 @@ fn serve_pipe_client(
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn only_console_clients_receive_the_pro3_buffer_capability() {
+        let mut s = Session::new();
+        s.model = Some(AirPodsModel::AirPodsPro3);
+        if let ServiceToClient::Status { aap_connected, acl_handle, .. } = &mut s.status {
+            *aap_connected = true;
+            *acl_handle = Some(42);
+        }
+        let (tx, rx) = mpsc::channel();
+        s.replay(&tx, false);
+        assert_eq!(rx.try_recv().unwrap(), s.status);
+        assert!(rx.try_recv().is_err());
+        s.replay(&tx, true);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [
+            s.status,
+            ServiceToClient::JitterBuffer { request_id: 0, requested: JitterBuffer::Standard, busy: false },
+        ]);
+    }
+
+    #[test]
+    fn jitter_buffer_is_pro3_only_and_scoped_to_the_requesting_pipe() {
+        let mut s = Session::new();
+        let (tx, rx) = mpsc::channel();
+        let request = JitterBuffer::LowLatency;
+        s.model = Some(AirPodsModel::AirPodsPro3);
+        assert!(s.set_jitter_buffer(1, request, 7, &tx).is_none());
+        if let ServiceToClient::Status { aap_connected, acl_handle, .. } = &mut s.status {
+            *aap_connected = true;
+            *acl_handle = Some(42);
+        }
+        for model in [None, Some(AirPodsModel::AirPodsMax2), Some(AirPodsModel::AirPodsPro2UsbC)] {
+            s.model = model;
+            assert!(s.set_jitter_buffer(1, request, 7, &tx).is_none());
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(!allow_raw_command(&request.encode()));
+        assert!(!allow_raw_command(&[4, 0, 4, 0, 9, 0, 11, 1, 0, 0, 0]));
+        assert!(allow_raw_command(&airpods_protocol::aap::encode_claim_connection()));
+        s.model = Some(AirPodsModel::AirPodsPro3);
+        assert_eq!(s.set_jitter_buffer(1, request, 7, &tx), Some(ServiceToClient::JitterBuffer {
+            request_id: 7, requested: request, busy: false,
+        }));
+        let IpcInboundCmd::SetJitterBuffer(_, owner) = rx.try_recv().unwrap() else { panic!() };
+        assert!(matches!(s.set_jitter_buffer(2, JitterBuffer::LowLatency, 8, &tx),
+            Some(ServiceToClient::JitterBuffer { request_id: 8, busy: true, .. })));
+        s.release_jitter_buffer(2, &tx);
+        assert!(owner.upgrade().is_some() && rx.try_recv().is_err());
+        s.release_jitter_buffer(1, &tx);
+        assert!(owner.upgrade().is_none());
+        assert!(matches!(rx.try_recv(), Ok(IpcInboundCmd::SetJitterBuffer(JitterBuffer::Standard, _))));
+        s.set_jitter_buffer(2, request, 7, &tx);
+        let IpcInboundCmd::SetJitterBuffer(_, owner) = rx.try_recv().unwrap() else { panic!() };
+        s.update(Session::new().status);
+        assert!(owner.upgrade().is_none());
+    }
+
+    #[test]
+    fn default_and_studio_pipe_exit_both_restore_150_during_playback() {
+        for close_pipe in [false, true] {
+            let mut session = Session::new();
+            session.model = Some(AirPodsModel::AirPodsPro3);
+            if let ServiceToClient::Status { aap_connected, acl_handle, .. } = &mut session.status {
+                *aap_connected = true;
+                *acl_handle = Some(1);
+            }
+            let mut link = crate::l2cap_mitm::test_playback_link();
+            link.begin_windows_tx(&[1, 0x20, 7, 0, 3, 0, 0x51, 0, 0x20, 7, 8]);
+            link.on_acl_rx(&[1, 0x20, 6, 0, 2, 0, 0x41, 0, 0x22, 7]);
+            assert!(link.playback_active());
+            let (tx, rx) = mpsc::channel();
+            let mut dispatch = |expected: JitterBuffer| {
+                let IpcInboundCmd::SetJitterBuffer(mode, owner) = rx.try_recv().unwrap() else {
+                    panic!("Expected Studio buffer command");
+                };
+                assert_eq!(mode, expected);
+                link.set_jitter_buffer(mode, owner);
+                assert_eq!(&link.pop_tx_acl().unwrap()[8..], expected.encode());
+                link.complete_jitter_write();
+                assert!(!link.has_pending_aap_tx());
+            };
+            for (id, mode) in [(1, JitterBuffer::LowLatency), (2, JitterBuffer::Ms40), (3, JitterBuffer::Ms30)] {
+                let reply = session.set_jitter_buffer(1, mode, id, &tx).unwrap();
+                assert_eq!(reply, ServiceToClient::JitterBuffer { request_id: id, requested: mode, busy: false });
+                dispatch(mode);
+            }
+            if close_pipe {
+                session.release_jitter_buffer(1, &tx);
+            } else {
+                session.set_jitter_buffer(1, JitterBuffer::Standard, 7, &tx).unwrap();
+            }
+            dispatch(JitterBuffer::Standard);
+            session.release_jitter_buffer(1, &tx);
+            assert!(rx.try_recv().is_err() && session.jitter_owner.is_none());
+        }
+    }
 
     #[test]
     fn pro3_reasserts_the_rate_only_for_its_owner_after_a_startup_gap() {
@@ -1116,14 +1281,14 @@ mod session_tests {
         }
         session.update(status.clone());
         let (tx, rx) = mpsc::channel();
-        session.replay(&tx);
+        session.replay(&tx, true);
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             [status.clone(), frame(&latest), frame(&h2)]
         );
         session.update(Session::new().status);
         session.update(status.clone());
-        session.replay(&tx);
+        session.replay(&tx, true);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [status]);
     }
 

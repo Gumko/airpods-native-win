@@ -92,6 +92,7 @@ Preview the UI and animated case popup without AirPods connected:
   - **Device Info & Rename:** Rename AirPods in earbud flash (`0x001A`) + in-memory Model Number & Case/L/R Serial Numbers (`0x1D`, never logged to disk).
   - **1-Click Safe / Game Mode:** cleanly closes the AAP L2CAP channel (BLE-only fallback) for strict kernel anti-cheats without dropping Bluetooth audio.
 - **Built-in AirPods Studio (Pure Rust, 0% Idle Battery Overhead):**
+  - **Low latency for AirPods Pro 3 (experimental).** With a matching Tier 1 service, select **80, 60, 40 or 30 ms** under **Studio → Low latency**. Pause and resume playback after changing the target or restoring Default. The 30 ms preset is experimental. You can use normal Bluetooth stereo playback without enabling the microphone, tracking or VB-CABLE. If audio breaks up, try 80 ms or **Default**. [How the buffer request works and how to compare presets](docs/pro3-low-latency.md).
   - **AAC-ELD HD Microphone (`0x58`):** native `fdk-aac-rs` decoder keeping stereo A2DP playback alive (no muffled 16 kHz HFP!), with 95 Hz high-pass filter, adaptive noise gate, speech AGC, live VU meter, and instant Mute (via VB-CABLE).
   - **Head Tracking & Spatial Stereo (`0x17`).** Studio requests 50 Hz on AirPods Max 2 (RTBuddy service 6) and 100 Hz on services 14–16. It sends head angles to **OpenTrack** (`UDP 127.0.0.1:4242`) or uses them for **Spatial Stereo** (ITD/ILD with live `50%–150%` stage width and Recenter).
 

@@ -26,6 +26,7 @@ static REPAIRING: AtomicBool = AtomicBool::new(false);
 struct PipeGuard;
 impl PipeGuard {
     fn open()->Result<Self,String>{Ok(Self)}
+    fn send_jitter_buffer(&self,_:JitterBuffer,_:u64)->Result<(),String>{panic!("old proxy")}
     fn send_studio(&self,_:bool,id:u8)->Result<(),String>{
         DISCOVERING.store(id==255, Ordering::SeqCst);
         Ok(())
@@ -38,6 +39,7 @@ impl PipeGuard {
         Ok(vec![ServiceToClient::Status{
         container:None,product_id:None,
         aap_connected:true,safe_mode:false,acl_handle:Some(1),
+        keepalive_suspended:false,
         packets_rx:0,packets_tx:0,adapter_taken:true,ble_proximity:true,le_scan_enabled:None,
         last_disconnect_reason:None,last_error:None}])
     }

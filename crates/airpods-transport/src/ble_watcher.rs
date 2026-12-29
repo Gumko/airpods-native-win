@@ -188,6 +188,7 @@ impl BleWatcherTransport {
                         st.last_disconnect_reason,
                         Instant::now(),
                     );
+                    f.set_keepalive_suspended(st.keepalive_suspended);
                     publish(&f, &shared_st, &notify_st, &on_upd_st, &on_ev_st, events);
                 }
             }),

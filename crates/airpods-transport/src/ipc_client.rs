@@ -32,6 +32,7 @@ pub struct IpcServiceStatus {
     pub acl_connected: bool,
     pub aap_connected: bool,
     pub safe_mode: bool,
+    pub keepalive_suspended: bool,
     pub last_disconnect_reason: Option<u8>,
 }
 
@@ -282,6 +283,7 @@ fn ipc_client_loop(
                             le_scan_enabled,
                             last_disconnect_reason,
                             aap_connected: conn,
+                            keepalive_suspended,
                             safe_mode,
                             acl_handle,
                             last_error,
@@ -326,6 +328,7 @@ fn ipc_client_loop(
                                 le_scan_enabled,
                                 acl_connected: acl_handle.is_some(),
                                 aap_connected: conn,
+                                keepalive_suspended,
                                 safe_mode,
                                 last_disconnect_reason,
                             });
@@ -359,7 +362,8 @@ fn ipc_client_loop(
                                 on_frame(ev);
                             }
                         }
-                        Err(_) => {}
+                        // The dedicated Studio pipe owns buffer selection.
+                        Ok(ServiceToClient::JitterBuffer { .. }) | Err(_) => {}
                     }
                 }
             } else {

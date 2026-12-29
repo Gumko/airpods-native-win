@@ -1,6 +1,6 @@
 use airpods_protocol::aap::{
-    AAP_L2CAP_PSM, encode_claim_connection, encode_enable_features, encode_handshake,
-    encode_subscribe_notifications,
+    AAP_L2CAP_PSM, JitterBuffer, encode_claim_connection, encode_enable_features, encode_handshake,
+    encode_subscribe_notifications, is_jitter_buffer_control,
 };
 use airpods_protocol::studio::MAX2_MOTION_POLL;
 use std::collections::{HashMap, VecDeque};
@@ -425,7 +425,19 @@ pub enum MitmAclRxAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LastTx {
     Target,
+    Motion,
+    Jitter(JitterBuffer),
+    RestoreBeforeClose { cid: u16, attempts: u8 },
     OtherClassic(u16),
+}
+
+// A permanent USB failure must not starve Windows' Bulk OUT queue.
+const MAX_JITTER_ATTEMPTS: u8 = 3;
+
+enum QueuedAcl {
+    Packet(Vec<u8>),
+    // Keep the restore ahead of its disconnect even if a write fails.
+    RestoreBeforeClose { cid: u16, attempts: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,9 +494,20 @@ pub struct L2capMitm {
     /// Latched when `HCI_Connection_Request` (`0x04`, ACL) arrives from `target_bd_addr`.
     pending_incoming_acl: bool,
     /// Outbound HCI ACL frames ready to transmit directly to the physical USB Bulk OUT pipe.
-    tx_queue: VecDeque<Vec<u8>>,
+    tx_queue: VecDeque<QueuedAcl>,
     /// At most one deferred sample request. Control and signaling PDUs take priority.
     motion_poll: Option<Weak<()>>,
+    /// A pipe owns the request, never the adapter. Resolve it at submission time
+    /// so a stalled controller cannot replay presets from a closed Studio session.
+    jitter_request: Option<(JitterBuffer, Weak<()>)>,
+    // A true bearer teardown restores Standard until the next stream or click.
+    // An ordinary SUSPEND retains the selection for the following START.
+    studio_wait_for_stream: bool,
+    // After restoring Standard during playback, the current stream may still
+    // use the previous buffer. Let Windows reach its next natural pause.
+    resume_keepalive_after_pause: bool,
+    written_jitter: JitterBuffer,
+    failed_jitter: Option<(JitterBuffer, u8)>,
     /// Decoded inbound raw AAP payloads ready to broadcast to Named Pipe IPC clients.
     inbound_aap: VecDeque<Vec<u8>>,
     avdtp: AvdtpMonitor,
@@ -526,6 +549,11 @@ impl L2capMitm {
             pending_incoming_acl: false,
             tx_queue: VecDeque::new(),
             motion_poll: None,
+            jitter_request: None,
+            studio_wait_for_stream: false,
+            resume_keepalive_after_pause: false,
+            written_jitter: JitterBuffer::Standard,
+            failed_jitter: None,
             inbound_aap: VecDeque::new(),
             avdtp: AvdtpMonitor::default(),
             diag_events: VecDeque::new(),
@@ -581,7 +609,66 @@ impl L2capMitm {
     pub fn has_pending_aap_tx(&self) -> bool {
         self.windows_fragment_remaining == 0
             && (!self.tx_queue.is_empty()
+                || self.pending_jitter_buffer().is_some()
                 || self.motion_poll.as_ref().is_some_and(|p| p.strong_count() != 0))
+    }
+
+    pub fn set_jitter_buffer(&mut self, mode: JitterBuffer, owner: Weak<()>) {
+        if self.is_aap_open() && !self.safe_mode {
+            self.jitter_request = (mode != JitterBuffer::Standard).then_some((mode, owner));
+            self.studio_wait_for_stream = false;
+            self.failed_jitter = None;
+        }
+    }
+
+    pub fn keepalive_suspended(&self) -> bool {
+        self.resume_keepalive_after_pause
+            || self.jitter_request.as_ref().is_some_and(|(_, owner)| owner.strong_count() != 0)
+            || self.written_jitter != JitterBuffer::Standard
+    }
+
+    fn pending_jitter_buffer(&self) -> Option<JitterBuffer> {
+        if self.safe_mode || !self.is_aap_open() || self.aap_stage != AapInitStage::Subscribed
+            || matches!(self.last_tx, Some(LastTx::Jitter(_)))
+        {
+            return None;
+        }
+        let target = self.studio_jitter_change()?;
+        let exhausted = self.failed_jitter.is_some_and(|(mode, attempts)| {
+            mode == target && attempts >= MAX_JITTER_ATTEMPTS
+        });
+        (!exhausted).then_some(target)
+    }
+
+    fn studio_jitter_change(&self) -> Option<JitterBuffer> {
+        let target = match &self.jitter_request {
+            Some((mode, owner)) if owner.strong_count() != 0 && !self.studio_wait_for_stream => *mode,
+            _ => JitterBuffer::Standard,
+        };
+        (target != self.written_jitter).then_some(target)
+    }
+
+    /// Only the Bulk OUT worker can commit a write. AAP may close while the
+    /// same physical ACL is still alive, including during the final restore.
+    pub fn complete_jitter_write(&mut self) {
+        let mode = match self.last_tx.take() {
+            Some(LastTx::RestoreBeforeClose { .. }) => JitterBuffer::Standard,
+            Some(LastTx::Jitter(mode)) => mode,
+            _ => return,
+        };
+        self.resume_keepalive_after_pause = mode == JitterBuffer::Standard
+            && self.written_jitter != JitterBuffer::Standard
+            && self.avdtp.streaming.is_some();
+        self.written_jitter = mode;
+        self.failed_jitter = None;
+    }
+
+    fn release_buffer_owner(&mut self) {
+        // Keep the last completed value and any in-flight write on this ACL.
+        // If restoration fails, a new subscription must try Standard again.
+        self.jitter_request = None;
+        self.studio_wait_for_stream = false;
+        self.failed_jitter = None;
     }
 
     pub fn queue_motion_poll(&mut self, request: Weak<()>) {
@@ -685,21 +772,45 @@ impl L2capMitm {
         if self.windows_fragment_remaining != 0 || self.at_classic_credit_cap() {
             return None;
         }
-        // Materialize the single-fragment poll only when we can submit it now.
-        if self.tx_queue.is_empty() {
-            let _live = self.motion_poll.take()?.upgrade()?;
-            self.queue_aap_payload(&MAX2_MOTION_POLL).ok()?;
-        }
-        let packet = self.tx_queue.pop_front()?;
+        // Both controls fit into one fragment. Re-evaluate the live request only
+        // after queued signaling and control traffic and when a credit is free.
+        let (packet, tx) = match self.tx_queue.pop_front() {
+            Some(QueuedAcl::Packet(packet)) => (packet, LastTx::Target),
+            Some(QueuedAcl::RestoreBeforeClose { cid, attempts }) => {
+                let packet = self.control_packet(cid, &JitterBuffer::Standard.encode())?;
+                (packet, LastTx::RestoreBeforeClose { cid, attempts })
+            }
+            None => {
+                let L2capState::Open { remote_cid } = self.state else {
+                    return None;
+                };
+                if let Some(target) = self.pending_jitter_buffer() {
+                    let packet = self.control_packet(remote_cid, &target.encode())?;
+                    (packet, LastTx::Jitter(target))
+                } else {
+                    let _live = self.motion_poll.take()?.upgrade()?;
+                    let packet = self.control_packet(remote_cid, &MAX2_MOTION_POLL)?;
+                    (packet, LastTx::Motion)
+                }
+            }
+        };
         self.in_flight.push_back(AclOwner::Aap);
-        self.last_tx = Some(LastTx::Target);
+        self.last_tx = Some(tx);
         Some(packet)
+    }
+
+    fn control_packet(&mut self, cid: u16, payload: &[u8]) -> Option<Vec<u8>> {
+        let handle = self.acl_handle?;
+        self.packets_tx = self.packets_tx.saturating_add(1);
+        // PB=0, a single non-flushable packet even at the minimum ACL MTU.
+        debug_assert!(payload.len() + 4 <= 27);
+        Some(build_acl_l2cap(handle, cid, payload))
     }
 
     pub fn next_is_continuation(&self) -> bool {
         self.tx_queue
             .front()
-            .is_some_and(|acl| acl[1] & 0x30 == 0x10)
+            .is_some_and(|tx| matches!(tx, QueuedAcl::Packet(acl) if acl[1] & 0x30 == 0x10))
     }
 
     /// Returns true if this write belongs to a tracked Classic handle and needs rollback on failure.
@@ -766,7 +877,17 @@ impl L2capMitm {
                 }
                 return;
             }
-            Some(LastTx::Target) => {}
+            Some(LastTx::Jitter(mode)) => {
+                let attempts = match self.failed_jitter {
+                    Some((failed, n)) if failed == mode => n + 1,
+                    _ => 1,
+                };
+                self.failed_jitter = Some((mode, attempts));
+            }
+            Some(LastTx::RestoreBeforeClose { cid, attempts }) if attempts < MAX_JITTER_ATTEMPTS => {
+                self.tx_queue.push_front(QueuedAcl::RestoreBeforeClose { cid, attempts: attempts + 1 });
+            }
+            _ => {}
         }
         self.avdtp.deferred.clear();
         match self.in_flight.pop_back() {
@@ -793,6 +914,9 @@ impl L2capMitm {
         self.pending_incoming_acl = false;
         self.tx_queue.clear();
         self.motion_poll = None;
+        self.release_buffer_owner();
+        self.written_jitter = JitterBuffer::Standard;
+        self.resume_keepalive_after_pause = false;
         self.inbound_aap.clear();
         self.rx_reassembly.clear();
         self.rx_buffering_for_us = false;
@@ -803,6 +927,7 @@ impl L2capMitm {
     fn private_channel_drained(&self) -> bool {
         self.tx_queue.is_empty()
             && !self.in_flight.contains(&AclOwner::Aap)
+            && self.written_jitter == JitterBuffer::Standard
     }
 
     pub fn drain_diag_events(&mut self) -> Vec<String> {
@@ -810,7 +935,18 @@ impl L2capMitm {
     }
 
     fn observe_l2cap_signal(&mut self, from_windows: bool, code: u8, id: u8, data: &[u8]) {
+        let had_media = self.avdtp.media_channel.is_some();
+        let had_signaling = self.avdtp.channel.is_some();
         self.avdtp.signaling(from_windows, code, id, data);
+        if (had_media && self.avdtp.media_channel.is_none())
+            || (had_signaling && self.avdtp.channel.is_none())
+        {
+            self.studio_wait_for_stream = true;
+            self.resume_keepalive_after_pause = false;
+            self.failed_jitter = None;
+        } else if !had_media && self.avdtp.media_channel.is_some() {
+            self.studio_wait_for_stream = false;
+        }
     }
 
     /// Observe complete PDUs without taking ownership of any ACL fragments.
@@ -846,8 +982,25 @@ impl L2capMitm {
     }
 
     fn observe_avdtp_signal(&mut self, from_windows: bool, cid: u16, pdu: &[u8]) {
-        if let Some(msg) = self.avdtp.observe(from_windows, cid, pdu) {
+        let streaming = self.avdtp.streaming.is_some();
+        let configured = self.avdtp.accepted.is_some();
+        let msg = self.avdtp.observe(from_windows, cid, pdu);
+        if (configured && self.avdtp.accepted.is_none())
+            || (streaming && self.avdtp.streaming.is_none()
+                && matches!(pdu.get(1).map(|v| v & 0x3f), Some(AVDTP_CLOSE | AVDTP_ABORT)))
+        {
+            self.studio_wait_for_stream = true;
+        } else if (!configured && self.avdtp.accepted.is_some())
+            || (!streaming && self.avdtp.streaming.is_some())
+        {
+            self.studio_wait_for_stream = false;
+        }
+        if let Some(msg) = msg {
             self.diag_events.push_back(msg);
+        }
+        if streaming != self.avdtp.streaming.is_some() {
+            self.resume_keepalive_after_pause = false;
+            self.failed_jitter = None;
         }
     }
 
@@ -875,6 +1028,14 @@ impl L2capMitm {
     pub fn disconnect_aap_cleanly(&mut self) {
         self.motion_poll = None;
         if let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) {
+            if self.written_jitter != JitterBuffer::Standard
+                || matches!(self.last_tx, Some(LastTx::Jitter(_)))
+            {
+                self.tx_queue.push_back(QueuedAcl::RestoreBeforeClose {
+                    cid: remote_cid,
+                    attempts: 1,
+                });
+            }
             let sig_id = self.alloc_sig_id();
             let mut body = Vec::with_capacity(8);
             body.push(L2CAP_DISCONN_REQ);
@@ -884,6 +1045,7 @@ impl L2capMitm {
             body.extend_from_slice(&LOCAL_AAP_CID.to_le_bytes());
             self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &body);
         }
+        self.release_buffer_owner();
         self.state = L2capState::Idle;
         self.aap_stage = AapInitStage::NotStarted;
         self.settings_burst_seen = false;
@@ -1329,6 +1491,7 @@ impl L2capMitm {
                 rsp.extend_from_slice(&scid.to_le_bytes());
                 self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &rsp);
                 self.motion_poll = None;
+                self.release_buffer_owner();
                 self.state = L2capState::Idle;
                 self.aap_stage = AapInitStage::NotStarted;
                 self.settings_burst_seen = false;
@@ -1357,6 +1520,10 @@ impl L2capMitm {
 
     fn handle_inbound_aap_frame(&mut self, aap_bytes: &[u8]) {
         self.packets_rx = self.packets_rx.saturating_add(1);
+        if is_jitter_buffer_control(aap_bytes) && aap_bytes.len() == 11 {
+            let ms = u32::from_le_bytes(aap_bytes[7..11].try_into().unwrap());
+            self.diag_events.push_back(format!("A2DP: AirPods reported jitter buffer {ms} ms"));
+        }
 
         // Advance staged Apple H2 AAP initialization cleanly upon each ACK
         if let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) {
@@ -1424,7 +1591,7 @@ impl L2capMitm {
             acl.extend_from_slice(&hdr_handle.to_le_bytes());
             acl.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
             acl.extend_from_slice(chunk);
-            self.tx_queue.push_back(acl);
+            self.tx_queue.push_back(QueuedAcl::Packet(acl));
             first = false;
             offset = end;
         }
@@ -1515,6 +1682,13 @@ pub(crate) fn test_playback_link() -> L2capMitm {
 }
 
 #[cfg(test)]
+impl L2capMitm {
+    pub(crate) fn playback_active(&self) -> bool {
+        self.avdtp.streaming.is_some()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use airpods_protocol::{AapEvent, EarState, decode_aap_packet};
@@ -1534,6 +1708,369 @@ mod tests {
         m.acl_handle = Some(1);
         m.state = L2capState::Open { remote_cid: 0x0509 };
         m
+    }
+
+    fn write_jitter(m: &mut L2capMitm, mode: JitterBuffer) {
+        assert!(m.has_pending_aap_tx());
+        let acl = m.pop_tx_acl().unwrap();
+        assert_eq!(&acl[8..], mode.encode());
+        m.complete_jitter_write();
+    }
+
+    #[test]
+    fn studio_writes_while_idle_and_keeps_the_override_across_natural_restarts() {
+        let mut m = connected();
+        m.classic_max_buffers = 32;
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.channel = Some((0x41, 0x55));
+        let owner = std::sync::Arc::new(());
+        let control = |m: &mut L2capMitm, signal, response| {
+            assert!(m.begin_windows_tx(&make_acl_rx(1, 0x55, &[0x10, signal, 4])));
+            assert_eq!(m.on_acl_rx(&make_acl_rx(1, 0x41, &[response, signal])), MitmAclRxAction::Forward);
+        };
+        let expect = |m: &mut L2capMitm, mode: JitterBuffer| {
+            write_jitter(m, mode);
+            assert!(!m.has_pending_aap_tx());
+        };
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        expect(&mut m, JitterBuffer::LowLatency);
+        control(&mut m, AVDTP_START, 0x13); // rejected
+        control(&mut m, AVDTP_START, 0x22); // unmatched transaction
+        assert!(m.pop_tx_acl().is_none());
+        control(&mut m, AVDTP_START, 0x12);
+        assert!(m.pop_tx_acl().is_none());
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        expect(&mut m, JitterBuffer::Balanced);
+        control(&mut m, AVDTP_SUSPEND, 0x13);
+        assert!(m.pop_tx_acl().is_none());
+        for _ in 0..3 {
+            control(&mut m, AVDTP_SUSPEND, 0x12);
+            assert!(!m.playback_active() && m.pop_tx_acl().is_none());
+            control(&mut m, AVDTP_START, 0x12);
+            assert!(m.playback_active() && m.pop_tx_acl().is_none());
+        }
+        control(&mut m, AVDTP_SUSPEND, 0x12);
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        expect(&mut m, JitterBuffer::LowLatency);
+        drop(owner);
+        expect(&mut m, JitterBuffer::Standard);
+        control(&mut m, AVDTP_CLOSE, 0x12);
+        control(&mut m, AVDTP_START, 0x12);
+        assert!(m.pop_tx_acl().is_none());
+    }
+
+    #[test]
+    fn keepalive_waits_for_a_real_pause_after_default_or_pipe_exit() {
+        for close in [false, true] {
+            let mut m = test_playback_link();
+            m.classic_max_buffers = 32;
+            let owner = std::sync::Arc::new(());
+            assert!(!m.keepalive_suspended());
+            m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+            assert!(m.keepalive_suspended());
+            write_jitter(&mut m, JitterBuffer::LowLatency);
+            m.avdtp.streaming = Some(m.avdtp.accepted.as_ref().unwrap().0);
+            if close {
+                drop(owner);
+            } else {
+                m.set_jitter_buffer(JitterBuffer::Standard, Weak::new());
+            }
+            assert!(m.keepalive_suspended());
+            write_jitter(&mut m, JitterBuffer::Standard);
+            assert!(m.keepalive_suspended());
+            for response in [0x13, 0x12] {
+                m.begin_windows_tx(&make_acl_rx(1, 0x51, &[0x10, AVDTP_SUSPEND, 8]));
+                m.on_acl_rx(&make_acl_rx(1, 0x41, &[response, AVDTP_SUSPEND]));
+                assert_eq!(m.keepalive_suspended(), response == 0x13);
+            }
+            assert!(!m.has_pending_aap_tx());
+        }
+    }
+
+    #[test]
+    fn keepalive_can_resume_immediately_after_idle_restore_or_link_loss() {
+        let mut m = test_playback_link();
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::Balanced);
+        m.set_jitter_buffer(JitterBuffer::Standard, Weak::new());
+        write_jitter(&mut m, JitterBuffer::Standard);
+        assert!(!m.keepalive_suspended());
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::Balanced);
+        m.reset_link();
+        assert!(!m.keepalive_suspended());
+    }
+
+    #[test]
+    fn losing_only_the_media_channel_restores_studio() {
+        let mut m = test_playback_link();
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        m.begin_windows_tx(&make_acl_rx(1, 0x51, &[0x20, AVDTP_START, 8]));
+        m.on_acl_rx(&make_acl_rx(1, 0x41, &[0x22, AVDTP_START]));
+        write_jitter(&mut m, JitterBuffer::LowLatency);
+        let disconnect = |peer| make_acl_rx(1, 1, &[6, 3, 4, 0, 0x43, 0, peer, 0]);
+        assert_eq!(m.on_acl_rx(&disconnect(0x54)), MitmAclRxAction::Forward);
+        assert!(m.playback_active());
+        assert_eq!(m.on_acl_rx(&disconnect(0x53)), MitmAclRxAction::Forward);
+        assert!(!m.playback_active());
+        assert_eq!(m.avdtp.channel, Some((0x41, 0x51)));
+        write_jitter(&mut m, JitterBuffer::Standard);
+    }
+
+    #[test]
+    fn failed_media_accept_keeps_standard_until_a_successful_retry() {
+        let mut m = test_playback_link();
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::Ms40, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::Ms40);
+        m.on_acl_rx(&make_acl_rx(1, 1, &[6, 3, 4, 0, 0x43, 0, 0x53, 0]));
+        write_jitter(&mut m, JitterBuffer::Standard);
+        m.on_acl_rx(&make_acl_rx(1, 1, &[2, 4, 4, 0, 0x19, 0, 0x54, 0]));
+        let accept = make_acl_rx(1, 1, &[3, 4, 8, 0, 0x44, 0, 0x54, 0, 0, 0, 0, 0]);
+        assert!(m.begin_windows_tx(&accept) && m.awaiting_avdtp_write());
+        m.abort_tx();
+        assert!(m.avdtp.media_channel.is_none() && !m.has_pending_aap_tx());
+        assert!(m.begin_windows_tx(&accept));
+        assert!(!m.has_pending_aap_tx());
+        m.complete_avdtp_write();
+        assert_eq!(m.avdtp.media_channel, Some((0x44, 0x54)));
+        write_jitter(&mut m, JitterBuffer::Ms40);
+    }
+
+    #[test]
+    fn outbound_disconnect_waits_for_a_complete_write_and_handles_compound_signaling() {
+        for code in [L2CAP_DISCONN_REQ, L2CAP_DISCONN_RSP] {
+            let mut m = test_playback_link();
+            m.avdtp.streaming = Some(m.avdtp.accepted.as_ref().unwrap().0);
+            let owner = std::sync::Arc::new(());
+            m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+            write_jitter(&mut m, JitterBuffer::LowLatency);
+            let mut signals = Vec::new();
+            for (local, peer) in [(0x41, 0x51), (0x43, 0x53), (0x45, 0x56)] {
+                let (a, b) = if code == L2CAP_DISCONN_REQ { (peer, local) } else { (local, peer) };
+                signals.extend([code, local, 4, 0, a, 0, b, 0]);
+            }
+            let acl = make_acl_rx(1, 1, &signals);
+            assert!(m.begin_windows_tx(&acl) && m.awaiting_avdtp_write());
+            m.abort_tx();
+            assert_eq!(m.avdtp.media_channel, Some((0x43, 0x53)));
+            assert!(m.playback_active() && !m.has_pending_aap_tx());
+            assert!(m.begin_windows_tx(&acl));
+            m.complete_avdtp_write();
+            assert!(m.avdtp.channel.is_none() && m.avdtp.media_channel.is_none());
+            write_jitter(&mut m, JitterBuffer::Standard);
+        }
+    }
+
+    #[test]
+    fn airpods_can_suspend_and_resume_a_windows_stream_with_distinct_seids() {
+        let mut m = connected();
+        m.classic_max_buffers = 32;
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.channel = Some((0x41, 0x55));
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        let windows = |m: &mut L2capMitm, pdu: &[u8]| {
+            assert!(m.begin_windows_tx(&make_acl_rx(1, 0x55, pdu)));
+            if m.awaiting_avdtp_write() {
+                m.complete_avdtp_write();
+            }
+        };
+        let airpods = |m: &mut L2capMitm, pdu: &[u8]| {
+            assert_eq!(m.on_acl_rx(&make_acl_rx(1, 0x41, pdu)), MitmAclRxAction::Forward);
+        };
+        // AirPods SEID 1, Windows SEID 3.
+        windows(&mut m, &[0x10, AVDTP_SET_CONFIGURATION, 4, 12, 7, 6, 0, 0, 0x21, 0x15, 2, 35]);
+        airpods(&mut m, &[0x12, AVDTP_SET_CONFIGURATION]);
+        windows(&mut m, &[0x20, AVDTP_START, 4]);
+        airpods(&mut m, &[0x22, AVDTP_START]);
+        write_jitter(&mut m, JitterBuffer::LowLatency);
+
+        // A different Windows endpoint and a rejected suspend must not stop it.
+        airpods(&mut m, &[0x30, AVDTP_SUSPEND, 4]);
+        windows(&mut m, &[0x32, AVDTP_SUSPEND]);
+        assert!(!m.has_pending_aap_tx());
+        // Same label and signal, opposite initiators. Reject only the Windows request.
+        windows(&mut m, &[0x40, AVDTP_SUSPEND, 4]);
+        airpods(&mut m, &[0x40, AVDTP_SUSPEND, 12]);
+        airpods(&mut m, &[0x43, AVDTP_SUSPEND]);
+        windows(&mut m, &[0x52, AVDTP_SUSPEND]);
+        assert!(!m.has_pending_aap_tx());
+        // A stalled Bulk OUT must not restore Standard or consume the transaction.
+        assert!(m.begin_windows_tx(&make_acl_rx(1, 0x55, &[0x42, AVDTP_SUSPEND])));
+        assert!(m.awaiting_avdtp_write());
+        m.abort_tx();
+        assert!(!m.has_pending_aap_tx());
+        windows(&mut m, &[0x42, AVDTP_SUSPEND]);
+        assert!(!m.playback_active() && !m.has_pending_aap_tx());
+        airpods(&mut m, &[0x50, AVDTP_START, 12]);
+        windows(&mut m, &[0x52, AVDTP_START]);
+        assert!(m.playback_active() && !m.has_pending_aap_tx());
+        airpods(&mut m, &[0x60, AVDTP_CLOSE, 12]);
+        windows(&mut m, &[0x62, AVDTP_CLOSE]);
+        write_jitter(&mut m, JitterBuffer::Standard);
+        assert!(m.avdtp.accepted.is_none());
+        windows(&mut m, &[0x70, AVDTP_SET_CONFIGURATION, 4, 12, 7, 6, 0, 0, 0x21, 0x15, 2, 35]);
+        airpods(&mut m, &[0x72, AVDTP_SET_CONFIGURATION]);
+        write_jitter(&mut m, JitterBuffer::LowLatency);
+    }
+
+    #[test]
+    fn jitter_waits_for_aap_and_credits_and_cancels_stale_requests() {
+        let mut m = connected();
+        m.avdtp.streaming = Some(StreamEndpoints { windows: None, airpods: Some(1) });
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        assert!(!m.has_pending_aap_tx());
+        m.aap_stage = AapInitStage::Subscribed;
+        m.classic_max_buffers = 1;
+        m.in_flight.push_back(AclOwner::Windows);
+        assert!(m.pop_tx_acl().is_none());
+        drop(owner);
+        m.in_flight.clear();
+        assert!(m.pop_tx_acl().is_none());
+
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::Balanced);
+        m.set_safe_mode(true);
+        m.in_flight.clear();
+        write_jitter(&mut m, JitterBuffer::Standard);
+        m.in_flight.clear();
+        assert_eq!(m.pop_tx_acl().unwrap()[8], L2CAP_DISCONN_REQ);
+        m.reset_link();
+        assert!(m.jitter_request.is_none() && !m.has_pending_aap_tx());
+    }
+
+    #[test]
+    fn failed_jitter_write_rechecks_ownership_and_restores_the_last_written_mode() {
+        let mut m = connected();
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.streaming = Some(StreamEndpoints { windows: None, airpods: Some(1) });
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::LowLatency);
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        assert_eq!(&m.pop_tx_acl().unwrap()[8..], JitterBuffer::Balanced.encode());
+        assert_eq!(m.written_jitter, JitterBuffer::LowLatency);
+        drop(owner);
+        m.abort_tx();
+        assert_eq!(m.total_classic_in_flight(), 1);
+
+        let restore = m.pop_tx_acl().unwrap();
+        assert_eq!(&restore[8..], JitterBuffer::Standard.encode());
+        assert!(!m.has_pending_aap_tx());
+        m.abort_tx();
+        assert_eq!(m.written_jitter, JitterBuffer::LowLatency);
+        assert_eq!(m.total_classic_in_flight(), 1);
+        write_jitter(&mut m, JitterBuffer::Standard);
+        assert_eq!(m.written_jitter, JitterBuffer::Standard);
+        assert!(!m.has_pending_aap_tx());
+    }
+
+    #[test]
+    fn jitter_retries_are_bounded_and_a_late_write_cannot_follow_a_link_reset() {
+        let mut m = connected();
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.streaming = Some(StreamEndpoints { windows: None, airpods: Some(1) });
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        for _ in 0..MAX_JITTER_ATTEMPTS {
+            assert!(m.pop_tx_acl().is_some());
+            m.abort_tx();
+        }
+        assert_eq!(m.total_classic_in_flight(), 0);
+        assert!(!m.has_pending_aap_tx() && m.pop_tx_acl().is_none());
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        assert!(m.pop_tx_acl().is_some());
+        m.reset_link();
+        m.complete_jitter_write();
+        assert_eq!(m.written_jitter, JitterBuffer::Standard);
+        assert!(!m.has_pending_aap_tx());
+    }
+
+    fn reopen_aap(m: &mut L2capMitm) {
+        m.set_safe_mode(false);
+        let conn = m.pop_tx_acl().unwrap();
+        let [lo, hi] = LOCAL_AAP_CID.to_le_bytes();
+        m.on_acl_rx(&make_acl_rx(1, 1, &[3, conn[9], 8, 0, 9, 5, lo, hi, 0, 0, 0, 0]));
+        let cfg = m.pop_tx_acl().unwrap();
+        m.on_acl_rx(&make_acl_rx(1, 1, &[4, 7, 4, 0, lo, hi, 0, 0]));
+        m.on_acl_rx(&make_acl_rx(1, 1, &[5, cfg[9], 6, 0, lo, hi, 0, 0, 0, 0]));
+        m.on_acl_rx(&make_acl_rx(1, LOCAL_AAP_CID, &[1, 0, 4, 0]));
+        m.on_acl_rx(&make_acl_rx(1, LOCAL_AAP_CID, &[4, 0, 4, 0, 0x2b, 0]));
+        assert_eq!(m.aap_stage, AapInitStage::Subscribed);
+        while !m.tx_queue.is_empty() {
+            m.pop_tx_acl().unwrap();
+        }
+    }
+
+    #[test]
+    fn safe_mode_only_forgets_an_override_after_a_completed_restore_or_link_reset() {
+        for restored in [false, true] {
+            let mut m = test_playback_link();
+            m.classic_max_buffers = 32;
+            m.avdtp.streaming = Some(m.avdtp.accepted.as_ref().unwrap().0);
+            let owner = std::sync::Arc::new(());
+            m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+            write_jitter(&mut m, JitterBuffer::LowLatency);
+            m.set_safe_mode(true);
+            if restored {
+                write_jitter(&mut m, JitterBuffer::Standard);
+            } else {
+                for _ in 0..MAX_JITTER_ATTEMPTS {
+                    assert_eq!(&m.pop_tx_acl().unwrap()[8..], JitterBuffer::Standard.encode());
+                    m.abort_tx();
+                }
+                assert_eq!(m.written_jitter, JitterBuffer::LowLatency);
+            }
+            assert_eq!(m.pop_tx_acl().unwrap()[8], L2CAP_DISCONN_REQ);
+            assert!(!m.has_pending_aap_tx());
+            reopen_aap(&mut m);
+            if !restored {
+                assert_eq!(m.pending_jitter_buffer(), Some(JitterBuffer::Standard));
+                m.set_jitter_buffer(JitterBuffer::Standard, Weak::new());
+                write_jitter(&mut m, JitterBuffer::Standard);
+            }
+            assert_eq!(m.written_jitter, JitterBuffer::Standard);
+            assert!(!m.has_pending_aap_tx());
+        }
+    }
+
+    #[test]
+    fn safe_mode_retries_the_restore_before_disconnecting_even_during_a_write() {
+        let mut m = connected();
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.streaming = Some(StreamEndpoints { windows: None, airpods: Some(1) });
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        assert!(m.pop_tx_acl().is_some());
+        m.set_safe_mode(true);
+        m.complete_jitter_write();
+        assert_eq!(m.written_jitter, JitterBuffer::LowLatency);
+        for _ in 0..MAX_JITTER_ATTEMPTS {
+            let acl = m.pop_tx_acl().unwrap();
+            assert_eq!(&acl[6..8], &0x0509_u16.to_le_bytes());
+            assert_eq!(&acl[8..], JitterBuffer::Standard.encode());
+            m.abort_tx();
+        }
+        assert_eq!(m.pop_tx_acl().unwrap()[8], L2CAP_DISCONN_REQ);
+        assert!(!m.has_pending_aap_tx());
+    }
+
+    #[test]
+    fn buffer_reports_are_not_inferred_from_outgoing_requests() {
+        let mut m = connected();
+        let packet = JitterBuffer::LowLatency.encode();
+        m.queue_aap_payload(&packet).unwrap();
+        assert!(m.drain_diag_events().is_empty());
+        m.handle_inbound_aap_frame(&packet[..10]);
+        assert!(m.drain_diag_events().is_empty());
+        m.handle_inbound_aap_frame(&packet);
+        assert_eq!(m.drain_diag_events(), ["A2DP: AirPods reported jitter buffer 60 ms"]);
     }
 
     #[test]
@@ -1563,6 +2100,44 @@ mod tests {
         assert!(m.pop_tx_acl().is_none());
         assert_eq!(m.packets_tx, 2);
         assert_eq!(m.total_classic_in_flight(), 0);
+    }
+
+    #[test]
+    fn safe_mode_tracks_playback_without_consuming_packets_or_injecting_aap() {
+        for suspend in [false, true] {
+            let mut m = connected();
+            m.encrypted = true;
+            m.classic_max_buffers = 32;
+            let forward = |m: &mut L2capMitm, cid, body: &[u8]| {
+                assert_eq!(m.on_acl_rx(&make_acl_rx(1, cid, body)), MitmAclRxAction::Forward);
+            };
+            let enter_safe_mode = |m: &mut L2capMitm| {
+                m.set_safe_mode(true);
+                assert_eq!(m.pop_tx_acl().unwrap()[8], L2CAP_DISCONN_REQ);
+            };
+            if !suspend {
+                enter_safe_mode(&mut m);
+            }
+            // Also cover a signaling channel first opened while in game mode.
+            m.begin_windows_tx(&make_acl_rx(1, 1, &[2, 1, 4, 0, 0x19, 0, 0x41, 0]));
+            forward(&mut m, 1, &[3, 1, 8, 0, 0x55, 0, 0x41, 0, 0, 0, 0, 0]);
+            m.begin_windows_tx(&make_acl_rx(1, 0x55, &[0x10, AVDTP_START, 4]));
+            forward(&mut m, 0x41, &[0x12, AVDTP_START]);
+            assert!(m.avdtp.streaming.is_some());
+            if suspend {
+                enter_safe_mode(&mut m);
+                m.begin_windows_tx(&make_acl_rx(1, 0x55, &[0x20, AVDTP_SUSPEND, 4]));
+                forward(&mut m, 0x41, &[0x22, AVDTP_SUSPEND]);
+            }
+            forward(&mut m, LOCAL_AAP_CID, &[1, 0, 4, 0]);
+            assert!(m.pop_inbound_aap().is_none() && m.pop_tx_acl().is_none());
+
+            reopen_aap(&mut m);
+            let owner = std::sync::Arc::new(());
+            m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+            assert_eq!(m.playback_active(), !suspend);
+            assert_eq!(m.pending_jitter_buffer(), Some(JitterBuffer::LowLatency));
+        }
     }
 
     #[test]
