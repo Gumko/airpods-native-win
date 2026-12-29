@@ -2,7 +2,6 @@ use crate::ipc_server::IpcServer;
 use crate::l2cap_mitm::{L2capMitm, MitmAclRxAction, MitmEventAction};
 use crate::pcap::{H4PacketType, HciDirection, PcapNgWriter};
 use crate::winusb_host::{UsbDeviceMetadata, UsbPipeError, WinUsbHost};
-use airpods_protocol::ServiceToClient;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -558,6 +557,9 @@ fn transmit_aap_acl(
     }
     let result = usb.write_pipe(usb.meta.bulk_out_ep, acl);
     if matches!(result, Ok(n) if n == acl.len()) {
+        if let Ok(mut m) = mitm.lock() {
+            m.finish_bulk_write();
+        }
         return true;
     }
     if let Ok(mut m) = mitm.lock() {
@@ -698,6 +700,7 @@ fn run_urb_loop(
                     OutNext::Exit => break,
                 };
                 let mut tracked = false;
+                let mut avdtp_write = false;
                 if job.pipe_id == usb_out.meta.bulk_out_ep {
                     if job.data.len() > 64 {
                         let n = A2DP_OUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -721,6 +724,7 @@ fn run_urb_loop(
                     }
                     let diags = if let Ok(mut m) = mitm_out.lock() {
                         tracked = m.begin_windows_tx(&job.data);
+                        avdtp_write = tracked && m.awaiting_avdtp_write();
                         m.drain_diag_events()
                     } else {
                         Vec::new()
@@ -738,11 +742,21 @@ fn run_urb_loop(
                 }
 
                 let result = usb_out.write_pipe(job.pipe_id, &job.data);
-                if tracked
-                    && !matches!(result, Ok(n) if n == job.data.len())
-                    && let Ok(mut m) = mitm_out.lock()
-                {
-                    m.abort_tx();
+                let written = matches!(result, Ok(n) if n == job.data.len());
+                if tracked && let Ok(mut m) = mitm_out.lock() {
+                    if !written {
+                        m.abort_tx();
+                    } else if avdtp_write {
+                        m.complete_avdtp_write();
+                        m.finish_bulk_write();
+                        let diags = m.drain_diag_events();
+                        drop(m);
+                        for msg in diags {
+                            ipc_out.broadcast_diag(msg);
+                        }
+                    } else {
+                        m.finish_bulk_write();
+                    }
                 }
                 match result {
                     Ok(n) => {
@@ -927,7 +941,7 @@ fn run_urb_loop(
         }
     }
     if let Ok(mut m) = mitm.lock() {
-        m.reset_link();
+        m.reset_controller();
     }
     publish_mitm_status_throttled(&mitm, &ipc, true);
     device_lost.load(Ordering::Relaxed)
@@ -1125,7 +1139,7 @@ fn run_in_pipe_reader(
             {
                 let _ = w.write_hci_packet(HciDirection::Received, H4PacketType::AclData, slice);
             }
-            let (action, aap_frames, state_changed, wake_out, diags) =
+            let (action, state_changed, wake_out, diags) =
                 if let Ok(mut m) = mitm.lock() {
                     let prev = (
                         m.is_aap_open(),
@@ -1134,9 +1148,10 @@ fn run_in_pipe_reader(
                         m.last_disconnect_reason(),
                     );
                     let act = m.on_acl_rx(slice);
-                    let mut frames = Vec::new();
+                    // Queue frames before a target handoff can replace the
+                    // session and its replay cache. Pipe I/O runs elsewhere.
                     while let Some(f) = m.pop_inbound_aap() {
-                        frames.push(f);
+                        ipc.broadcast_aap_frame(&f);
                     }
                     let next = (
                         m.is_aap_open(),
@@ -1146,7 +1161,6 @@ fn run_in_pipe_reader(
                     );
                     (
                         act,
-                        frames,
                         prev != next,
                         m.has_pending_aap_tx(),
                         m.drain_diag_events(),
@@ -1154,7 +1168,6 @@ fn run_in_pipe_reader(
                 } else {
                     (
                         MitmAclRxAction::Forward,
-                        Vec::new(),
                         false,
                         false,
                         Vec::new(),
@@ -1162,9 +1175,6 @@ fn run_in_pipe_reader(
                 };
             if wake_out {
                 out_queue.notify_all();
-            }
-            for f in aap_frames {
-                ipc.broadcast_aap_frame(&f);
             }
             for msg in diags {
                 ipc.broadcast_diag(msg);
@@ -1281,19 +1291,7 @@ fn publish_mitm_status_throttled(mitm: &Arc<Mutex<L2capMitm>>, ipc: &IpcServer, 
     LAST_STATUS_PUBLISH_MS.store(now_ms, Ordering::Relaxed);
 
     if let Ok(m) = mitm.lock() {
-        ipc.broadcast_status(ServiceToClient::Status {
-            container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
-            ble_proximity: true,
-            le_scan_enabled: m.le_scan_enabled(),
-            last_disconnect_reason: m.last_disconnect_reason(),
-            aap_connected: m.is_aap_open(),
-            adapter_taken: true,
-            safe_mode: m.is_safe_mode(),
-            acl_handle: m.acl_handle(),
-            packets_rx: m.packets_rx,
-            packets_tx: m.packets_tx,
-            last_error: None,
-        });
+        ipc.broadcast_status(&m, None);
     }
 }
 

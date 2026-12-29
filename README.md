@@ -81,6 +81,7 @@ Preview the UI and animated case popup without AirPods connected:
 ## ✨ Features
 
 - **Native Windows 11 Taskbar Widget & Acrylic UI:**
+  - **Switch AirPods.** Click the headphone name at the top of the panel or choose **Switch AirPods** in the tray menu. Wake the pair you want, then select its row. The app reconnects its stereo endpoint if needed and makes it the Windows default output. Playback may pause briefly. Start Studio again on the new pair if desired.
   - **Docked left of the system tray (`^`):** live `L / R / Case` percentages, inline charging bolts (`L⚡ 100% · R 100%`), active Noise Control mode badge, 3 layout styles (`Compact`, `Minimal`, `Detailed`), auto-docking alongside other widgets, and automatic hide in fullscreen games.
   - **iOS/macOS Case Open Popup:** smooth layered Direct2D card with model-specific artwork, live charging rings, and instant dismissal when the lid closes.
   - **Win11 Acrylic Flyout:** 4 tabs (**Overview**, **H2**, **Studio**, **Settings**), English & Russian UI, live dark/light theme + Windows accent sync, and global hotkeys (`Ctrl+Alt+A` panel, `Ctrl+Alt+P` connect/disconnect, `Ctrl+Alt+N` cycle noise control).
@@ -157,6 +158,12 @@ Preview the UI and animated case popup without AirPods connected:
 ---
 
 ## 💡 Common Use Cases & FAQ
+
+**Switching between paired headphones** requires a matching app and Tier 1 service when the proxy is running. Both pairs must use the same adapter. The service releases the previous AAP channel and changes targets without restarting the adapter. Studio stops. Game Mode stays as selected. With the service stopped, the picker changes local monitoring and playback only. The choice lasts for the current session.
+
+If two pairs of the same model are detected, the app ignores anonymous BLE reports for that model for the rest of the session. Battery and wear readings then need the selected pair’s AAP link. Case lid popups from BLE stay off.
+
+Use **Refresh** after pairing in Windows. Only pairs with a verified model, Bluetooth address and unique audio container appear. If the target is asleep or busy on a call, wake it or end the call and retry. Applications pinned to a specific audio device may need their own output changed.
 
 <details>
 <summary><b>Click to expand common use cases, gaming safety & Bluetooth recovery</b></summary>

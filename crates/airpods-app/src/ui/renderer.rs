@@ -1,3 +1,5 @@
+mod devices;
+
 use crate::config::{AppConfig, AutoPauseMode, Language, WidgetMode, is_autostart_enabled};
 use crate::i18n::{
     auto_pause_label_for, click_speed_label, ear_state_label, hold_duration_label,
@@ -49,6 +51,7 @@ pub const DONATION_WALLETS: [(&str, &str); 4] = [
 pub enum FlyoutTab {
     #[default]
     Home,
+    Devices,
     H2,
     Studio,
     Settings,
@@ -57,6 +60,10 @@ pub enum FlyoutTab {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
+    ToggleDevicePicker,
+    RefreshDevices,
+    DevicePage(usize),
+    SelectDevice([u8; 16]),
     SelectTab(FlyoutTab),
     ToggleConnect,
     SetListeningMode(ListeningMode),
@@ -112,6 +119,7 @@ pub struct HitRegion {
 
 #[derive(Debug, Default)]
 pub struct UiState {
+    pub(super) picker: super::device_picker::Picker,
     pub(super) case_history: super::case_history::CaseHistory,
     pub tab: FlyoutTab,
     pub hit_regions: Vec<HitRegion>,
@@ -291,6 +299,7 @@ impl FlyoutRenderer {
 
             // 1. Header bar
             let pad = 16.0;
+            self.device_header(rt, w_dip, theme, ui);
             let is_closed = snap.is_case_closed_away();
             let is_linked = snap.is_actively_linked();
             let is_conn = is_linked && !is_closed && snap.audio_endpoint_active;
@@ -345,7 +354,7 @@ impl FlyoutRenderer {
                 D2D_RECT_F {
                     left: pad + 48.0,
                     top: 13.0,
-                    right: w_dip - 136.0,
+                    right: w_dip - if ui.picker.enabled { 155.0 } else { 136.0 },
                     bottom: 33.0,
                 },
                 theme.text_primary,
@@ -511,6 +520,7 @@ impl FlyoutRenderer {
 
             // 3. Tab body
             match ui.tab {
+                FlyoutTab::Devices => self.device_list(rt, w_dip, snap, cfg, theme, ui),
                 FlyoutTab::Home => {
                     self.render_home_tab(rt, w_dip, snap, cfg, theme, ui, prev_hover);
                 }
@@ -532,7 +542,11 @@ impl FlyoutRenderer {
             let hovered_action = prev_hover
                 .and_then(|idx| ui.hit_regions.get(idx))
                 .map(|hr| &hr.action);
-            let (hint_text, is_highlighted) = if let Some(act) = hovered_action
+            let (hint_text, is_highlighted) = if ui.picker.selecting.is_some() {
+                (s.picker_busy.to_owned(), true)
+            } else if ui.tab == FlyoutTab::Devices {
+                (ui.status_toast.clone().unwrap_or_else(|| s.picker_hint.into()), ui.status_toast.is_some())
+            } else if let Some(act) = hovered_action
                 && let Some(tip) = action_tooltip(act, cfg.language, is_conn)
             {
                 (tip.to_string(), true)
@@ -2829,7 +2843,8 @@ impl FlyoutRenderer {
 fn action_tooltip(action: &UiAction, lang: Language, is_connected: bool) -> Option<&'static str> {
     let s = tr(lang);
     match action {
-        UiAction::SelectTab(_) => None,
+        UiAction::ToggleDevicePicker | UiAction::SelectDevice(_) => Some(s.picker_hint),
+        UiAction::RefreshDevices | UiAction::DevicePage(_) | UiAction::SelectTab(_) => None,
         UiAction::ToggleConnect => Some(if is_connected {
             s.hint_disconnect
         } else {
@@ -2919,7 +2934,7 @@ unsafe fn draw_update_ring(rt: &ID2D1HwndRenderTarget, rect: D2D_RECT_F, elapsed
 }
 
 unsafe fn draw_rounded_card(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
     radius: f32,
     fill: D2D1_COLOR_F,
@@ -2956,7 +2971,7 @@ unsafe fn apply_ellipsis_trimming(dw: &IDWriteFactory, fmt: &IDWriteTextFormat) 
 }
 
 unsafe fn draw_str(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     fmt: &IDWriteTextFormat,
     text: &str,
     rect: D2D_RECT_F,

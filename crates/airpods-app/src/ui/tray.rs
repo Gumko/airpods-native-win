@@ -3,7 +3,7 @@ use crate::i18n::tr;
 use crate::ui::{
     IDM_ABOUT, IDM_AUTOSTART, IDM_CONNECT_TOGGLE, IDM_EXIT, IDM_OPEN, IDM_SET_DEFAULT_AUDIO,
     IDM_SHOW_TRAY, IDM_STUDIO, IDM_STYLE_COMPACT, IDM_STYLE_DETAILED, IDM_STYLE_MINIMAL,
-    IDM_TASKBAR_WIDGET,
+    IDM_TASKBAR_WIDGET, IDM_SWITCH_AIRPODS,
     TRAY_ICON_ID, WM_TRAY_ICON,
 };
 use airpods_protocol::AirPodsSnapshot;
@@ -149,7 +149,7 @@ impl TrayController {
         unsafe { Shell_NotifyIconGetRect(&id).ok() }
     }
 
-    pub fn show_context_menu(&self, snap: &AirPodsSnapshot, cfg: &AppConfig) {
+    pub fn show_context_menu(&self, snap: &AirPodsSnapshot, cfg: &AppConfig, allow_picker: bool) {
         let s = tr(cfg.language);
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
@@ -164,6 +164,9 @@ impl TrayController {
             };
 
             append(IDM_OPEN, s.menu_open, false);
+            if allow_picker {
+                append(IDM_SWITCH_AIRPODS, s.picker, false);
+            }
             append(
                 IDM_CONNECT_TOGGLE,
                 if snap.is_actively_linked()
