@@ -557,6 +557,9 @@ fn transmit_aap_acl(
     }
     let result = usb.write_pipe(usb.meta.bulk_out_ep, acl);
     if matches!(result, Ok(n) if n == acl.len()) {
+        if let Ok(mut m) = mitm.lock() {
+            m.finish_bulk_write();
+        }
         return true;
     }
     if let Ok(mut m) = mitm.lock() {
@@ -697,6 +700,7 @@ fn run_urb_loop(
                     OutNext::Exit => break,
                 };
                 let mut tracked = false;
+                let mut avdtp_write = false;
                 if job.pipe_id == usb_out.meta.bulk_out_ep {
                     if job.data.len() > 64 {
                         let n = A2DP_OUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -720,6 +724,7 @@ fn run_urb_loop(
                     }
                     let diags = if let Ok(mut m) = mitm_out.lock() {
                         tracked = m.begin_windows_tx(&job.data);
+                        avdtp_write = tracked && m.awaiting_avdtp_write();
                         m.drain_diag_events()
                     } else {
                         Vec::new()
@@ -737,11 +742,21 @@ fn run_urb_loop(
                 }
 
                 let result = usb_out.write_pipe(job.pipe_id, &job.data);
-                if tracked
-                    && !matches!(result, Ok(n) if n == job.data.len())
-                    && let Ok(mut m) = mitm_out.lock()
-                {
-                    m.abort_tx();
+                let written = matches!(result, Ok(n) if n == job.data.len());
+                if tracked && let Ok(mut m) = mitm_out.lock() {
+                    if !written {
+                        m.abort_tx();
+                    } else if avdtp_write {
+                        m.complete_avdtp_write();
+                        m.finish_bulk_write();
+                        let diags = m.drain_diag_events();
+                        drop(m);
+                        for msg in diags {
+                            ipc_out.broadcast_diag(msg);
+                        }
+                    } else {
+                        m.finish_bulk_write();
+                    }
                 }
                 match result {
                     Ok(n) => {
