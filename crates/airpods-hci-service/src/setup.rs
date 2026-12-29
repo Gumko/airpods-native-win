@@ -4,7 +4,7 @@
 //! Inno Setup installer never spawns `powershell.exe -ExecutionPolicy Bypass` or embeds
 //! `.ps1` scripts.
 
-use crate::watchdog;
+use crate::watchdog::{self, RestoreGoal};
 use std::ffi::OsString;
 use std::fs;
 use std::os::windows::ffi::OsStringExt;
@@ -216,9 +216,16 @@ fn wait_for_proxy_exit() -> Result<(), String> {
     Err("AirPods proxy or driver operation is still running. Stop it first.".into())
 }
 
-fn restore_native_bluetooth() -> Result<(), String> {
+fn restore_goal(action: SetupAction) -> RestoreGoal {
+    match action {
+        SetupAction::Prepare | SetupAction::BleOnly | SetupAction::Remove => RestoreGoal::SetupCleanup,
+        SetupAction::Install | SetupAction::Verify | SetupAction::Restore => RestoreGoal::Started,
+    }
+}
+
+fn restore_native_bluetooth(action: SetupAction) -> Result<(), String> {
     let _guard = watchdog::acquire_proxy_guard()?;
-    watchdog::restore_original_bluetooth_driver().map(|msg| {
+    watchdog::restore_bluetooth(restore_goal(action)).map(|msg| {
         println!("{msg}");
     })
 }
@@ -478,7 +485,7 @@ fn run_non_install(action: SetupAction) -> Result<(), String> {
     }
     wait_for_proxy_exit()?;
     if existed || action == SetupAction::Restore {
-        restore_native_bluetooth()?;
+        restore_native_bluetooth(action)?;
     }
     if matches!(action, SetupAction::BleOnly | SetupAction::Remove)
         && let Some(ref handle) = svc
@@ -603,7 +610,7 @@ fn run_install_or_verify(action: SetupAction) -> Result<(), i32> {
         if action == SetupAction::Verify {
             stop_service_and_wait(&svc)?;
             wait_for_proxy_exit()?;
-            restore_native_bluetooth()?;
+            restore_native_bluetooth(action)?;
             start_service_and_wait(&svc)?;
             println!("Verified SCM start, stop, native driver and restart");
         }
@@ -618,7 +625,7 @@ fn run_install_or_verify(action: SetupAction) -> Result<(), i32> {
         let stopped = wait_for_proxy_exit();
         print_last_service_error(&state_dir);
         eprintln!("{e}");
-        if let Err(re) = stopped.and_then(|_| restore_native_bluetooth()) {
+        if let Err(re) = stopped.and_then(|_| restore_native_bluetooth(action)) {
             eprintln!("Warning: failed to restore native Bluetooth: {re}");
         }
         return Err(1);
@@ -649,6 +656,17 @@ pub fn run_setup(action: SetupAction) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_removal_and_upgrade_cleanup_accept_a_disabled_native_adapter() {
+        use SetupAction::*;
+        for action in [Prepare, BleOnly, Remove] {
+            assert_eq!(restore_goal(action), RestoreGoal::SetupCleanup);
+        }
+        for action in [Install, Restore, Verify] {
+            assert_eq!(restore_goal(action), RestoreGoal::Started);
+        }
+    }
 
     #[test]
     fn parses_all_setup_actions_case_insensitively() {

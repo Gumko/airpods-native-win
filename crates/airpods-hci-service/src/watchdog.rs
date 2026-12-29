@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_PROB, CM_PROB_FAILED_ADD, CR_SUCCESS,
+    CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_PROB, CM_PROB_DISABLED, CM_PROB_FAILED_ADD, CR_SUCCESS,
     DN_HAS_PROBLEM, DN_STARTED, DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DI_QUIETINSTALL, DIGCF_ALLCLASSES, DIGCF_PRESENT,
     DIIDFLAG_INSTALLNULLDRIVER, DIINSTALLDEVICE_FLAGS, DiInstallDevice, SP_DEVINFO_DATA,
     SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W, SPDIT_CLASSDRIVER,
@@ -938,14 +938,43 @@ fn verify_native_adapter(
 /// Restore only the saved physical adapter. A successful PnP rescan alone does not
 /// prove the radio is back on its native service.
 pub fn restore_original_bluetooth_driver() -> Result<String, String> {
+    restore_bluetooth(RestoreGoal::Started)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreGoal {
+    Started,
+    SetupCleanup,
+}
+
+impl RestoreGoal {
+    fn leave_disabled(self, current: &DetectedUsbBtAdapter) -> bool {
+        self == Self::SetupCleanup
+            && current.current_service.eq_ignore_ascii_case("BTHUSB")
+            && current.health == AdapterHealth::Problem(CM_PROB_DISABLED.0)
+    }
+}
+
+pub fn restore_bluetooth(goal: RestoreGoal) -> Result<String, String> {
     let current = discover_usb_bt_adapter().ok_or("No USB Bluetooth adapter found to restore")?;
-    let Some(backup) = optional_backup()? else {
+    let saved = optional_backup()?;
+    if let Some(backup) = &saved {
+        backup.require_instance(&current)?;
+    }
+    if goal.leave_disabled(&current) {
+        // Code 22 is a user choice. Remove our registry override if needed,
+        // without recreating the disabled devnode or powering on the radio.
+        if let Some(backup) = &saved {
+            clear_device_security_property(&backup.instance_id)?;
+        }
+        return Ok("Native BTHUSB driver is bound. Bluetooth remains disabled.".into());
+    }
+    let Some(backup) = saved else {
         if current.current_service.eq_ignore_ascii_case("BTHUSB") && current.health == AdapterHealth::Started {
             return Ok("Bluetooth is already on the native driver with no backup to restore".into());
         }
         return Err(format!("Bluetooth health {:?}. No saved adapter to restore.", current.health));
     };
-    backup.require_instance(&current)?;
     let instance_id = &backup.instance_id;
     let mut cleanup_error = None;
     if current.current_service.eq_ignore_ascii_case("BTHUSB") {
@@ -1294,6 +1323,25 @@ mod tests {
             original_provider: "Qualcomm".into(),
             crash_timestamps: Vec::new(),
             code31_restart_attempted: false,
+        }
+    }
+
+    #[test]
+    fn only_setup_cleanup_can_leave_user_disabled_native_bluetooth_off() {
+        use AdapterHealth::*;
+        for (service, health, allowed) in [
+            ("bthusb", Problem(22), true),
+            ("WinUSB", Problem(22), false),
+            ("", Problem(22), false),
+            ("BTHUSB", Problem(31), false),
+            ("BTHUSB", Problem(43), false),
+            ("BTHUSB", Starting, false),
+            ("BTHUSB", Unknown, false),
+        ] {
+            let mut adapter = sample_adapter(RADIO, service);
+            adapter.health = health;
+            assert_eq!(RestoreGoal::SetupCleanup.leave_disabled(&adapter), allowed);
+            assert!(!RestoreGoal::Started.leave_disabled(&adapter));
         }
     }
 
