@@ -13,7 +13,7 @@ use crate::l2cap_mitm::L2capMitm;
 use crate::pcap::PcapNgWriter;
 use crate::usbip_server::{AapTxWaker, UsbipEpochOutcome};
 use crate::watchdog::{
-    DetectedUsbBtAdapter, bind_adapter_to_inbox_winusb, clear_watchdog_strikes, detach_usbip_all,
+    DetectedUsbBtAdapter, bind_adapter_to_inbox_winusb, detach_usbip_all,
     disable_virtual_bt_selective_suspend, discover_usb_bt_adapter, find_usbip_exe, load_backup,
     probe_inbox_winusb_driver_nodes, record_watchdog_strike_or_trip,
     restore_original_bluetooth_driver,
@@ -72,6 +72,7 @@ fn print_status() {
             println!("  InstanceId     : {}", a.instance_id);
             println!("  HardwareId     : {}", a.hardware_id);
             println!("  Active Service : {}", a.current_service);
+            println!("  PnP health     : {:?}", a.health);
             println!(
                 "  Active INF     : {} ({})",
                 a.current_inf, a.current_provider
@@ -184,21 +185,14 @@ fn open_winusb_with_reenum_grace(
             return Err("Service stopping".into());
         }
         if let Some(cur) = discover_usb_bt_adapter() {
-            if !cur.current_service.eq_ignore_ascii_case("WINUSB") {
+            if !cur.instance_id.eq_ignore_ascii_case(expected_instance_id) {
+                last_err = format!("Waiting for the original USB instance {expected_instance_id}");
+            } else if !cur.current_service.eq_ignore_ascii_case("WINUSB") {
                 last_err = format!(
                     "Physical Bluetooth USB adapter ({}) is bound to '{}' instead of WinUSB",
                     cur.instance_id, cur.current_service
                 );
             } else {
-                if !cur
-                    .instance_id
-                    .eq_ignore_ascii_case(expected_instance_id)
-                {
-                    eprintln!(
-                        "[watchdog] Bluetooth USB instance id changed: {expected_instance_id} -> {}",
-                        cur.instance_id
-                    );
-                }
                 match WinUsbHost::open_by_instance_id(&cur.instance_id) {
                     Ok(host) => return Ok((Arc::new(host), cur)),
                     Err(e) => last_err = e,
@@ -268,9 +262,6 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
             switched_driver = true;
             // Give PnP a brief moment to enable the WinUSB device interface
             thread::sleep(Duration::from_millis(800));
-            if let Some(refreshed) = discover_usb_bt_adapter() {
-                adapter = refreshed;
-            }
         } else {
             return Err(format!(
                 "Adapter {} is currently bound to '{}' (not WinUSB yet).\n\
@@ -370,7 +361,7 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
         }
     });
 
-    let mut expected_instance_id = adapter.instance_id.clone();
+    let expected_instance_id = adapter.instance_id.clone();
     let mut first_epoch = true;
     let mut consecutive_failures = 0usize;
     let mut fatal_err: Option<String> = None;
@@ -410,7 +401,6 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
                 }
             };
         adapter = refreshed_adapter;
-        expected_instance_id = adapter.instance_id.clone();
 
         if first_epoch {
             println!(
@@ -587,7 +577,6 @@ fn run_console(pcap_path: Option<PathBuf>, auto_takeover: bool) -> Result<(), St
     if let Some(err) = fatal_err {
         return Err(err);
     }
-    clear_watchdog_strikes();
     Ok(())
 }
 
