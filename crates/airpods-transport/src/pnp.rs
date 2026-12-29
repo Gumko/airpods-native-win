@@ -19,8 +19,18 @@ pub struct PairedAirPodsInfo {
     pub container: Option<[u8; 16]>,
     pub bt_address: u64,
     pub product_id: Option<u16>,
+    /// Only true for a PID obtained from this Classic address's own PnP nodes.
+    pub product_id_matches_address: bool,
     pub classic_connected: bool,
     pub aap_service_present: bool,
+}
+
+impl PairedAirPodsInfo {
+    /// Anonymous PnP entries may identify a model for display, but cannot
+    /// authorize device-specific commands on a Classic Bluetooth link.
+    pub fn link_product_id(&self) -> Option<u16> {
+        self.product_id.filter(|_| self.bt_address != 0 && self.product_id_matches_address)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +50,7 @@ struct ClassicBtDevice {
 #[derive(Debug, Clone, Default)]
 struct PnpAggregate {
     product_id: Option<u16>,
+    conflicting_models: bool,
     aap_service_present: bool,
 }
 
@@ -111,9 +122,17 @@ fn select_best_airpods(
     let mut anon_pnp: Vec<&ApplePnpEntry> = Vec::new();
 
     for entry in pnp_entries {
-        if let Some(addr) = entry.bt_address {
+        if let Some(addr) = entry.bt_address.filter(|&addr| addr != 0) {
             let agg = by_addr.entry(addr).or_default();
-            if agg.product_id.is_none() || (!is_known_airpods_pid(agg.product_id) && is_known_airpods_pid(entry.product_id)) {
+            if is_known_airpods_pid(agg.product_id)
+                && is_known_airpods_pid(entry.product_id)
+                && agg.product_id != entry.product_id
+            {
+                agg.conflicting_models = true;
+                agg.product_id = None;
+            } else if !agg.conflicting_models
+                && (agg.product_id.is_none() || is_known_airpods_pid(entry.product_id))
+            {
                 agg.product_id = entry.product_id;
             }
             agg.aap_service_present |= entry.is_aap;
@@ -122,7 +141,8 @@ fn select_best_airpods(
         }
     }
 
-    // Never combine a model from one anonymous node with AAP from another.
+    // Keep upstream's single-model hint for ranking and filtering BLE reports.
+    // Never grant access to model-specific commands based on this hint.
     let mut ids = anon_pnp.iter()
         .filter(|e| e.is_aap || is_known_airpods_pid(e.product_id))
         .filter_map(|e| e.product_id);
@@ -142,6 +162,7 @@ fn select_best_airpods(
                 name: dev.name.clone(),
                 bt_address: dev.bt_address,
                 product_id: agg.product_id,
+                product_id_matches_address: agg.product_id.is_some(),
                 classic_connected: dev.connected,
                 aap_service_present: agg.aap_service_present,
             });
@@ -151,6 +172,7 @@ fn select_best_airpods(
                 name: dev.name.clone(),
                 bt_address: dev.bt_address,
                 product_id: fallback_anon_pid,
+                product_id_matches_address: false,
                 classic_connected: dev.connected,
                 aap_service_present: fallback_anon_aap,
             });
@@ -168,6 +190,7 @@ fn select_best_airpods(
             name: "AirPods".to_string(),
             bt_address: addr,
             product_id: agg.product_id,
+            product_id_matches_address: agg.product_id.is_some(),
             classic_connected: false,
             aap_service_present: agg.aap_service_present,
         })
@@ -177,6 +200,7 @@ fn select_best_airpods(
                 name: "AirPods".to_string(),
                 bt_address: 0,
                 product_id: Some(pid),
+                product_id_matches_address: false,
                 classic_connected: false,
                 aap_service_present: e.is_aap,
             })
@@ -223,7 +247,7 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
                     };
                     let mut kind = DEVPROPTYPE::default();
                     let mut bytes = [0; 16];
-                    if let Some(addr) = entry.bt_address
+                    if let Some(addr) = entry.bt_address.filter(|&addr| addr != 0)
                         && SetupDiGetDevicePropertyW(
                             dev_info,
                             &dev_data,
@@ -298,6 +322,80 @@ pub fn discover_paired_airpods() -> Option<PairedAirPodsInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_hint_filters_neighbors_without_authorizing_studio() {
+        use airpods_protocol::{FusionConfig, TelemetryFusion, parse_proximity_pairing};
+        use std::time::{Duration, Instant};
+
+        let bt = ClassicBtDevice { name: "AirPods".into(), bt_address: 1, connected: true };
+        let hint = ApplePnpEntry { bt_address: None, product_id: Some(0x2027), is_aap: true };
+        let pair = select_best_airpods(&[hint], &[bt]).unwrap();
+        assert_eq!(pair.link_product_id(), None);
+        let mut fusion = TelemetryFusion::new(FusionConfig::default());
+        fusion.select_device(pair.bt_address, pair.container);
+        fusion.update_pnp(Some(pair.name), pair.product_id, pair.classic_connected, pair.aap_service_present);
+        let now = Instant::now();
+        let packet = |lo| parse_proximity_pairing(&[1, lo, 0x20, 2, 0x80, 0, 8, 0]).unwrap();
+        assert!(fusion.ingest_ble(&packet(0x19), -50, now).is_none());
+        assert!(fusion.ingest_ble(&packet(0x27), -45, now + Duration::from_millis(150)).is_some());
+        assert_eq!(fusion.snapshot(now + Duration::from_secs(1)).model, AirPodsModel::AirPodsPro3);
+    }
+
+    #[test]
+    fn connected_pair_with_one_model_hint_beats_renamed_offline_aap() {
+        let bt = [
+            ClassicBtDevice { name: "AirPods".into(), bt_address: 1, connected: true },
+            ClassicBtDevice { name: "Headphones".into(), bt_address: 2, connected: false },
+        ];
+        for address in [None, Some(0)] {
+            let entries = [
+                ApplePnpEntry { bt_address: address, product_id: Some(0x2027), is_aap: true },
+                ApplePnpEntry { bt_address: Some(2), product_id: Some(0x202d), is_aap: true },
+            ];
+            let pair = select_best_airpods(&entries, &bt).unwrap();
+            assert_eq!(pair.bt_address, 1);
+            assert_eq!(pair.product_id, Some(0x2027));
+            assert_eq!(pair.link_product_id(), None);
+        }
+    }
+
+    #[test]
+    fn model_specific_commands_require_an_unambiguous_address_match() {
+        let entry = |bt_address, pid| ApplePnpEntry {
+            bt_address,
+            product_id: Some(pid),
+            is_aap: true,
+        };
+        let bt = [
+            ClassicBtDevice {
+                name: "AirPods Pro 3".into(),
+                bt_address: 1,
+                connected: false,
+            },
+            ClassicBtDevice {
+                name: "AirPods Pro 2".into(),
+                bt_address: 2,
+                connected: true,
+            },
+        ];
+        let anonymous = [entry(None, 0x2027), entry(None, 0x2024)];
+        let selected = select_best_airpods(&anonymous, &bt).unwrap();
+        assert_eq!(selected.bt_address, 2);
+        assert_eq!(selected.product_id, None);
+        assert!(!selected.aap_service_present);
+        let unlinked = select_best_airpods(&anonymous, &[]).unwrap();
+        assert_eq!(unlinked.link_product_id(), None);
+
+        let linked = |entries: &[ApplePnpEntry]| {
+            select_best_airpods(entries, &bt).unwrap().link_product_id()
+        };
+        let matched = [entry(None, 0x2027), entry(Some(2), 0x2024)];
+        assert_eq!(linked(&matched), Some(0x2024));
+        assert_eq!(linked(&[entry(Some(2), 0x2027)]), Some(0x2027));
+        let conflict = [entry(Some(2), 0x2027), entry(Some(2), 0x2024), entry(Some(2), 0x2027)];
+        assert_eq!(linked(&conflict), None);
+    }
 
     #[test]
     fn prefers_aap_sdp_and_connected_airpods_over_first_apple_pnp_entry() {

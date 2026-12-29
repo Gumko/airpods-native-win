@@ -1,10 +1,11 @@
 //! Native AirPods Studio protocol codecs: RTBuddy `devmotion6` protobuf parser,
-//! AAC-ELD (`0x58`) access-unit extractor, quaternion head tracker, and OpenTrack UDP packer.
+//! AAC-ELD (`0x58`) access-unit extractor, quaternion head tracker, and OpenTrack / OSC output.
 
 pub const AAP_MIC_HEADER: [u8; 8] = [0x04, 0x00, 0x04, 0x00, 0x58, 0x00, 0x01, 0x00];
 pub const AAP_RTBUDDY_PREFIX: [u8; 10] = [0x04, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00, 0x10, 0x00];
 pub const AAC_ELD_ASC: [u8; 4] = [0xF8, 0xE6, 0x30, 0x00];
 pub const OPENTRACK_DEFAULT_ADDR: &str = "127.0.0.1:4242";
+pub const OSC_DEFAULT_ADDR: &str = "127.0.0.1:8000";
 pub const MAX2_MOTION_SERVICE: u8 = 6;
 pub const MAX2_MOTION_POLL: [u8; 6] = [4, 0, 4, 0, 0x56, 0];
 
@@ -327,15 +328,45 @@ impl Quat {
         let x_rad = r21.atan2(r22);
         [z_rad.to_degrees(), y_rad.to_degrees(), x_rad.to_degrees()]
     }
+
+    /// In right/forward/up coordinates the Dolby receiver reconstructs the
+    /// physical pose as Ry(roll) Rx(pitch) Rz(yaw). At a pole, fold roll into yaw.
+    fn dolby_ypr(self) -> [f32; 3] {
+        let Self { x, y, z, w } = self.normalized();
+        let sin_pitch = (2.0 * (w * x - y * z)).clamp(-1.0, 1.0);
+        let (yaw, roll) = if sin_pitch.abs() >= 1.0 - 1e-12 {
+            (
+                (2.0 * (w * z - x * y)).atan2(1.0 - 2.0 * (y * y + z * z)),
+                0.0,
+            )
+        } else {
+            (
+                (2.0 * (x * y + w * z)).atan2(1.0 - 2.0 * (x * x + z * z)),
+                (2.0 * (x * z + w * y)).atan2(1.0 - 2.0 * (x * x + y * y)),
+            )
+        };
+        [yaw, sin_pitch.asin(), roll].map(|v| v.to_degrees() as f32)
+    }
 }
 
 fn wrap_deg(a: f64) -> f64 {
     (a + 180.0).rem_euclid(360.0) - 180.0
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct HeadPose {
+    /// Smoothed OpenTrack angles also used by the Studio UI and Spatial.
+    pub angles_deg: [f64; 3],
+    /// Fresh calibrated sample for an OSC receiver with its own smoothing.
+    pub osc_ypr: Option<[f32; 3]>,
+}
+
 /// Device-relative Q15 quaternion head-pose tracker producing neutral-centered OpenTrack `[yaw, pitch, roll]` degrees.
 #[derive(Debug, Clone)]
 pub struct HeadTracker {
+    // The proxy binds a Studio pipe to one verified pair until it closes.
+    product_id: Option<u16>,
+    primary_is_left: Option<bool>,
     home: Option<Quat>,
     basis: Quat,
     calibration: Vec<Quat>,
@@ -352,7 +383,13 @@ impl Default for HeadTracker {
 
 impl HeadTracker {
     pub fn new() -> Self {
+        Self::for_product_id(None)
+    }
+
+    pub fn for_product_id(product_id: Option<u16>) -> Self {
         Self {
+            product_id,
+            primary_is_left: None,
             home: None,
             basis: Quat::from_z_rotation(0.0),
             calibration: Vec::with_capacity(20),
@@ -363,11 +400,45 @@ impl HeadTracker {
     }
 
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self {
+            primary_is_left: self.primary_is_left,
+            ..Self::for_product_id(self.product_id)
+        };
+    }
+
+    pub fn osc_uses_primary_pod(&self) -> bool {
+        self.product_id == Some(crate::AirPodsModel::AirPodsPro3.product_id())
+    }
+
+    /// Returns true on the first report or a role change. Keep the shared
+    /// yaw reference and OpenTrack filter even if the report arrives late.
+    pub fn set_primary_pod(&mut self, primary_is_left: bool) -> bool {
+        let changed = self.primary_is_left.replace(primary_is_left) != Some(primary_is_left);
+        if changed && self.osc_uses_primary_pod() && self.home.is_none() {
+            // A partial calibration can span two different sensor mountings.
+            // Keep the warm-up count, but collect a full window on this side.
+            self.calibration.clear();
+        }
+        changed
+    }
+
+    fn set_home(&mut self, home: Quat) {
+        let lateral = home.rotate_vec([0.0, 0.0, 1.0]);
+        self.basis = Quat::from_z_rotation((-lateral[0]).atan2(lateral[1]));
+        self.home = Some(home);
+        // The spike filter must compare the next pose against the new origin.
+        self.angles = [0.0; 3];
+        self.spike_streak = 0;
     }
 
     /// Feeds one Q15 XYZ sample. Returns `Some([yaw, pitch, roll])` in degrees once calibrated.
     pub fn update(&mut self, xyz: [i16; 3]) -> Option<[f64; 3]> {
+        self.update_pose(xyz, None).map(|pose| pose.angles_deg)
+    }
+
+    /// Update calibration once for both outputs. Pass the active RTBuddy
+    /// service when OSC is enabled to select the physical sensor mounting.
+    pub fn update_pose(&mut self, xyz: [i16; 3], osc_service: Option<u8>) -> Option<HeadPose> {
         let ([vx, vy, vz], norm) = q15_vector(xyz)?;
         let orientation = Quat {
             x: vx,
@@ -386,11 +457,7 @@ impl HeadTracker {
             if self.calibration.len() < 20 {
                 return None;
             }
-            let home = Quat::mean(&self.calibration);
-            let lateral = home.rotate_vec([0.0, 0.0, 1.0]);
-            self.basis = Quat::from_z_rotation((-lateral[0]).atan2(lateral[1]));
-            self.home = Some(home);
-            self.spike_streak = 0;
+            self.set_home(Quat::mean(&self.calibration));
         }
 
         let home = self.home?;
@@ -411,21 +478,53 @@ impl HeadTracker {
         if max_step > MAX_STEP_DEG {
             self.spike_streak += 1;
             if self.spike_streak >= SWAP_CONFIRM_FRAMES {
-                let lateral = orientation.rotate_vec([0.0, 0.0, 1.0]);
-                self.basis = Quat::from_z_rotation((-lateral[0]).atan2(lateral[1]));
-                self.home = Some(orientation);
-                // Old angles no longer refer to this basis and can trip the spike gate forever.
-                self.angles = [0.0; 3];
-                self.spike_streak = 0;
+                self.set_home(orientation);
             }
-            return Some(self.angles);
+            return Some(HeadPose {
+                angles_deg: self.angles,
+                osc_ypr: None,
+            });
         }
 
         self.spike_streak = 0;
         for (angle, delta) in self.angles.iter_mut().zip(diff) {
             *angle = wrap_deg(*angle + 0.45 * delta);
         }
-        Some(self.angles)
+        let osc_ypr = match osc_service {
+            Some(MAX2_MOTION_SERVICE) => {
+                // The Max sensor is fixed to the headband. Express the local
+                // rotation in listener axes (-Z, X, -Y).
+                let q = home.inv().mul(orientation);
+                Some(Quat {
+                    x: -q.z,
+                    y: q.x,
+                    z: -q.y,
+                    w: q.w,
+                })
+            }
+            Some(14..=16) => {
+                // Pro 3's lateral reference follows the primary pod. The two
+                // mountings differ by a half turn around up. Keep the previous
+                // Pro 3 mapping until the first role report on this link.
+                let (x, y) = if self.osc_uses_primary_pod() && self.primary_is_left.unwrap_or(true) {
+                    (-delta.y, delta.x)
+                } else {
+                    (delta.y, -delta.x)
+                };
+                Some(Quat {
+                    x,
+                    y,
+                    z: delta.z,
+                    w: delta.w,
+                })
+            }
+            _ => None,
+        }
+        .map(Quat::dolby_ypr);
+        Some(HeadPose {
+            angles_deg: self.angles,
+            osc_ypr,
+        })
     }
 }
 
@@ -436,6 +535,15 @@ pub fn encode_opentrack_udp(angles: [f64; 3]) -> [u8; 48] {
     for (i, v) in vals.iter().enumerate() {
         out[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
     }
+    out
+}
+
+/// One OSC message per datagram: two padded strings and three big-endian
+/// float32 angles in degrees (yaw, pitch, roll).
+pub fn encode_osc_ypr(angles: [f32; 3]) -> [u8; 28] {
+    let mut out = [0; 28];
+    out[..16].copy_from_slice(b"/ypr\0\0\0\0,fff\0\0\0\0");
+    out[16..].copy_from_slice(angles.map(f32::to_be_bytes).as_flattened());
     out
 }
 
@@ -621,6 +729,236 @@ mod tests {
 
         frame.push(0x99); // trailing partial header
         assert!(parse_aac_eld_access_units(&frame).is_err());
+    }
+
+    #[test]
+    fn osc_message_matches_the_dolby_compound_pose_fixture() {
+        let wire = encode_osc_ypr([10.5, -3.25, 1.0]);
+        assert_eq!(&wire[..16], b"/ypr\0\0\0\0,fff\0\0\0\0");
+        assert_eq!(
+            &wire[16..],
+            &[0x41, 0x28, 0, 0, 0xc0, 0x50, 0, 0, 0x3f, 0x80, 0, 0]
+        );
+        // MacinDecode's OSC receiver fixture: physical ZXY (35°, 25°, -10°).
+        let q = Quat::from_z_rotation(35_f64.to_radians())
+            .mul(tilt(25.0, 0.0))
+            .mul(tilt(0.0, -10.0));
+        let expected = [0x4208_d82b, 0x41d1_19fb, 0x40c5_6aef].map(f32::from_bits);
+        for (angle, reference) in q.dolby_ypr().into_iter().zip(expected) {
+            assert!((angle - reference).abs() < 0.001);
+        }
+    }
+
+    fn tilt(pitch: f64, roll: f64) -> Quat {
+        let (sp, cp) = (pitch.to_radians() / 2.0).sin_cos();
+        let (sr, cr) = (roll.to_radians() / 2.0).sin_cos();
+        Quat {
+            x: sp * cr,
+            y: sr * cp,
+            z: -sp * sr,
+            w: cp * cr,
+        }
+    }
+
+    fn q15(q: Quat) -> [i16; 3] {
+        let scale = if q.w < 0.0 { -32768.0 } else { 32768.0 };
+        [q.x, q.y, q.z].map(|n| (n * scale).round() as i16)
+    }
+
+    #[test]
+    fn dolby_ypr_preserves_rotation_at_both_pitch_poles() {
+        for pitch in [-90.0, 90.0] {
+            let q = tilt(pitch, -23.0).mul(Quat::from_z_rotation(37_f64.to_radians()));
+            let [y, p, r] = q.dolby_ypr().map(f64::from);
+            assert_eq!(r, 0.0);
+            let recovered = tilt(p, r).mul(Quat::from_z_rotation(y.to_radians()));
+            assert!((q.inv().mul(recovered).w.abs() - 1.0).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn osc_uses_the_calibrated_mount_and_does_not_change_opentrack() {
+        let pose = tilt(12.0, -8.0).mul(Quat::from_z_rotation(23_f64.to_radians()));
+        for service in [6, 14, 15, 16] {
+            let mut t = HeadTracker::new();
+            let home = Quat::from_z_rotation(32_f64.to_radians()).mul(tilt(0.0, 75.0));
+            for _ in 0..31 {
+                assert!(t.update_pose(q15(home), Some(service)).is_none());
+            }
+            let center = t.update_pose(q15(home), Some(service)).unwrap();
+            assert!(center.osc_ypr.unwrap().iter().all(|a| a.abs() < 0.01));
+            let moved = if service == 6 {
+                home.mul(Quat {
+                    x: pose.y,
+                    y: -pose.z,
+                    z: -pose.x,
+                    w: pose.w,
+                })
+            } else {
+                let lateral = Quat::from_z_rotation(32_f64.to_radians());
+                lateral.mul(pose).mul(lateral.inv()).mul(home)
+            };
+            let mut legacy = t.clone();
+            let both = t.update_pose(q15(moved), Some(service)).unwrap();
+            assert_eq!(legacy.update(q15(moved)).unwrap(), both.angles_deg);
+            for (value, expected) in both.osc_ypr.unwrap().into_iter().zip([23.0, 12.0, -8.0]) {
+                assert!(
+                    (value - expected).abs() < 0.02,
+                    "service {service}: {value}"
+                );
+            }
+            assert!(t.update_pose([0; 3], Some(service)).is_none());
+            t.reset();
+            assert!(t.update_pose(q15(moved), Some(service)).is_none());
+        }
+    }
+
+    #[test]
+    fn pro3_osc_maps_up_and_right_tilt_without_reversing_yaw_or_opentrack() {
+        for left in [true, false] {
+            check_pro3_mount(left);
+        }
+    }
+
+    fn check_pro3_mount(left: bool) {
+        // Define listener motion independently of the calibration basis.
+        let home = tilt(0.0, if left { -75.0 } else { 75.0 });
+        let mut pro3 = HeadTracker::for_product_id(Some(0x2027));
+        assert!(pro3.set_primary_pod(left));
+        for service in 14..=16 {
+            for [yaw, pitch, roll] in [
+                [0.0_f64, 25.0, 0.0],
+                [0.0, -25.0, 0.0],
+                [0.0, 0.0, 20.0],
+                [0.0, 0.0, -20.0],
+                [35.0, 0.0, 0.0],
+                [-30.0, 15.0, -12.0],
+            ] {
+                pro3.reset();
+                let mut other = HeadTracker::for_product_id(Some(0x2024));
+                other.set_primary_pod(left);
+                for _ in 0..32 {
+                    pro3.update_pose(q15(home), None);
+                    other.update_pose(q15(home), None);
+                }
+                let motion = tilt(pitch, roll).mul(Quat::from_z_rotation(yaw.to_radians()));
+                let xyz = q15(motion.mul(home));
+                let corrected = pro3.update_pose(xyz, Some(service)).unwrap();
+                let legacy = other.update_pose(xyz, Some(service)).unwrap();
+                assert_eq!(corrected.angles_deg, legacy.angles_deg);
+                let new = corrected.osc_ypr.unwrap();
+                let old = legacy.osc_ypr.unwrap();
+                assert_eq!(new, if left { [old[0], -old[1], -old[2]] } else { old });
+                let packet = encode_osc_ypr(new);
+                for (&bytes, expected) in packet[16..].as_chunks::<4>().0.iter().zip([yaw, pitch, roll]) {
+                    let degrees = f32::from_be_bytes(bytes);
+                    assert!((f64::from(degrees) - expected).abs() < 0.02);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pro3_calibration_never_averages_samples_from_opposite_ears() {
+        for first_left in [true, false] {
+            let mut tracker = HeadTracker::for_product_id(Some(0x2027));
+            let neutral = |left| q15(tilt(0.0, if left { -75.0 } else { 75.0 }));
+            tracker.set_primary_pod(first_left);
+            for _ in 0..17 {
+                assert!(tracker.update_pose(neutral(first_left), None).is_none());
+            }
+            let left = !first_left;
+            assert!(tracker.set_primary_pod(left));
+            for _ in 0..19 {
+                assert!(!tracker.set_primary_pod(left));
+                assert!(tracker.update_pose(neutral(left), Some(16)).is_none());
+            }
+            let center = tracker.update_pose(neutral(left), Some(16)).unwrap();
+            assert!(center.osc_ypr.unwrap().iter().all(|a| a.abs() < 0.01));
+            assert!(center.angles_deg.iter().all(|a| a.abs() < 0.01));
+        }
+    }
+
+    #[test]
+    fn pro3_osc_follows_late_and_changing_primary_reports_without_resetting_yaw() {
+        let mut tracker = HeadTracker::for_product_id(Some(0x2027));
+        let home = tilt(0.0, 75.0);
+        for _ in 0..32 {
+            tracker.update(q15(home));
+        }
+        let motion = tilt(15.0, -10.0).mul(Quat::from_z_rotation(25_f64.to_radians()));
+        let xyz = q15(motion.mul(home));
+        let mut baseline = tracker.clone();
+        let first = tracker.update_pose(xyz, Some(16)).unwrap().osc_ypr.unwrap();
+        baseline.update(xyz);
+        for left in [false, true, false] {
+            assert!(tracker.set_primary_pod(left));
+            assert!(!tracker.set_primary_pod(left));
+            let pose = tracker.update_pose(xyz, Some(16)).unwrap();
+            assert_eq!(pose.angles_deg, baseline.update(xyz).unwrap());
+            let sign = if left { 1.0 } else { -1.0 };
+            assert_eq!(pose.osc_ypr, Some([first[0], sign * first[1], sign * first[2]]));
+        }
+    }
+
+    #[test]
+    fn pro3_osc_recovers_the_same_pose_after_the_primary_mount_swaps() {
+        let mut tracker = HeadTracker::for_product_id(Some(0x2027));
+        let motion = tilt(15.0, -10.0).mul(Quat::from_z_rotation(25_f64.to_radians()));
+        for left in [true, false, true] {
+            tracker.set_primary_pod(left);
+            let home = tilt(0.0, if left { -75.0 } else { 75.0 });
+            for _ in 0..32 {
+                tracker.update_pose(q15(home), Some(16));
+            }
+            let moved = tracker.update_pose(q15(motion.mul(home)), Some(16)).unwrap();
+            for (value, expected) in moved.osc_ypr.unwrap().into_iter().zip([25.0, 15.0, -10.0]) {
+                assert!((value - expected).abs() < 0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn osc_skips_spikes_and_unknown_mounts() {
+        let mut t = HeadTracker::new();
+        let neutral = [0, 0, 8000];
+        for _ in 0..32 {
+            t.update(neutral);
+        }
+        assert!(t.update_pose(neutral, Some(99)).unwrap().osc_ypr.is_none());
+        assert!(
+            t.update_pose([0, 0, -28000], Some(16))
+                .unwrap()
+                .osc_ypr
+                .is_none()
+        );
+        assert!(t.update_pose(neutral, Some(16)).unwrap().osc_ypr.is_some());
+    }
+
+    #[test]
+    fn osc_resumes_after_a_bud_swap_while_looking_sideways() {
+        let mut tracker = HeadTracker::new();
+        let sample = |yaw: f64| {
+            q15(Quat::from_z_rotation(yaw.to_radians()).mul(tilt(0.0, 75.0)))
+        };
+        for _ in 0..32 {
+            tracker.update_pose(sample(0.0), Some(16));
+        }
+        for yaw in 1..=80 {
+            let pose = tracker.update_pose(sample(f64::from(yaw)), Some(16)).unwrap();
+            assert!(pose.osc_ypr.is_some());
+        }
+        assert!(tracker.angles[0].abs() > MAX_STEP_DEG);
+
+        let swapped = sample(-100.0);
+        for _ in 0..SWAP_CONFIRM_FRAMES {
+            assert!(tracker.update_pose(swapped, Some(16)).unwrap().osc_ypr.is_none());
+        }
+        for _ in 0..200 {
+            let pose = tracker.update_pose(swapped, Some(16)).unwrap();
+            assert!(pose.angles_deg.iter().all(|a| a.abs() < 0.01));
+            assert!(pose.osc_ypr.unwrap().iter().all(|a| a.abs() < 0.01));
+        }
     }
 
     #[test]

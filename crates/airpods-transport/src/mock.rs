@@ -59,6 +59,7 @@ impl MockTransport {
             acl_connected_authoritative: false,
             aap_available: true,
             aap_connected: true,
+            aap_primary_is_left: None,
             safe_mode: false,
             last_disconnect_reason: None,
             rssi_dbm: Some(-54),

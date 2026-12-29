@@ -1401,22 +1401,22 @@ impl AppHost {
             UiAction::StudioToggleTrack => {
                 if self.studio.is_running() {
                     self.studio.update_desired(|d| {
-                        d.tracking = !d.tracking;
-                        if !d.tracking {
-                            d.opentrack = false;
-                            d.spatial = false;
+                        if d.tracking {
+                            d.stop_tracking();
+                        } else {
+                            d.tracking = true;
                         }
                     });
                 }
             }
             UiAction::StudioToggleOpenTrack => {
                 if self.studio.is_running() {
-                    self.studio.update_desired(|d| {
-                        d.opentrack = !d.opentrack;
-                        if d.opentrack {
-                            d.tracking = true;
-                        }
-                    });
+                    self.studio.update_desired(|d| d.opentrack = !d.opentrack);
+                }
+            }
+            UiAction::StudioToggleOsc => {
+                if self.studio.is_running() {
+                    self.studio.update_desired(|d| d.osc = !d.osc);
                 }
             }
             UiAction::StudioToggleSpatial => {
@@ -1448,6 +1448,7 @@ impl AppHost {
                     self.studio.start(
                         self.config.studio_clean,
                         self.config.studio_spatial_width_pct,
+                        self.transport.shared_state(),
                     );
                 }
             }

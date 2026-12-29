@@ -145,6 +145,8 @@ pub struct AirPodsSnapshot {
     pub acl_connected_authoritative: bool,
     pub aap_available: bool,
     pub aap_connected: bool,
+    /// Primary bud reported on this AAP link. Unknown until a role or battery report arrives.
+    pub aap_primary_is_left: Option<bool>,
     pub safe_mode: bool,
     pub last_disconnect_reason: Option<u8>,
     pub rssi_dbm: Option<i16>,
@@ -195,6 +197,7 @@ impl Default for AirPodsSnapshot {
             acl_connected_authoritative: false,
             aap_available: false,
             aap_connected: false,
+            aap_primary_is_left: None,
             safe_mode: false,
             last_disconnect_reason: None,
             rssi_dbm: None,
@@ -272,6 +275,7 @@ impl AirPodsSnapshot {
             && self.acl_connected_authoritative == other.acl_connected_authoritative
             && self.aap_available == other.aap_available
             && self.aap_connected == other.aap_connected
+            && self.aap_primary_is_left == other.aap_primary_is_left
             && self.safe_mode == other.safe_mode
             && self.last_disconnect_reason == other.last_disconnect_reason
             && self.source == other.source
@@ -381,7 +385,6 @@ pub struct TelemetryFusion {
     last_worn_bud_packet_at: Option<Instant>,
     last_worn_left_in_ear: bool,
     last_worn_right_in_ear: bool,
-    aap_primary_is_left: bool,
     last_aap_ear_raw: Option<(EarState, EarState)>,
     aap_session_announced: bool,
     aap_left_live: bool,
@@ -419,7 +422,6 @@ impl TelemetryFusion {
             last_worn_bud_packet_at: None,
             last_worn_left_in_ear: false,
             last_worn_right_in_ear: false,
-            aap_primary_is_left: false,
             last_aap_ear_raw: None,
             aap_session_announced: false,
             aap_left_live: false,
@@ -963,7 +965,7 @@ impl TelemetryFusion {
             self.aap_case_live = false;
             self.snapshot.last_wear_signal_at = None;
             self.aap_wear_seen = false;
-            self.aap_primary_is_left = false;
+            self.snapshot.aap_primary_is_left = None;
             self.last_aap_ear_raw = None;
             self.snapshot.listening_mode = ListeningMode::Unknown;
             self.snapshot.listening_mode_at = None;
@@ -1043,8 +1045,8 @@ impl TelemetryFusion {
     }
 
     fn apply_primary_role(&mut self, primary_is_left: bool) {
-        let changed = self.aap_primary_is_left != primary_is_left;
-        self.aap_primary_is_left = primary_is_left;
+        let previous = self.snapshot.aap_primary_is_left.replace(primary_is_left);
+        let changed = previous != Some(primary_is_left);
         if changed && let Some((primary, secondary)) = self.last_aap_ear_raw {
             let (left_ear, right_ear) = if primary_is_left {
                 (primary, secondary)
@@ -1181,7 +1183,7 @@ impl TelemetryFusion {
                 self.snapshot.last_wear_signal_at = Some(now);
                 self.aap_wear_seen = true;
                 self.last_aap_ear_raw = Some((*primary, *secondary));
-                let (left_ear, right_ear) = if self.aap_primary_is_left {
+                let (left_ear, right_ear) = if self.snapshot.aap_primary_is_left == Some(true) {
                     (*primary, *secondary)
                 } else {
                     (*secondary, *primary)
@@ -2194,6 +2196,7 @@ mod tests {
     fn primary_role_switch_before_battery_remaps_left_right_ear_state() {
         let t0 = Instant::now();
         let mut f = TelemetryFusion::new(FusionConfig::default());
+        assert_eq!(f.snapshot(t0).aap_primary_is_left, None);
         // 1. Left starts as Primary and enters the case while Right stays in ear.
         let bat_left_primary = decode_aap_packet(&[
             4, 0, 4, 0, 4, 0, 3, 4, 1, 100, 1, 1, 2, 1, 100, 2, 1, 8, 1, 100, 2, 1,
@@ -2208,6 +2211,7 @@ mod tests {
             t0 + Duration::from_millis(50),
         );
         let s1 = f.snapshot(t0 + Duration::from_millis(50));
+        assert_eq!(s1.aap_primary_is_left, Some(true));
         assert_eq!(s1.left.ear_state, EarState::InCase);
         assert!(s1.left.charging);
         assert_eq!(s1.right.ear_state, EarState::InEar);
@@ -2227,6 +2231,7 @@ mod tests {
         .unwrap();
         f.ingest_aap_event(&bat_right_primary, t0 + Duration::from_millis(1011));
         let s2 = f.snapshot(t0 + Duration::from_millis(1011));
+        assert_eq!(s2.aap_primary_is_left, Some(false));
         assert_eq!(s2.left.ear_state, EarState::InCase);
         assert!(s2.left.charging);
         assert_eq!(s2.right.ear_state, EarState::InEar);
@@ -2236,8 +2241,18 @@ mod tests {
         let pod_left = decode_aap_packet(&[4, 0, 4, 0, 8, 0, 1, 0, 1, 0]).unwrap();
         f.ingest_aap_event(&pod_left, t0 + Duration::from_millis(1200));
         let s3 = f.snapshot(t0 + Duration::from_millis(1200));
+        assert_eq!(s3.aap_primary_is_left, Some(true));
         assert_eq!(s3.left.ear_state, EarState::InEar);
         assert_eq!(s3.right.ear_state, EarState::InCase);
+
+        let later = t0 + Duration::from_secs(2);
+        f.update_aap_connection(false, later);
+        f.update_aap_connection(true, later);
+        assert_eq!(f.snapshot(later).aap_primary_is_left, None);
+        f.select_device(1, Some([1; 16]));
+        f.ingest_aap_event(&pod_left, later);
+        f.select_device(2, Some([2; 16]));
+        assert_eq!(f.snapshot(later).aap_primary_is_left, None);
     }
 
     #[test]

@@ -35,7 +35,7 @@ impl PipeGuard {
         if REPAIRING.load(Ordering::SeqCst) {
             POLLS_DURING_REPAIR.fetch_add(1,Ordering::SeqCst);
         }
-        Ok(vec![ServiceToClient::Status{container:None,aap_connected:true,safe_mode:false,acl_handle:Some(1),
+        Ok(vec![ServiceToClient::Status{container:None,product_id:None,aap_connected:true,safe_mode:false,acl_handle:Some(1),
         packets_rx:0,packets_tx:0,adapter_taken:true,ble_proximity:true,le_scan_enabled:None,
         last_disconnect_reason:None,last_error:None}])
     }
@@ -63,7 +63,7 @@ fn audit_studio_mute_indicator_matches_dsp_on_restart(){
     for _ in 0..200 {if pred(){return} thread::sleep(Duration::from_millis(5))}
     panic!("timeout");
   };
-  c.start(true,100);
+  c.start(true,100,Default::default());
   wait(&|| c.is_running());
   c.update_desired(|d| d.mic=true);
   wait(&|| c.snapshot().active_mic);
@@ -180,8 +180,10 @@ fn audit_audio_reprobes_after_temporary_unavailability(){
 """)
 assert "PipeGuard(HANDLE)" not in p.read_text("utf8")
 assert "fn reset_a2dp_after_mic()->bool{" in p.read_text("utf8")
+# MSVC receives an extended-length manifest path and cannot normalize mixed separators.
+build_dir = (Path("target") / "audit-build").resolve()
 cmd = ["cargo", "test", "--manifest-path", str(root/"Cargo.toml"),
-       "--locked", "--offline", "--target-dir", "target/audit-build",
+       "--locked", "--offline", "--target-dir", str(build_dir),
        "--no-fail-fast", "-p", "airpods-app", "-p", "airpods-protocol",
        "-p", "airpods-audio", "audit_"]
 with (root/"results.txt").open("wb") as out:

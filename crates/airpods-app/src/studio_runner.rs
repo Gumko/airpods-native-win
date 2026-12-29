@@ -3,7 +3,7 @@
 //! Master-switch architecture:
 //! - When Studio is OFF (`StudioPhase::Idle`), no pipe or audio handles exist and UI controls stay locked.
 //! - When Studio is ON (`StudioPhase::Running`), individual features (`HD Mic`, `Head Tracking`,
-//!   `OpenTrack`, `Spatial`, `Noise Gate + AGC`, `Mute`, `Spatial Width`) toggle live in real time.
+//!   `OpenTrack`, `OSC`, `Spatial`, `Noise Gate + AGC`, `Mute`, `Spatial Width`) toggle live in real time.
 //! - `HD Mic` is completely optional and OFF by default so users with an external PC microphone
 //!   spend 0% extra AirPods battery on `0x58` uplink.
 
@@ -14,13 +14,13 @@ use airpods_audio::studio::{
 };
 use airpods_audio::{enforce_hd_mic_route, query_audio_status};
 use airpods_protocol::studio::{
-    AAP_MIC_HEADER, HeadTracker, MotionRecord, OPENTRACK_DEFAULT_ADDR, encode_opentrack_udp,
-    parse_aac_eld_access_units, parse_rtbuddy_motion_records,
+    AAP_MIC_HEADER, HeadPose, HeadTracker, MotionRecord, OPENTRACK_DEFAULT_ADDR, OSC_DEFAULT_ADDR,
+    encode_opentrack_udp, encode_osc_ypr, parse_aac_eld_access_units, parse_rtbuddy_motion_records,
 };
-use airpods_protocol::{ServiceToClient, decode_hex};
+use airpods_protocol::{AirPodsSnapshot, ServiceToClient, decode_hex};
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ pub struct StudioDesired {
     pub clean: bool,
     pub tracking: bool,
     pub opentrack: bool,
+    pub osc: bool,
     pub spatial: bool,
     pub spatial_width_pct: u8,
 }
@@ -41,9 +42,19 @@ impl Default for StudioDesired {
             clean: true,
             tracking: false,
             opentrack: false,
+            osc: false,
             spatial: false,
             spatial_width_pct: 100,
         }
+    }
+}
+
+impl StudioDesired {
+    pub fn stop_tracking(&mut self) {
+        self.tracking = false;
+        self.opentrack = false;
+        self.osc = false;
+        self.spatial = false;
     }
 }
 
@@ -64,6 +75,7 @@ pub struct StudioSnapshot {
     pub active_tracking: bool,
     pub active_spatial: bool,
     pub active_opentrack: bool,
+    pub active_osc: bool,
     pub mic_muted: bool,
     pub mic_peak: f32,
     pub angles_deg: Option<[f32; 3]>,
@@ -120,11 +132,11 @@ impl StudioController {
             f(&mut d);
             // Enforce invariants:
             // - Mic and Spatial share VB-CABLE -> mutually exclusive.
-            // - OpenTrack & Spatial require Head Tracking.
+            // - Both pose outputs and Spatial require Head Tracking.
             if d.mic && d.spatial {
                 d.spatial = false;
             }
-            if d.opentrack || d.spatial {
+            if d.opentrack || d.osc || d.spatial {
                 d.tracking = true;
             }
             self.spatial_params
@@ -162,7 +174,12 @@ impl StudioController {
     }
 
     /// Powers Studio ON (connects IPC, keeps all streams OFF until user explicitly toggles them).
-    pub fn start(&mut self, initial_clean: bool, spatial_width_pct: u8) {
+    pub fn start(
+        &mut self,
+        initial_clean: bool,
+        spatial_width_pct: u8,
+        telemetry: Arc<RwLock<AirPodsSnapshot>>,
+    ) {
         if self.is_running() {
             return;
         }
@@ -178,12 +195,9 @@ impl StudioController {
         // Start cleanly with mic=false & tracking=false (0% extra battery until toggled!)
         if let Ok(mut d) = self.desired.lock() {
             *d = StudioDesired {
-                mic: false,
                 clean: initial_clean,
-                tracking: false,
-                opentrack: false,
-                spatial: false,
                 spatial_width_pct: width,
+                ..StudioDesired::default()
             };
         }
         if let Ok(mut s) = self.snapshot.lock() {
@@ -213,13 +227,12 @@ impl StudioController {
                     &recenter,
                     &voice_ring,
                     &spatial_params,
+                    &telemetry,
                     &on_update,
                 );
                 if let Ok(mut d) = desired.lock() {
                     d.mic = false;
-                    d.tracking = false;
-                    d.opentrack = false;
-                    d.spatial = false;
+                    d.stop_tracking();
                 }
                 if let Ok(mut s) = snap.lock() {
                     *s = StudioSnapshot {
@@ -261,6 +274,37 @@ impl StudioController {
 impl Drop for StudioController {
     fn drop(&mut self) {
         self.stop_blocking();
+    }
+}
+
+#[derive(Default)]
+struct PoseOutputs {
+    opentrack: Option<UdpSocket>,
+    osc: Option<UdpSocket>,
+}
+
+impl PoseOutputs {
+    // Independent loopback sockets keep a missing listener on one port from
+    // interfering with the other. Never wait on the audio / motion worker.
+    fn set(socket: &mut Option<UdpSocket>, enabled: bool, addr: &str) -> std::io::Result<()> {
+        if !enabled {
+            *socket = None;
+        } else if socket.is_none() {
+            let sender = UdpSocket::bind("127.0.0.1:0")?;
+            sender.connect(addr)?;
+            sender.set_nonblocking(true)?;
+            *socket = Some(sender);
+        }
+        Ok(())
+    }
+
+    fn send(&self, pose: HeadPose) {
+        if let (Some(socket), Some(ypr)) = (&self.osc, pose.osc_ypr) {
+            let _ = socket.send(&encode_osc_ypr(ypr));
+        }
+        if let Some(socket) = &self.opentrack {
+            let _ = socket.send(&encode_opentrack_udp(pose.angles_deg));
+        }
     }
 }
 
@@ -449,6 +493,21 @@ fn begin_audio_repair_after(prev: Option<StartRepair>) -> Result<thread::JoinHan
         .map_err(|e| e.to_string())
 }
 
+// The regular AAP client can receive the primary report before Studio opens
+// its own pipe. Never wait on telemetry in the motion loop or borrow a role
+// from another pair while the two pipes are catching up after a switch.
+fn primary_for_studio(
+    telemetry: &RwLock<AirPodsSnapshot>,
+    container: [u8; 16],
+) -> Option<bool> {
+    let snap = telemetry.try_read().ok()?;
+    if snap.aap_connected && snap.container == Some(container) {
+        snap.aap_primary_is_left
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_studio_session(
     snap: &Arc<Mutex<StudioSnapshot>>,
@@ -457,6 +516,7 @@ fn run_studio_session(
     recenter: &Arc<AtomicBool>,
     voice_ring: &Arc<DriftRingBuffer>,
     spatial_params: &Arc<SpatialParams>,
+    telemetry: &RwLock<AirPodsSnapshot>,
     on_update: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), String> {
     let mut active_mic = false;
@@ -471,12 +531,16 @@ fn run_studio_session(
         // 1. Verify AAP is connected and Safe Mode is off
         let status_deadline = Instant::now() + Duration::from_secs(2);
         let mut got_status = false;
+        let mut studio_product_id = None;
+        let mut studio_container = None;
         while !stop.load(Ordering::Relaxed) && !got_status {
             if Instant::now() > status_deadline {
                 return Err("Нет ответа службы AirPodsHci".to_string());
             }
             for msg in pipe.poll_lines(&mut read_buf)? {
                 if let ServiceToClient::Status {
+                    container,
+                    product_id,
                     aap_connected,
                     safe_mode,
                     ..
@@ -485,6 +549,8 @@ fn run_studio_session(
                     if !aap_connected || safe_mode {
                         return Err("Подключите AirPods и выключите игровой режим".to_string());
                     }
+                    studio_product_id = product_id;
+                    studio_container = container;
                     got_status = true;
                     break;
                 }
@@ -508,11 +574,11 @@ fn run_studio_session(
         let mut voice_dsp = VoiceProcessor::new(true);
         let mut spatial_cap: Option<WasapiCaptureWorker> = None;
         let mut spatial_out: Option<WasapiRenderWorker> = None;
-        let mut udp: Option<UdpSocket> = None;
+        let mut outputs = PoseOutputs::default();
 
         let mut active_motion: u8 = 0;
         let mut known_sensor_id: u8 = 0;
-        let mut tracker = HeadTracker::new();
+        let mut tracker = HeadTracker::for_product_id(studio_product_id);
         let mut angles: Option<[f32; 3]> = None;
         let mut pcm_48k = Vec::<f32>::with_capacity(360);
         let mut last_sound = Instant::now();
@@ -524,7 +590,7 @@ fn run_studio_session(
                              active_clean: bool,
                              active_motion: u8,
                              active_spatial: bool,
-                             active_opentrack: bool,
+                             outputs: &PoseOutputs,
                              mic_peak: f32,
                              angles: Option<[f32; 3]>,
                              err: Option<String>| {
@@ -534,7 +600,8 @@ fn run_studio_session(
                 s.active_clean = active_clean;
                 s.active_tracking = active_motion != 0;
                 s.active_spatial = active_spatial;
-                s.active_opentrack = active_opentrack;
+                s.active_opentrack = outputs.opentrack.is_some();
+                s.active_osc = outputs.osc.is_some();
                 s.sensor_id = (active_motion != 0).then_some(active_motion);
                 s.mic_peak = if active_mic { mic_peak } else { 0.0 };
                 s.angles_deg = if active_motion != 0 { angles } else { None };
@@ -570,7 +637,7 @@ fn run_studio_session(
                     want.clean,
                     active_motion,
                     false,
-                    udp.is_some(),
+                    &outputs,
                     0.0,
                     angles,
                     Some("Не удалось восстановить A2DP".into()),
@@ -587,7 +654,7 @@ fn run_studio_session(
                     want.clean,
                     active_motion,
                     false,
-                    udp.is_some(),
+                    &outputs,
                     voice_dsp.peak(),
                     angles,
                     None,
@@ -630,7 +697,7 @@ fn run_studio_session(
                                 want.clean,
                                 active_motion,
                                 spatial_out.is_some(),
-                                udp.is_some(),
+                                &outputs,
                                 0.0,
                                 angles,
                                 None,
@@ -646,7 +713,7 @@ fn run_studio_session(
                                 want.clean,
                                 active_motion,
                                 spatial_out.is_some(),
-                                udp.is_some(),
+                                &outputs,
                                 0.0,
                                 angles,
                                 Some(e),
@@ -669,7 +736,7 @@ fn run_studio_session(
                         want.clean,
                         active_motion,
                         spatial_out.is_some(),
-                        udp.is_some(),
+                        &outputs,
                         0.0,
                         angles,
                         None,
@@ -724,7 +791,7 @@ fn run_studio_session(
                                 want.clean,
                                 active_motion,
                                 spatial_out.is_some(),
-                                udp.is_some(),
+                                &outputs,
                                 voice_dsp.peak(),
                                 angles,
                                 None,
@@ -733,9 +800,7 @@ fn run_studio_session(
                         Ok(_) => {}
                         Err(e) => {
                             if let Ok(mut d) = desired.lock() {
-                                d.tracking = false;
-                                d.opentrack = false;
-                                d.spatial = false;
+                                d.stop_tracking();
                             }
                             publish_state(
                                 snap,
@@ -743,7 +808,7 @@ fn run_studio_session(
                                 want.clean,
                                 0,
                                 false,
-                                false,
+                                &outputs,
                                 voice_dsp.peak(),
                                 None,
                                 Some(e),
@@ -753,7 +818,7 @@ fn run_studio_session(
                 } else {
                     drop(spatial_out.take());
                     drop(spatial_cap.take());
-                    udp = None;
+                    outputs = PoseOutputs::default();
                     let _ = pipe.send_studio(active_mic, 0);
                     active_motion = 0;
                     angles = None;
@@ -764,7 +829,7 @@ fn run_studio_session(
                         want.clean,
                         0,
                         false,
-                        false,
+                        &outputs,
                         voice_dsp.peak(),
                         None,
                         None,
@@ -772,56 +837,37 @@ fn run_studio_session(
                 }
             }
 
-            // Reconcile OpenTrack UDP ON / OFF
-            let want_udp = want.opentrack && active_motion != 0;
-            if want_udp != udp.is_some() {
-                if want_udp {
-                    match UdpSocket::bind("127.0.0.1:0") {
-                        Ok(s) => {
-                            udp = Some(s);
-                            publish_state(
-                                snap,
-                                active_mic,
-                                want.clean,
-                                active_motion,
-                                spatial_out.is_some(),
-                                true,
-                                voice_dsp.peak(),
-                                angles,
-                                None,
-                            );
-                        }
-                        Err(e) => {
-                            if let Ok(mut d) = desired.lock() {
-                                d.opentrack = false;
-                            }
-                            publish_state(
-                                snap,
-                                active_mic,
-                                want.clean,
-                                active_motion,
-                                spatial_out.is_some(),
-                                false,
-                                voice_dsp.peak(),
-                                angles,
-                                Some(format!("UDP OpenTrack: {e}")),
-                            );
-                        }
+            // Toggling an output keeps the same sensor subscription and calibration.
+            if active_motion != 0
+                && (want.opentrack != outputs.opentrack.is_some()
+                    || want.osc != outputs.osc.is_some())
+            {
+                let mut error = None;
+                if let Err(e) =
+                    PoseOutputs::set(&mut outputs.opentrack, want.opentrack, OPENTRACK_DEFAULT_ADDR)
+                {
+                    if let Ok(mut d) = desired.lock() {
+                        d.opentrack = false;
                     }
-                } else {
-                    udp = None;
-                    publish_state(
-                        snap,
-                        active_mic,
-                        want.clean,
-                        active_motion,
-                        spatial_out.is_some(),
-                        false,
-                        voice_dsp.peak(),
-                        angles,
-                        None,
-                    );
+                    error = Some(format!("UDP OpenTrack: {e}"));
                 }
+                if let Err(e) = PoseOutputs::set(&mut outputs.osc, want.osc, OSC_DEFAULT_ADDR) {
+                    if let Ok(mut d) = desired.lock() {
+                        d.osc = false;
+                    }
+                    error = Some(format!("UDP OSC: {e}"));
+                }
+                publish_state(
+                    snap,
+                    active_mic,
+                    want.clean,
+                    active_motion,
+                    spatial_out.is_some(),
+                    &outputs,
+                    voice_dsp.peak(),
+                    angles,
+                    error,
+                );
             }
 
             // Reconcile Spatial ON (after tracking is up & mic is off)
@@ -851,7 +897,7 @@ fn run_studio_session(
                             want.clean,
                             active_motion,
                             true,
-                            udp.is_some(),
+                            &outputs,
                             voice_dsp.peak(),
                             angles,
                             None,
@@ -867,7 +913,7 @@ fn run_studio_session(
                             want.clean,
                             active_motion,
                             false,
-                            udp.is_some(),
+                            &outputs,
                             voice_dsp.peak(),
                             angles,
                             Some(e),
@@ -890,6 +936,19 @@ fn run_studio_session(
                     15
                 }));
             } else {
+                // The calibration is shared, even if OSC is enabled later.
+                if active_motion != 0
+                    && tracker.osc_uses_primary_pod()
+                    && let Some(container) = studio_container
+                    && let Some(left) = primary_for_studio(telemetry, container)
+                    && tracker.set_primary_pod(left)
+                {
+                    crate::log_line(if left {
+                        "Studio: AAP primary left"
+                    } else {
+                        "Studio: AAP primary right"
+                    });
+                }
                 for msg in msgs {
                     match msg {
                         ServiceToClient::Status {
@@ -938,15 +997,13 @@ fn run_studio_session(
                                     {
                                         // Valid samples keep a slow stream alive during calibration.
                                         last_motion_sample = Instant::now();
-                                        let Some(a) = tracker.update(xyz) else {
+                                        let osc_service = outputs.osc.is_some().then_some(service);
+                                        let Some(pose) = tracker.update_pose(xyz, osc_service) else {
                                             continue;
                                         };
-                                        angles = Some([a[0] as f32, a[1] as f32, a[2] as f32]);
-                                        spatial_params.set_yaw(a[0] as f32);
-                                        if let Some(sock) = udp.as_ref() {
-                                            let pkt = encode_opentrack_udp(a);
-                                            let _ = sock.send_to(&pkt, OPENTRACK_DEFAULT_ADDR);
-                                        }
+                                        angles = Some(pose.angles_deg.map(|v| v as f32));
+                                        spatial_params.set_yaw(pose.angles_deg[0] as f32);
+                                        outputs.send(pose);
                                     }
                                 }
                             }
@@ -976,7 +1033,7 @@ fn run_studio_session(
                     want.clean,
                     active_motion,
                     spatial_out.is_some(),
-                    udp.is_some(),
+                    &outputs,
                     0.0,
                     angles,
                     Some("Нет сигнала микрофона. Проверьте AirPods.".to_string()),
@@ -986,14 +1043,12 @@ fn run_studio_session(
             {
                 drop(spatial_out.take());
                 drop(spatial_cap.take());
-                udp = None;
+                outputs = PoseOutputs::default();
                 let _ = pipe.send_studio(active_mic, 0);
                 active_motion = 0;
                 angles = None;
                 if let Ok(mut d) = desired.lock() {
-                    d.tracking = false;
-                    d.opentrack = false;
-                    d.spatial = false;
+                    d.stop_tracking();
                 }
                 publish_state(
                     snap,
@@ -1001,7 +1056,7 @@ fn run_studio_session(
                     want.clean,
                     0,
                     false,
-                    false,
+                    &outputs,
                     voice_dsp.peak(),
                     None,
                     Some("Нет данных движения. Наденьте наушники.".to_string()),
@@ -1022,7 +1077,7 @@ fn run_studio_session(
                     want.clean,
                     active_motion,
                     spatial_out.is_some(),
-                    udp.is_some(),
+                    &outputs,
                     0.0,
                     angles,
                     Some("Устройство CABLE Input отключено".to_string()),
@@ -1042,7 +1097,7 @@ fn run_studio_session(
                     want.clean,
                     active_motion,
                     false,
-                    udp.is_some(),
+                    &outputs,
                     voice_dsp.peak(),
                     angles,
                     Some("Аудиоустройство Spatial отключено".to_string()),
@@ -1085,6 +1140,81 @@ fn run_studio_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_uses_the_current_pairs_role_even_when_the_report_precedes_start() {
+        let pair = [1; 16];
+        let telemetry = RwLock::new(AirPodsSnapshot {
+            container: Some(pair),
+            aap_connected: true,
+            aap_primary_is_left: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(primary_for_studio(&telemetry, pair), Some(false));
+        assert_eq!(primary_for_studio(&telemetry, [2; 16]), None);
+        {
+            let mut snap = telemetry.write().unwrap();
+            assert_eq!(primary_for_studio(&telemetry, pair), None);
+            snap.aap_primary_is_left = Some(true);
+        }
+        assert_eq!(primary_for_studio(&telemetry, pair), Some(true));
+        telemetry.write().unwrap().aap_connected = false;
+        assert_eq!(primary_for_studio(&telemetry, pair), None);
+    }
+
+    #[test]
+    fn osc_requests_tracking_and_leaves_other_outputs_alone() {
+        let controller = StudioController::new(Arc::new(|| {}));
+        assert!(!controller.desired.lock().unwrap().osc);
+        controller.update_desired(|d| d.osc = true);
+        let state = *controller.desired.lock().unwrap();
+        assert!(state.osc && state.tracking);
+        assert!(!state.mic && !state.spatial && !state.opentrack);
+        controller.update_desired(|d| d.opentrack = true);
+        controller.update_desired(|d| d.osc = false);
+        let state = *controller.desired.lock().unwrap();
+        assert!(state.tracking && state.opentrack && !state.osc);
+        controller.update_desired(|d| d.osc = true);
+        controller.update_desired(StudioDesired::stop_tracking);
+        let state = *controller.desired.lock().unwrap();
+        assert!(!state.tracking && !state.opentrack && !state.osc);
+    }
+
+    #[test]
+    fn loopback_outputs_can_be_toggled_and_use_independent_wire_formats() {
+        let local = || {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            s
+        };
+        let osc = local();
+        let open = local();
+        let osc_addr = osc.local_addr().unwrap().to_string();
+        let open_addr = open.local_addr().unwrap().to_string();
+        let pose = HeadPose {
+            angles_deg: [-9.0, 3.0, 5.0],
+            osc_ypr: Some([11.0, -4.0, 6.0]),
+        };
+        let mut outputs = PoseOutputs::default();
+        PoseOutputs::set(&mut outputs.osc, true, &osc_addr).unwrap();
+        PoseOutputs::set(&mut outputs.opentrack, true, &open_addr).unwrap();
+        outputs.send(pose);
+        let mut buf = [0u8; 64];
+        let (n, src) = osc.recv_from(&mut buf).unwrap();
+        assert!(src.ip().is_loopback());
+        assert_eq!(&buf[..n], encode_osc_ypr(pose.osc_ypr.unwrap()));
+        let (n, first) = open.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], encode_opentrack_udp(pose.angles_deg));
+
+        PoseOutputs::set(&mut outputs.osc, false, &osc_addr).unwrap();
+        PoseOutputs::set(&mut outputs.opentrack, true, &open_addr).unwrap();
+        outputs.send(pose);
+        assert_eq!(open.recv_from(&mut buf).unwrap(), (48, first));
+        osc.set_nonblocking(true).unwrap();
+        assert_eq!(osc.recv(&mut buf).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        PoseOutputs::set(&mut outputs.opentrack, false, &open_addr).unwrap();
+        assert!(outputs.osc.is_none() && outputs.opentrack.is_none());
+    }
 
     #[test]
     fn late_directory_gets_one_retry_and_a_fixed_deadline() {
