@@ -26,8 +26,13 @@ function Wait-ProxyExit {
     $hint = Get-AirPodsHciStopHint
     if ($hint) { throw $hint }
 }
-function Restore-NativeBluetooth {
-    & $exe --restore-bluetooth
+function Restore-NativeBluetooth([switch]$ForCleanup) {
+    if ($ForCleanup) {
+        # Match the installer's handling of a user-disabled native adapter.
+        & $exe --setup prepare
+    } else {
+        & $exe --restore-bluetooth
+    }
     if ($LASTEXITCODE) {throw 'Could not verify native Bluetooth. Recovery files have been retained.'}
 }
 if ($Action -notin @('Install','Verify')) {
@@ -36,7 +41,7 @@ if ($Action -notin @('Install','Verify')) {
         $service.WaitForStatus('Stopped',[TimeSpan]::FromSeconds(60))
     }
     Wait-ProxyExit
-    if ($service -or $Action -eq 'Restore') { Restore-NativeBluetooth }
+    if ($service -or $Action -eq 'Restore') { Restore-NativeBluetooth -ForCleanup:($Action -ne 'Restore') }
     if ($Action -in @('Remove','BleOnly') -and $service) { Invoke-ScChecked delete $name }
     if ($Action -eq 'Remove') {
         $lastErr = Join-Path $state 'last-service-error.txt'

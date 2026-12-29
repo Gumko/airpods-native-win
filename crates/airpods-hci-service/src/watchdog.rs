@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DI_QUIETINSTALL, DIGCF_ALLCLASSES, DIGCF_PRESENT,
+    CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_PROB, CM_PROB_DISABLED, CM_PROB_FAILED_ADD, CR_SUCCESS,
+    DN_HAS_PROBLEM, DN_STARTED, DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, DI_QUIETINSTALL, DIGCF_ALLCLASSES, DIGCF_PRESENT,
     DIIDFLAG_INSTALLNULLDRIVER, DIINSTALLDEVICE_FLAGS, DiInstallDevice, SP_DEVINFO_DATA,
     SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W, SPDIT_CLASSDRIVER,
     SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID, SPDRP_SECURITY,
@@ -60,6 +61,46 @@ pub struct BtAdapterBackup {
     pub original_inf: String,
     pub original_provider: String,
     pub crash_timestamps: Vec<u64>,
+    // SCM, the console launcher and manual recovery can all retry the same fault.
+    #[serde(default)]
+    code31_restart_attempted: bool,
+}
+
+impl BtAdapterBackup {
+    fn require_instance(&self, adapter: &DetectedUsbBtAdapter) -> Result<(), String> {
+        if !self.instance_id.eq_ignore_ascii_case(&adapter.instance_id) {
+            return Err("Saved Bluetooth adapter is absent. Other adapters left unchanged.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterHealth {
+    Started,
+    Starting,
+    Problem(u32),
+    Unknown,
+}
+
+fn adapter_health(dev_inst: u32) -> AdapterHealth {
+    let mut flags = CM_DEVNODE_STATUS_FLAGS::default();
+    let mut problem = CM_PROB::default();
+    if unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, dev_inst, 0) } != CR_SUCCESS {
+        return AdapterHealth::Unknown;
+    }
+    devnode_health(flags, problem)
+}
+
+fn devnode_health(flags: CM_DEVNODE_STATUS_FLAGS, problem: CM_PROB) -> AdapterHealth {
+    // CM_Get_DevNode_Status only defines the problem number with DN_HAS_PROBLEM.
+    if flags.contains(DN_HAS_PROBLEM) {
+        AdapterHealth::Problem(problem.0)
+    } else if flags.contains(DN_STARTED) {
+        AdapterHealth::Started
+    } else {
+        AdapterHealth::Starting
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +109,7 @@ pub struct DetectedUsbBtAdapter {
     pub hardware_id: String,
     pub friendly_name: String,
     pub current_service: String,
+    pub health: AdapterHealth,
     pub current_inf: String,
     pub current_provider: String,
 }
@@ -256,6 +298,7 @@ pub fn discover_usb_bt_adapter() -> Option<DetectedUsbBtAdapter> {
                 hardware_id,
                 friendly_name,
                 current_service: service,
+                health: adapter_health(dev_data.DevInst),
                 current_inf,
                 current_provider,
             });
@@ -330,21 +373,43 @@ unsafe fn read_dev_prop_string(
     Some(wide_z_to_string(&wide))
 }
 
-pub fn load_backup() -> Result<BtAdapterBackup, String> {
+fn optional_backup() -> Result<Option<BtAdapterBackup>, String> {
     let path = backup_file_path();
-    let raw =
-        fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    serde_json::from_str(&raw).map_err(|e| format!("Invalid backup JSON: {e}"))
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
+    };
+    serde_json::from_str(&raw).map(Some).map_err(|e| format!("Invalid backup JSON: {e}"))
 }
 
-pub fn save_backup(backup: &BtAdapterBackup) -> Result<(), String> {
-    let path = backup_file_path();
+pub fn load_backup() -> Result<BtAdapterBackup, String> {
+    optional_backup()?.ok_or_else(|| "No saved Bluetooth adapter".into())
+}
+
+fn save_backup(backup: &BtAdapterBackup) -> Result<(), String> {
+    write_backup(&backup_file_path(), backup)
+}
+
+fn write_backup(path: &Path, backup: &BtAdapterBackup) -> Result<(), String> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
     }
     let json =
         serde_json::to_string_pretty(backup).map_err(|e| format!("serialize failed: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("write {} failed: {e}", path.display()))
+    // An interrupted restart reservation must leave the original backup readable.
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), now_epoch_secs()));
+    let mut file = fs::File::create_new(&tmp)
+        .map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
+    let written = file.write_all(json.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {} failed: {e}", path.display()));
+    }
+    Ok(())
 }
 
 /// Records an arming strike before taking over the USB adapter.
@@ -353,17 +418,16 @@ pub fn record_watchdog_strike_or_trip(
     adapter: &DetectedUsbBtAdapter,
 ) -> Result<BtAdapterBackup, String> {
     let now = now_epoch_secs();
-    let mut backup = match load_backup() {
-        Ok(mut b) if backup_matches_adapter(&b, adapter) => {
-            b.instance_id = adapter.instance_id.clone();
+    let mut backup = match optional_backup()? {
+        Some(b) => {
+            // Discovery can suggest a same-chip device after re-enumeration.
+            // Never promote it to the saved instance while recording a strike.
+            b.require_instance(adapter)?;
             b
         }
-        _ => {
-            if adapter.current_service.eq_ignore_ascii_case("WINUSB") {
-                return Err(
-                    "Adapter is already on WinUSB without a saved original INF backup; run --restore-bluetooth first"
-                        .to_string(),
-                );
+        None => {
+            if !adapter.current_service.eq_ignore_ascii_case("BTHUSB") {
+                return Err("Cannot take over a non-native adapter without its original driver backup".into());
             }
             BtAdapterBackup {
                 instance_id: adapter.instance_id.clone(),
@@ -372,6 +436,7 @@ pub fn record_watchdog_strike_or_trip(
                 original_inf: adapter.current_inf.clone(),
                 original_provider: adapter.current_provider.clone(),
                 crash_timestamps: Vec::new(),
+                code31_restart_attempted: false,
             }
         }
     };
@@ -392,18 +457,6 @@ pub fn record_watchdog_strike_or_trip(
     backup.crash_timestamps.push(now);
     save_backup(&backup)?;
     Ok(backup)
-}
-
-/// Clears the active strike upon clean graceful shutdown.
-pub fn clear_watchdog_strikes() {
-    if let Ok(mut b) = load_backup()
-        && !b.crash_timestamps.is_empty()
-    {
-        b.crash_timestamps.clear();
-        if let Err(e) = save_backup(&b) {
-            eprintln!("[watchdog] Failed to clear crash timestamps: {e}");
-        }
-    }
 }
 
 /// Locates `usbip.exe` from the Microsoft-signed `vadimgrn.usbip-win2` installation.
@@ -826,39 +879,109 @@ fn recreate_devnode(instance_id: &str) -> Result<(), String> {
     remove.map(|_| ())
 }
 
+// A freshly bound service can report Code 31 after the first enumeration.
+// Require consecutive healthy readings and restart only the exact saved
+// instance, at most once, if it repeatedly reports CM_PROB_FAILED_ADD.
+fn verify_native_adapter(
+    mut backup: BtAdapterBackup,
+    mut discover: impl FnMut() -> Option<DetectedUsbBtAdapter>,
+    mut persist: impl FnMut(&BtAdapterBackup) -> Result<(), String>,
+    mut restart: impl FnMut(&str) -> Result<(), String>,
+    mut wait: impl FnMut(),
+) -> Result<DetectedUsbBtAdapter, String> {
+    let mut previous = None;
+    let mut remaining = 10;
+    while remaining > 0 {
+        remaining -= 1;
+        if let Some(adapter) = discover().filter(|a| {
+            a.instance_id.eq_ignore_ascii_case(&backup.instance_id)
+                && a.current_service.eq_ignore_ascii_case("BTHUSB")
+        }) {
+            let stable = previous == Some(adapter.health);
+            previous = Some(adapter.health);
+            if stable && adapter.health == AdapterHealth::Started {
+                if backup.code31_restart_attempted || !backup.crash_timestamps.is_empty() {
+                    backup.code31_restart_attempted = false;
+                    backup.crash_timestamps.clear();
+                    if let Err(e) = persist(&backup) {
+                        eprintln!("[watchdog] BTHUSB started, watchdog reset failed: {e}");
+                    }
+                }
+                return Ok(adapter);
+            }
+            if stable && !backup.code31_restart_attempted
+                && adapter.health == AdapterHealth::Problem(CM_PROB_FAILED_ADD.0)
+            {
+                // Record the attempt before launching PnPUtil. A timeout or crash
+                // can leave the request in progress when the next process starts.
+                backup.code31_restart_attempted = true;
+                persist(&backup).map_err(|e| format!("Cannot record Code 31 restart: {e}"))?;
+                restart(&backup.instance_id).map_err(|e| format!("Bluetooth Code 31 restart failed: {e}"))?;
+                previous = None;
+                remaining = 10;
+            }
+        } else {
+            previous = None;
+        }
+        if remaining > 0 {
+            wait();
+        }
+    }
+    let reason = match previous {
+        Some(AdapterHealth::Problem(code)) => format!("PnP Code {code}"),
+        Some(other) => format!("unstable or unknown PnP status ({other:?})"),
+        None => "saved BTHUSB device not present".to_owned(),
+    };
+    Err(format!("Native Bluetooth recovery unconfirmed: {reason}"))
+}
+
 /// Restore only the saved physical adapter. A successful PnP rescan alone does not
 /// prove the radio is back on its native service.
 pub fn restore_original_bluetooth_driver() -> Result<String, String> {
+    restore_bluetooth(RestoreGoal::Started)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreGoal {
+    Started,
+    SetupCleanup,
+}
+
+impl RestoreGoal {
+    fn leave_disabled(self, current: &DetectedUsbBtAdapter) -> bool {
+        self == Self::SetupCleanup
+            && current.current_service.eq_ignore_ascii_case("BTHUSB")
+            && current.health == AdapterHealth::Problem(CM_PROB_DISABLED.0)
+    }
+}
+
+pub fn restore_bluetooth(goal: RestoreGoal) -> Result<String, String> {
     let current = discover_usb_bt_adapter().ok_or("No USB Bluetooth adapter found to restore")?;
-    if !backup_file_path().exists() && current.current_service.eq_ignore_ascii_case("BTHUSB") {
-        return Ok("Bluetooth is already on native driver; no backup to restore".into());
+    let saved = optional_backup()?;
+    if let Some(backup) = &saved {
+        backup.require_instance(&current)?;
     }
-    let mut backup = load_backup()?;
-    if !backup_matches_adapter(&backup, &current) {
-        return Err("Saved Bluetooth adapter is absent. Other adapters left unchanged.".into());
+    if goal.leave_disabled(&current) {
+        // Code 22 is a user choice. Remove our registry override if needed,
+        // without recreating the disabled devnode or powering on the radio.
+        if let Some(backup) = &saved {
+            clear_device_security_property(&backup.instance_id)?;
+        }
+        return Ok("Native BTHUSB driver is bound. Bluetooth remains disabled.".into());
     }
-    if !backup
-        .instance_id
-        .eq_ignore_ascii_case(&current.instance_id)
-    {
-        backup.instance_id = current.instance_id.clone();
-        save_backup(&backup)?;
-    }
+    let Some(backup) = saved else {
+        if current.current_service.eq_ignore_ascii_case("BTHUSB") && current.health == AdapterHealth::Started {
+            return Ok("Bluetooth is already on the native driver with no backup to restore".into());
+        }
+        return Err(format!("Bluetooth health {:?}. No saved adapter to restore.", current.health));
+    };
     let instance_id = &backup.instance_id;
     let mut cleanup_error = None;
     if current.current_service.eq_ignore_ascii_case("BTHUSB") {
-        if !clear_device_security_property(instance_id)? {
-            clear_watchdog_strikes();
-            if let Err(e) = ensure_bluetooth_radio_on() {
-                eprintln!("[watchdog] Radio restore warning: {e}");
-            }
-            return Ok(format!(
-                "Bluetooth adapter is already on native driver ({} / {}); no PnP change needed",
-                current.friendly_name, current.current_inf
-            ));
+        if clear_device_security_property(instance_id)? {
+            // A live device can retain VMREDIR permissions until re-enumerated.
+            recreate_devnode(instance_id)?;
         }
-        // A live device object can retain the old VMREDIR permissions until re-enumerated.
-        recreate_devnode(instance_id)?;
     } else {
         detach_usbip_all();
         // A failed security cleanup must not strand the radio on WinUSB or NULL.
@@ -888,26 +1011,26 @@ pub fn restore_original_bluetooth_driver() -> Result<String, String> {
         }
     }
 
-    for _ in 0..10 {
-        if let Some(adapter) = discover_usb_bt_adapter()
-            && backup_matches_adapter(&backup, &adapter)
-            && adapter.current_service.eq_ignore_ascii_case("BTHUSB")
-        {
-            clear_watchdog_strikes();
-            if let Err(e) = ensure_bluetooth_radio_on() {
-                eprintln!("[watchdog] Radio restore warning: {e}");
-            }
-            if let Some(e) = cleanup_error {
-                return Err(format!("Native driver restored, VMREDIR cleanup incomplete: {e}"));
-            }
-            return Ok(format!(
-                "Restored native Bluetooth driver for {} ({})",
-                adapter.friendly_name, adapter.current_inf
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+    let adapter = verify_native_adapter(
+        backup,
+        discover_usb_bt_adapter,
+        save_backup,
+        |id| {
+            eprintln!("[watchdog] Saved adapter reports Code 31. Restarting it once.");
+            checked_output(Path::new("pnputil.exe"), &["/restart-device", id]).map(|_| ())
+        },
+        || std::thread::sleep(std::time::Duration::from_millis(300)),
+    )?;
+    if let Err(e) = ensure_bluetooth_radio_on() {
+        eprintln!("[watchdog] Radio restore warning: {e}");
     }
-    Err("Could not verify BTHUSB on the saved adapter after driver restore".into())
+    if let Some(e) = cleanup_error {
+        return Err(format!("Native driver restored, VMREDIR cleanup incomplete: {e}"));
+    }
+    Ok(format!(
+        "Verified native Bluetooth driver for {} ({})",
+        adapter.friendly_name, adapter.current_inf
+    ))
 }
 
 const VMREDIR_ID: &str = r"USB\MS_COMP_VMREDIR";
@@ -1036,7 +1159,10 @@ fn with_driver_rollback(
     })
 }
 
-pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<String, String> {
+pub fn bind_adapter_to_inbox_winusb(
+    adapter: &DetectedUsbBtAdapter,
+    container: Option<[u8; 16]>,
+) -> Result<String, String> {
     check_takeover(&adapter.instance_id)?;
     if adapter.current_service.eq_ignore_ascii_case("WINUSB") {
         return Ok(format!("Adapter {} is already bound to WinUSB", adapter.instance_id));
@@ -1045,8 +1171,10 @@ pub fn bind_adapter_to_inbox_winusb(adapter: &DetectedUsbBtAdapter) -> Result<St
     // Exercise the same list and lookup as the actual install before releasing BTHUSB.
     probe_inbox_winusb_driver_nodes(adapter)?;
     record_watchdog_strike_or_trip(adapter)?;
-    let _ = airpods_audio::connect_or_disconnect_airpods_audio(false);
-    std::thread::sleep(std::time::Duration::from_millis(700));
+    match airpods_audio::coreaudio::disconnect_for_takeover(container) {
+        Ok(()) => std::thread::sleep(std::time::Duration::from_millis(700)),
+        Err(e) => eprintln!("[watchdog] Continuing without an audio disconnect: {e}"),
+    }
     with_driver_rollback(|| {
         // Even a failed restart after NULL installation needs a verified rollback.
         set_null_driver(&adapter.instance_id)?;
@@ -1180,25 +1308,202 @@ mod tests {
             hardware_id: instance_id.into(),
             friendly_name: "USB Bluetooth Adapter".into(),
             current_service: service.into(),
+            health: AdapterHealth::Started,
             current_inf: String::new(),
             current_provider: String::new(),
         }
     }
 
-    #[test]
-    fn physical_adapter_beats_missing_saved_id_and_ignores_other_chips() {
-        let saved = BtAdapterBackup {
-            instance_id: r"USB\VID_2C7C&PID_0130\OLD".into(),
+    fn sample_backup(instance_id: &str) -> BtAdapterBackup {
+        BtAdapterBackup {
+            instance_id: instance_id.into(),
             hardware_id: r"USB\VID_2C7C&PID_0130&REV_0001".into(),
             friendly_name: "USB Bluetooth Adapter".into(),
             original_inf: "oem66.inf".into(),
             original_provider: "Qualcomm".into(),
             crash_timestamps: Vec::new(),
-        };
+            code31_restart_attempted: false,
+        }
+    }
+
+    #[test]
+    fn only_setup_cleanup_can_leave_user_disabled_native_bluetooth_off() {
+        use AdapterHealth::*;
+        for (service, health, allowed) in [
+            ("bthusb", Problem(22), true),
+            ("WinUSB", Problem(22), false),
+            ("", Problem(22), false),
+            ("BTHUSB", Problem(31), false),
+            ("BTHUSB", Problem(43), false),
+            ("BTHUSB", Starting, false),
+            ("BTHUSB", Unknown, false),
+        ] {
+            let mut adapter = sample_adapter(RADIO, service);
+            adapter.health = health;
+            assert_eq!(RestoreGoal::SetupCleanup.leave_disabled(&adapter), allowed);
+            assert!(!RestoreGoal::Started.leave_disabled(&adapter));
+        }
+    }
+
+    #[test]
+    fn devnode_problem_number_requires_the_problem_flag() {
+        assert_eq!(devnode_health(DN_STARTED, CM_PROB_FAILED_ADD), AdapterHealth::Started);
+        assert_eq!(devnode_health(Default::default(), CM_PROB_FAILED_ADD), AdapterHealth::Starting);
+        assert_eq!(devnode_health(DN_STARTED | DN_HAS_PROBLEM, CM_PROB_FAILED_ADD), AdapterHealth::Problem(31));
+    }
+
+    #[test]
+    fn native_recovery_waits_for_stable_health_and_handles_late_code_31_once() {
+        use AdapterHealth::*;
+        let mut states = [Started, Problem(31), Problem(31), Starting, Started, Started].into_iter();
+        let mut restarts = 0;
+        let mut writes = Vec::new();
+        let restored = verify_native_adapter(
+            sample_backup("radio"),
+            || {
+                let mut a = sample_adapter("RADIO", "bthusb");
+                a.health = states.next().unwrap();
+                Some(a)
+            },
+            |backup| {
+                writes.push(backup.code31_restart_attempted);
+                Ok(())
+            },
+            |id| {
+                assert_eq!(id, "radio");
+                restarts += 1;
+                Ok(())
+            },
+            || {},
+        ).unwrap();
+        assert_eq!(restarts, 1);
+        assert_eq!(writes, [true, false]);
+        assert_eq!(restored.health, Started);
+        assert_eq!(states.len(), 0);
+    }
+
+    #[test]
+    fn restart_is_bounded_and_does_not_target_unverified_adapters() {
+        use AdapterHealth::*;
+        for (id, service, health, expected) in [
+            ("radio", "BTHUSB", Problem(31), 1),
+            ("radio", "BTHUSB", Problem(43), 0),
+            ("radio", "BTHUSB", Unknown, 0),
+            ("radio", "BTHUSB", Starting, 0),
+            ("radio", "WinUSB", Problem(31), 0),
+            ("other", "BTHUSB", Problem(31), 0),
+            ("other", "BTHUSB", Started, 0),
+        ] {
+            let mut adapter = sample_adapter(id, service);
+            adapter.health = health;
+            let mut restarts = 0;
+            let error = verify_native_adapter(
+                sample_backup("radio"), || Some(adapter.clone()), |_| Ok(()),
+                |_| { restarts += 1; Ok(()) }, || {},
+            ).unwrap_err();
+            assert_eq!(restarts, expected);
+            if expected == 1 {
+                assert!(error.contains("Code 31"));
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_retries_share_one_restart_until_the_saved_device_is_healthy() {
+        use AdapterHealth::*;
+        let dir = std::env::temp_dir().join(format!("airpods-recovery-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("backup.json");
+        // Start from the format written by older service versions.
+        let mut disk = serde_json::to_value(sample_backup(RADIO)).unwrap();
+        disk.as_object_mut().unwrap().remove("code31_restart_attempted");
+        disk["crash_timestamps"] = serde_json::json!([42]);
+        fs::write(&path, disk.to_string()).unwrap();
+        let read = || serde_json::from_slice::<BtAdapterBackup>(&fs::read(&path).unwrap()).unwrap();
+        let mut restarts = 0;
+        for (health, expected, strikes) in [
+            (Problem(31), 1, 1),
+            (Problem(31), 1, 1),
+            (Started, 1, 0),
+            (Problem(31), 2, 0),
+        ] {
+            let mut device = sample_adapter(RADIO, "BTHUSB");
+            device.health = health;
+            let result = verify_native_adapter(
+                read(),
+                || Some(device.clone()),
+                |b| write_backup(&path, b),
+                |_| {
+                    assert!(read().code31_restart_attempted);
+                    restarts += 1;
+                    Ok(())
+                },
+                || {},
+            );
+            assert_eq!(result.is_ok(), health == Started);
+            assert_eq!(restarts, expected);
+            let saved = read();
+            assert_eq!(saved.instance_id, RADIO);
+            assert_eq!(saved.code31_restart_attempted, health != Started);
+            assert_eq!(saved.crash_timestamps.len(), strikes);
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn code_31_requires_a_saved_attempt_even_if_pnputil_times_out() {
+        let mut device = sample_adapter(RADIO, "BTHUSB");
+        device.health = AdapterHealth::Problem(31);
+        let mut saved = sample_backup(RADIO);
+        let error = verify_native_adapter(
+            saved.clone(), || Some(device.clone()), |_| Err("disk full".into()),
+            |_| panic!("restart without durable record"), || {},
+        ).unwrap_err();
+        assert!(error.contains("disk full"));
+        let error = verify_native_adapter(
+            saved.clone(), || Some(device.clone()),
+            |b| { saved = b.clone(); Ok(()) }, |_| Err("timeout".into()), || {},
+        ).unwrap_err();
+        assert!(error.contains("timeout"));
+        assert!(saved.code31_restart_attempted);
+        assert!(verify_native_adapter(
+            saved, || Some(device.clone()), |_| panic!("unexpected write"),
+            |_| panic!("duplicate restart"), || {},
+        ).is_err());
+    }
+
+    #[test]
+    fn transient_code_31_does_not_restart_the_adapter() {
+        use AdapterHealth::*;
+        let mut states = [Problem(31), Started, Started].into_iter();
+        verify_native_adapter(
+            sample_backup("radio"),
+            || {
+                let mut a = sample_adapter("radio", "BTHUSB");
+                a.health = states.next().unwrap();
+                Some(a)
+            },
+            |_| panic!("transient PnP failure must not change the backup"),
+            |_| panic!("transient PnP failure"),
+            || {},
+        ).unwrap();
+    }
+
+    #[test]
+    fn physical_adapter_beats_missing_saved_id_and_ignores_other_chips() {
+        let saved = sample_backup(r"USB\VID_2C7C&PID_0130\OLD");
         let physical = sample_adapter(r"USB\VID_2C7C&PID_0130\NEW", "WINUSB");
         let other = sample_adapter(r"USB\VID_0BDA&PID_D922\DONGLE", "BTHUSB");
         let picked = select_physical_adapter(&[other, physical.clone()], Some(&saved)).unwrap();
         assert_eq!(picked.instance_id, physical.instance_id);
+        // A discovery candidate is insufficient to authorize a recovery or
+        // rewrite the saved ID, even if only the same chip is visible twice.
+        assert!(saved.require_instance(&picked).is_err());
+        let mut replacement = sample_adapter(&picked.instance_id, "BTHUSB");
+        replacement.health = AdapterHealth::Problem(31);
+        assert!(saved.require_instance(&replacement).is_err());
+        assert!(saved.require_instance(&sample_adapter(&saved.instance_id.to_lowercase(), "BTHUSB")).is_ok());
         assert!(looks_like_usbip_node(
             r"ROOT\USB\0000",
             "USBip 3.X Emulated Host Controller"
