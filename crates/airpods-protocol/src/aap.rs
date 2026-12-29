@@ -20,6 +20,7 @@ pub const OPCODE_SET_FEATURES: u16 = 0x004D;
 // Control Command (`0x0009`) Identifiers (byte 6)
 pub const CTRL_MIC_MODE: u8 = 0x01;
 pub const CTRL_OWNS_CONNECTION: u8 = 0x06;
+pub const CTRL_JITTER_BUFFER: u8 = 0x0B;
 pub const CTRL_LISTENING_MODE: u8 = 0x0D;
 pub const CTRL_CLICK_SPEED: u8 = 0x17;
 pub const CTRL_HOLD_DURATION: u8 = 0x18;
@@ -242,6 +243,31 @@ pub fn encode_subscribe_notifications() -> Vec<u8> {
 /// Generic 11-byte AAP Control Command (`04 00 04 00 09 00 <id> <d1> <d2> <d3> <d4>`).
 pub fn encode_control_command(id: u8, d1: u8, d2: u8, d3: u8, d4: u8) -> Vec<u8> {
     vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00, id, d1, d2, d3, d4]
+}
+
+/// A2DP jitter-buffer requests. These are policy values in milliseconds,
+/// not measurements of the time from the application to the listener.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum JitterBuffer {
+    Ms30 = 30,
+    Ms40 = 40,
+    LowLatency = 60,
+    Balanced = 80,
+    #[default]
+    Standard = 150,
+}
+
+impl JitterBuffer {
+    pub fn encode(self) -> Vec<u8> {
+        let [a, b, c, d] = (self as u32).to_le_bytes();
+        encode_control_command(CTRL_JITTER_BUFFER, a, b, c, d)
+    }
+}
+
+pub fn is_jitter_buffer_control(raw: &[u8]) -> bool {
+    raw.starts_with(&[4, 0, 4, 0, 9, 0, CTRL_JITTER_BUFFER])
 }
 
 pub fn encode_set_listening_mode(mode: ListeningMode) -> Option<Vec<u8>> {
@@ -528,6 +554,35 @@ pub fn decode_aap_packet(raw: &[u8]) -> Option<AapEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_studio_targets_round_trip_on_the_pipe() {
+        for mode in [JitterBuffer::Ms30, JitterBuffer::Ms40, JitterBuffer::LowLatency,
+            JitterBuffer::Balanced, JitterBuffer::Standard] {
+            let payload = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<JitterBuffer>(&payload).unwrap(), mode);
+        }
+        assert!(serde_json::from_str::<JitterBuffer>(r#""ms50""#).is_err());
+    }
+
+    #[test]
+    fn pro3_jitter_buffer_uses_control_0b_and_little_endian_milliseconds() {
+        // AirPods Pro 3 (9B47), macOS spatial playback and return to idle.
+        for (setting, ms) in [
+            (JitterBuffer::Ms30, 30),
+            (JitterBuffer::Ms40, 40),
+            (JitterBuffer::LowLatency, 0x3c),
+            (JitterBuffer::Balanced, 0x50),
+            (JitterBuffer::Standard, 0x96),
+        ] {
+            let packet = setting.encode();
+            assert_eq!(packet, [4, 0, 4, 0, 9, 0, 0x0b, ms, 0, 0, 0]);
+            assert!(is_jitter_buffer_control(&packet));
+            assert!(!is_jitter_buffer_control(&packet[..6]));
+        }
+        assert!(!is_jitter_buffer_control(&encode_claim_connection()));
+        assert!(!is_jitter_buffer_control(&[4, 0, 4, 0, 0x0b, 0, 0x3c]));
+    }
 
     #[test]
     fn ignores_empty_or_truncated_battery_lists() {

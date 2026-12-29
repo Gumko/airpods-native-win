@@ -26,6 +26,7 @@ static REPAIRING: AtomicBool = AtomicBool::new(false);
 struct PipeGuard;
 impl PipeGuard {
     fn open()->Result<Self,String>{Ok(Self)}
+    fn send_jitter_buffer(&self,_:JitterBuffer,_:u64)->Result<(),String>{panic!("old proxy")}
     fn send_studio(&self,_:bool,id:u8)->Result<(),String>{
         DISCOVERING.store(id==255, Ordering::SeqCst);
         Ok(())
@@ -35,7 +36,10 @@ impl PipeGuard {
         if REPAIRING.load(Ordering::SeqCst) {
             POLLS_DURING_REPAIR.fetch_add(1,Ordering::SeqCst);
         }
-        Ok(vec![ServiceToClient::Status{container:None,aap_connected:true,safe_mode:false,acl_handle:Some(1),
+        Ok(vec![ServiceToClient::Status{
+        container:None,product_id:None,
+        aap_connected:true,safe_mode:false,acl_handle:Some(1),
+        keepalive_suspended:false,
         packets_rx:0,packets_tx:0,adapter_taken:true,ble_proximity:true,le_scan_enabled:None,
         last_disconnect_reason:None,last_error:None}])
     }
@@ -180,8 +184,10 @@ fn audit_audio_reprobes_after_temporary_unavailability(){
 """)
 assert "PipeGuard(HANDLE)" not in p.read_text("utf8")
 assert "fn reset_a2dp_after_mic()->bool{" in p.read_text("utf8")
+# MSVC receives an extended-length manifest path and cannot normalize mixed separators.
+build_dir = (Path("target") / "audit-build").resolve()
 cmd = ["cargo", "test", "--manifest-path", str(root/"Cargo.toml"),
-       "--locked", "--offline", "--target-dir", "target/audit-build",
+       "--locked", "--offline", "--target-dir", str(build_dir),
        "--no-fail-fast", "-p", "airpods-app", "-p", "airpods-protocol",
        "-p", "airpods-audio", "audit_"]
 with (root/"results.txt").open("wb") as out:

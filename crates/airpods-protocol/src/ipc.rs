@@ -1,3 +1,4 @@
+use crate::aap::JitterBuffer;
 use serde::{Deserialize, Serialize};
 
 /// Windows Named Pipe exposed by `airpods-hci-service` for Tier 1 AAP communication.
@@ -10,6 +11,9 @@ pub enum ServiceToClient {
     Status {
         #[serde(default)]
         container: Option<[u8; 16]>,
+        /// Model verified against the current Classic address by the proxy.
+        #[serde(default)]
+        product_id: Option<u16>,
         /// Older proxies forward AAP only. Do not start active discovery for them.
         #[serde(default)]
         ble_proximity: bool,
@@ -20,6 +24,9 @@ pub enum ServiceToClient {
         /// Last HCI `Disconnection Complete` (`0x05`) reason byte (`0x08` timeout, `0x13` remote user, `0x16` local host).
         #[serde(default)]
         last_disconnect_reason: Option<u8>,
+        /// Pause our silent render client while a Studio override or its restore needs a restart.
+        #[serde(default)]
+        keepalive_suspended: bool,
         aap_connected: bool,
         adapter_taken: bool,
         safe_mode: bool,
@@ -44,6 +51,14 @@ pub enum ServiceToClient {
     /// Fired when the controller receives Classic ACL `HCI_Connection_Request` (`0x04`)
     /// from the paired target AirPods BD_ADDR (often 400-500 ms ahead of BLE `0x07`).
     IncomingAclRequest,
+    /// Per-pipe capability and request acknowledgement. This is not a measurement
+    /// or a confirmation from the earbuds. Older services omit this message.
+    JitterBuffer {
+        /// Zero announces the capability. Positive IDs echo one selection on this pipe.
+        request_id: u64,
+        requested: JitterBuffer,
+        busy: bool,
+    },
     /// Non-PII HCI/AVDTP audio diagnostics (A2DP codec config, SCO link state).
     Diagnostic {
         message: String,
@@ -56,6 +71,12 @@ pub enum ServiceToClient {
 pub enum ClientToService {
     /// Exclusive, pipe-scoped stream. Motion 255 requests the directory, 0 stops.
     Studio { mic: bool, motion: u8 },
+    /// Optional, independent of mic and tracking. Standard releases this pipe's request.
+    SetJitterBuffer {
+        mode: JitterBuffer,
+        #[serde(default)]
+        request_id: u64,
+    },
     SendAap {
         /// Hex-encoded outbound AAP payload.
         hex: String,
@@ -98,10 +119,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jitter_buffer_ipc_only_accepts_named_presets() {
+        let cmd = ClientToService::SetJitterBuffer { mode: JitterBuffer::LowLatency, request_id: 17 };
+        let encoded = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(encoded, r#"{"type":"set_jitter_buffer","mode":"low_latency","request_id":17}"#);
+        assert_eq!(serde_json::from_str::<ClientToService>(&encoded).unwrap(), cmd);
+        for mode in ["0", "45", "null", r#""custom""#] {
+            let line = encoded.replace(r#""low_latency""#, mode);
+            assert!(serde_json::from_str::<ClientToService>(&line).is_err());
+        }
+    }
+
+    #[test]
+    fn unnumbered_buffer_replies_cannot_advertise_the_new_protocol() {
+        let legacy = r#"{"type":"jitter_buffer","requested":"standard","busy":false}"#;
+        assert!(serde_json::from_str::<ServiceToClient>(legacy).is_err());
+        let legacy_cmd = r#"{"type":"set_jitter_buffer","mode":"standard"}"#;
+        assert!(matches!(serde_json::from_str::<ClientToService>(legacy_cmd),
+            Ok(ClientToService::SetJitterBuffer { request_id: 0, .. })));
+    }
+
+    #[test]
     fn older_proxy_does_not_trigger_active_ble_scanning() {
         let line = r#"{"type":"status","aap_connected":false,"adapter_taken":true,"safe_mode":false,"acl_handle":null,"packets_rx":0,"packets_tx":0,"last_error":null}"#;
         assert!(matches!(serde_json::from_str::<ServiceToClient>(line),
-            Ok(ServiceToClient::Status { ble_proximity: false, .. })));
+            Ok(ServiceToClient::Status {
+                product_id: None,
+                ble_proximity: false,
+                keepalive_suspended: false,
+                ..
+            })));
     }
 
     #[test]

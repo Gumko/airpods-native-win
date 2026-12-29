@@ -7,7 +7,7 @@ use crate::i18n::{
 use crate::studio_runner::{StudioPhase, StudioSnapshot};
 use crate::ui::{Win11Theme, draw_device_glyph, with_alpha};
 use airpods_audio::{AudioStatusSnapshot, ChimeSide};
-use airpods_protocol::aap::{CYCLE_ADAPTIVE, CYCLE_ANC, CYCLE_OFF, CYCLE_TRANSPARENCY};
+use airpods_protocol::aap::{CYCLE_ADAPTIVE, CYCLE_ANC, CYCLE_OFF, CYCLE_TRANSPARENCY, JitterBuffer};
 use airpods_protocol::{AirPodsSnapshot, BatteryLevel, ListeningMode, MicMode, TelemetrySource};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -89,6 +89,7 @@ pub enum UiAction {
     StudioToggleOpenTrack,
     StudioToggleSpatial,
     StudioSetSpatialWidth(u8),
+    StudioSetJitterBuffer(JitterBuffer),
     StudioRecenter,
     StudioToggleRun,
     SetWidgetMode(WidgetMode),
@@ -2823,6 +2824,52 @@ impl FlyoutRenderer {
                 },
             );
         }
+
+        // A separate playback control, also available without motion, VB-CABLE or mic.
+        if snap.model == airpods_protocol::AirPodsModel::AirPodsPro3 || studio.jitter_buffer.is_some() {
+            let presets = [
+                (JitterBuffer::Standard, s.studio_buffer_default),
+                (JitterBuffer::Balanced, s.studio_buffer_80),
+                (JitterBuffer::LowLatency, s.studio_buffer_60),
+                (JitterBuffer::Ms40, s.studio_buffer_40),
+                (JitterBuffer::Ms30, s.studio_buffer_30),
+            ];
+            let preset_w = (inner_w + gap) / presets.len() as f32 - gap;
+            let enabled = running && studio.jitter_buffer.is_some();
+            let card = D2D_RECT_F { left: pad, top: 406.0, right: w_dip - pad, bottom: 481.0 };
+            let subtitle = if studio.jitter_timed_out {
+                s.studio_buffer_timeout
+            } else if studio.jitter_busy {
+                s.studio_buffer_busy
+            } else if running && !enabled {
+                s.studio_buffer_unavailable
+            } else {
+                s.studio_buffer_title
+            };
+            unsafe {
+                draw_rounded_card(rt, card, 10.0, theme.card_bg, theme.card_border);
+                draw_str(
+                    rt, &self.fmt_body, subtitle,
+                    D2D_RECT_F { left: card.left + 10.0, top: 412.0, right: card.right - 10.0, bottom: 435.0 },
+                    if enabled { theme.text_primary } else { theme.text_muted },
+                );
+            }
+            for (i, (mode, label)) in presets.into_iter().enumerate() {
+                let left = card.left + 10.0 + i as f32 * (preset_w + gap);
+                let rc = D2D_RECT_F { left, top: 439.0, right: left + preset_w, bottom: 470.0 };
+                let idx = if enabled {
+                    push_hit(ui, rc, UiAction::StudioSetJitterBuffer(mode))
+                } else if !running {
+                    push_hit(ui, rc, UiAction::StudioLockedInfo)
+                } else {
+                    usize::MAX
+                };
+                let selected = !studio.jitter_busy
+                    && !studio.jitter_timed_out
+                    && studio.jitter_buffer == Some(mode);
+                draw_pill(rc, label, selected, enabled, idx);
+            }
+        }
     }
 }
 
@@ -2865,6 +2912,7 @@ fn action_tooltip(action: &UiAction, lang: Language, is_connected: bool) -> Opti
         UiAction::StudioToggleOpenTrack => Some(s.hint_studio_opentrack),
         UiAction::StudioToggleSpatial => Some(s.hint_studio_spatial),
         UiAction::StudioSetSpatialWidth(_) => Some(s.hint_studio_width),
+        UiAction::StudioSetJitterBuffer(_) => Some(s.hint_studio_buffer),
         UiAction::StudioRecenter => Some(s.hint_studio_center),
         UiAction::StudioToggleRun => Some(s.hint_studio_run),
         UiAction::SetWidgetMode(_) => Some(s.hint_widget_style),

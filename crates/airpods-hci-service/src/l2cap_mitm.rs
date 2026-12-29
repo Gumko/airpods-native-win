@@ -1,6 +1,6 @@
 use airpods_protocol::aap::{
-    AAP_L2CAP_PSM, encode_claim_connection, encode_enable_features, encode_handshake,
-    encode_subscribe_notifications,
+    AAP_L2CAP_PSM, JitterBuffer, encode_claim_connection, encode_enable_features, encode_handshake,
+    encode_subscribe_notifications, is_jitter_buffer_control,
 };
 use airpods_protocol::studio::MAX2_MOTION_POLL;
 use std::collections::{HashMap, VecDeque};
@@ -34,28 +34,167 @@ const AVDTP_SET_CONFIGURATION: u8 = 0x03;
 const AVDTP_RECONFIGURE: u8 = 0x05;
 const AVDTP_START: u8 = 0x07;
 const AVDTP_CLOSE: u8 = 0x08;
+const AVDTP_SUSPEND: u8 = 0x09;
 const AVDTP_ABORT: u8 = 0x0A;
+const AVDTP_DELAY_REPORT: u8 = 0x0D;
+const MEDIA_CODEC: u8 = 0x07;
+const DELAY_REPORTING: u8 = 0x08;
 
-/// Passive diagnostics only. CID numbers belong to different namespaces on the
+// Keep only signaling metadata from one Windows USB transfer. Compound
+// signaling PDUs may contain several channel responses or disconnects.
+enum AvdtpWrite {
+    Connection { id: u8, body: [u8; 8] },
+    Disconnect { code: u8, id: u8, body: [u8; 4] },
+    Reply { cid: u16, header: [u8; 2] },
+}
+
+/// Passive observation only. CID numbers belong to different namespaces on the
 /// two ends of the same ACL. Media and signaling CIDs can numerically overlap.
 #[derive(Default)]
 struct AvdtpMonitor {
+    deferred: Vec<AvdtpWrite>,
     // (initiated by Windows, signaling identifier, source CID)
     opening: Option<(bool, u8, u16)>,
     // (Windows CID, AirPods CID) of the first AVDTP channel on this ACL
     channel: Option<(u16, u16)>,
-    pending: Option<AvdtpCommand>,
-    accepted: Option<(u8, String)>,
+    // A second PSM 0x19 connection carries media in the single-stream AAC
+    // configuration. Keep it independent of the signaling transaction.
+    media_opening: Option<(bool, u8, u16)>,
+    media_channel: Option<(u16, u16)>,
+    // Each initiator owns its own 4-bit transaction label space.
+    pending: HashMap<(bool, u8), AvdtpCommand>,
+    accepted: Option<(StreamEndpoints, Configuration)>,
+    // Received on the signaling CID. No AAP request or host default populates it.
+    last_delay: Option<(std::time::Instant, u16)>,
+    streaming: Option<StreamEndpoints>,
+}
+
+#[derive(Clone, Copy)]
+struct StreamEndpoints {
+    windows: Option<u8>,
+    airpods: Option<u8>,
+}
+
+impl StreamEndpoints {
+    // SET_CONFIGURATION binds both SEIDs. If observation began at START,
+    // only one end of this stereo stream is known. Never compare SEIDs
+    // belonging to opposite devices.
+    fn matches(self, other: Self) -> bool {
+        self.windows.zip(other.windows).is_none_or(|(a, b)| a == b)
+            && self.airpods.zip(other.airpods).is_none_or(|(a, b)| a == b)
+    }
 }
 
 struct AvdtpCommand {
-    label: u8,
     signal: u8,
-    endpoint: u8,
-    codec: Option<String>,
+    endpoints: StreamEndpoints,
+    config: Option<Configuration>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Configuration {
+    codec: Codec,
+    delay_reporting: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Codec {
+    Aac { bitrate: u32, vbr: bool },
+    AppleAacEld,
+    Sbc { min: u8, max: u8 },
+    Other(u8),
+    Unknown,
+}
+
+impl std::fmt::Display for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Aac { bitrate, vbr } => write!(f, "AAC bitrate={bitrate} vbr={vbr}"),
+            Self::AppleAacEld => f.write_str("Apple AAC-ELD"),
+            Self::Sbc { min, max } => write!(f, "SBC bitpool={min}..{max}"),
+            Self::Other(id) => write!(f, "codec=0x{id:02X}"),
+            Self::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
+impl Configuration {
+    // Read the whole list. Delay Reporting can follow Media Codec.
+    fn parse(mut caps: &[u8]) -> Option<Self> {
+        let mut codec = Codec::Unknown;
+        let mut delay = false;
+        while !caps.is_empty() {
+            let [category, len, rest @ ..] = caps else { return None };
+            let (body, remaining) = rest.split_at_checked(usize::from(*len))?;
+            caps = remaining;
+            match *category {
+                MEDIA_CODEC => {
+                    if codec != Codec::Unknown {
+                        return None;
+                    }
+                    codec = match body {
+                        [0, 0, _, _, min, max] => Codec::Sbc { min: *min, max: *max },
+                        [0, 2, _, _, _, hi, mid, lo] => Codec::Aac {
+                            bitrate: u32::from_be_bytes([0, hi & 0x7F, *mid, *lo]),
+                            vbr: hi & 0x80 != 0,
+                        },
+                        [0, 0xFF, 0x4C, 0, 0, 0, 1, 0x80, ..] => Codec::AppleAacEld,
+                        [_, id, ..] => Codec::Other(*id),
+                        _ => return None,
+                    };
+                }
+                DELAY_REPORTING if body.is_empty() && !delay => delay = true,
+                DELAY_REPORTING => return None,
+                _ => {}
+            }
+        }
+        Some(Self { codec, delay_reporting: Some(delay) })
+    }
 }
 
 impl AvdtpMonitor {
+    fn disconnect_pair(from_windows: bool, code: u8, first: u16, second: u16) -> (u16, u16) {
+        // Responses echo the request's DCID and SCID in the same order.
+        if from_windows == (code == L2CAP_DISCONN_RSP) {
+            (first, second)
+        } else {
+            (second, first)
+        }
+    }
+
+    // Record requests immediately so a fast peer response can find them.
+    // Windows responses and teardown take effect only after a full Bulk OUT.
+    fn defer_signaling(&mut self, code: u8, id: u8, data: &[u8]) -> bool {
+        match code {
+            L2CAP_CONN_RSP => {
+                if let Ok(body) = <[u8; 8]>::try_from(data) {
+                    let key = Some((false, id, u16::from_le_bytes([body[2], body[3]])));
+                    if self.opening == key || self.media_opening == key {
+                        self.deferred.push(AvdtpWrite::Connection { id, body });
+                    }
+                }
+            }
+            L2CAP_DISCONN_REQ | L2CAP_DISCONN_RSP => {
+                if let Ok(body) = <[u8; 4]>::try_from(data) {
+                    self.deferred.push(AvdtpWrite::Disconnect { code, id, body });
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn defer_reply(&mut self, cid: u16, pdu: &[u8]) -> bool {
+        if self.channel.is_some_and(|(_, remote)| cid == remote)
+            && let [tag, signal, ..] = pdu
+            && matches!(tag & 0x0F, 1..=3)
+        {
+            self.deferred.push(AvdtpWrite::Reply { cid, header: [*tag, *signal] });
+            return true;
+        }
+        false
+    }
+
     fn signaling(&mut self, from_windows: bool, code: u8, id: u8, data: &[u8]) {
         let [a, b, c, d, rest @ ..] = data else {
             return;
@@ -66,14 +205,24 @@ impl AvdtpMonitor {
             L2CAP_CONN_REQ if first == AVDTP_PSM && self.channel.is_none() => {
                 self.opening = Some((from_windows, id, second));
             }
-            L2CAP_CONN_RSP
-                if rest.len() >= 4 && self.opening == Some((!from_windows, id, second)) =>
-            {
+            L2CAP_CONN_REQ if first == AVDTP_PSM && self.accepted.is_some()
+                && self.media_channel.is_none() => {
+                self.media_opening = Some((from_windows, id, second));
+            }
+            L2CAP_CONN_RSP if rest.len() >= 4 => {
+                let key = Some((!from_windows, id, second));
+                let (pending, channel) = if self.opening == key {
+                    (&mut self.opening, &mut self.channel)
+                } else if self.media_opening == key {
+                    (&mut self.media_opening, &mut self.media_channel)
+                } else {
+                    return;
+                };
                 let result = u16::from_le_bytes([rest[0], rest[1]]);
                 if result != 1 {
-                    self.opening = None;
+                    *pending = None;
                     if result == 0 {
-                        self.channel = Some(if from_windows {
+                        *channel = Some(if from_windows {
                             (first, second)
                         } else {
                             (second, first)
@@ -82,87 +231,149 @@ impl AvdtpMonitor {
                 }
             }
             L2CAP_DISCONN_REQ | L2CAP_DISCONN_RSP => {
-                // Responses echo the request's DCID and SCID in the same order.
-                let local_first = from_windows == (code == L2CAP_DISCONN_RSP);
-                let pair = if local_first {
-                    (first, second)
-                } else {
-                    (second, first)
-                };
+                let pair = Self::disconnect_pair(from_windows, code, first, second);
                 if self.channel == Some(pair) {
                     *self = Self::default();
+                } else if self.media_channel == Some(pair) {
+                    self.media_channel = None;
+                    self.streaming = None;
+                    self.last_delay = None;
+                    // A late START reply cannot restart a bearer that no longer exists.
+                    self.pending.retain(|_, cmd| cmd.signal != AVDTP_START);
                 }
             }
             _ => {}
         }
     }
 
-    fn command(&mut self, cid: u16, pdu: &[u8]) -> Option<String> {
-        if self.channel?.1 != cid || pdu.len() < 3 || pdu[0] & 0x0F != 0 {
+    fn observe(&mut self, from_windows: bool, cid: u16, pdu: &[u8]) -> Option<String> {
+        let (local, remote) = self.channel?;
+        let destination = if from_windows { remote } else { local };
+        if cid != destination || pdu.len() < 2 {
             return None;
         }
+        match pdu[0] & 0x0F {
+            0 => self.command(from_windows, pdu),
+            1..=3 => self.response(from_windows, pdu),
+            _ => None, // Fragmented AVDTP signaling.
+        }
+    }
+
+    fn command(&mut self, from_windows: bool, pdu: &[u8]) -> Option<String> {
+        let key = (from_windows, pdu[0] >> 4);
+        self.pending.remove(&key);
         let signal = pdu[1] & 0x3F;
-        let endpoint = pdu[2] >> 2;
-        // SET carries ACP and INT SEIDs. RECONFIGURE carries only ACP SEID.
-        let codec = match signal {
-            AVDTP_SET_CONFIGURATION => describe_avdtp_codec(pdu.get(4..)?),
-            AVDTP_RECONFIGURE => describe_avdtp_codec(&pdu[3..]),
-            AVDTP_START | AVDTP_CLOSE | AVDTP_ABORT => None,
+        if signal == AVDTP_DELAY_REPORT {
+            // Sink -> source command, ACP SEID is in Windows' namespace.
+            // The reported transport delay is a big-endian count of 100 us.
+            let [_, AVDTP_DELAY_REPORT, acp, hi, lo] = pdu else { return None };
+            let seid = acp >> 2;
+            if from_windows || acp & 3 != 0 || !(1..=62).contains(&seid)
+                || self.accepted.as_ref()?.0.windows != Some(seid)
+            {
+                return None;
+            }
+            let delay = u16::from_be_bytes([*hi, *lo]);
+            self.last_delay = Some((std::time::Instant::now(), delay));
+            return Some(format!("A2DP AVDTP DELAY_REPORT: {}.{} ms", delay / 10, delay % 10));
+        }
+        let acceptor = Some(pdu.get(2)? >> 2);
+        let initiator = if signal == AVDTP_SET_CONFIGURATION {
+            Some(pdu.get(3)? >> 2)
+        } else {
+            None
+        };
+        let endpoints = if from_windows {
+            StreamEndpoints { windows: initiator, airpods: acceptor }
+        } else {
+            StreamEndpoints { windows: acceptor, airpods: initiator }
+        };
+        let config = match signal {
+            AVDTP_SET_CONFIGURATION => Some(Configuration::parse(pdu.get(4..)?)?),
+            AVDTP_RECONFIGURE => Some(Configuration::parse(&pdu[3..])?),
+            AVDTP_START | AVDTP_SUSPEND | AVDTP_CLOSE | AVDTP_ABORT => None,
             _ => return None,
         };
-        let request = codec.as_ref().map(|codec| {
+        let request = config.as_ref().map(|cfg| {
             let name = if signal == AVDTP_SET_CONFIGURATION {
                 "SET_CONFIGURATION"
             } else {
                 "RECONFIGURE"
             };
-            format!("A2DP AVDTP {name}: {codec} (requested)")
+            format!("A2DP AVDTP {name}: {} (requested)", cfg.codec)
         });
-        self.pending = Some(AvdtpCommand {
-            label: pdu[0] >> 4,
-            signal,
-            endpoint,
-            codec,
-        });
+        self.pending.insert(key, AvdtpCommand { signal, endpoints, config });
         request
     }
 
-    fn response(&mut self, cid: u16, pdu: &[u8]) -> Option<String> {
-        if self.channel?.0 != cid || pdu.len() < 2 || !matches!(pdu[0] & 0x0F, 1..=3) {
+    fn response(&mut self, from_windows: bool, pdu: &[u8]) -> Option<String> {
+        let key = (!from_windows, pdu[0] >> 4);
+        if self.pending.get(&key)?.signal != pdu[1] & 0x3F {
             return None;
         }
-        let cmd = self.pending.as_ref()?;
-        if pdu[0] >> 4 != cmd.label || pdu[1] & 0x3F != cmd.signal {
-            return None;
-        }
-        let cmd = self.pending.take()?;
+        let cmd = self.pending.remove(&key)?;
         if pdu[0] & 3 != 2 {
             return Some(format!("A2DP AVDTP rejected signal=0x{:02X}", cmd.signal));
         }
-        match cmd.signal {
-            AVDTP_RECONFIGURE if cmd.codec.is_none() => {}
-            AVDTP_SET_CONFIGURATION | AVDTP_RECONFIGURE => {
-                self.accepted = cmd.codec.map(|codec| (cmd.endpoint, codec));
+        // A label matches a transaction, not necessarily the configured stream.
+        // Only SET_CONFIGURATION can replace the tracked pair of SEIDs.
+        let endpoints = match &self.accepted {
+            Some((pair, _)) if cmd.signal != AVDTP_SET_CONFIGURATION => {
+                if !pair.matches(cmd.endpoints) {
+                    return None;
+                }
+                *pair
             }
-            AVDTP_CLOSE | AVDTP_ABORT => {
-                if self.accepted.as_ref().is_some_and(|(sep, _)| *sep == cmd.endpoint) {
+            _ => cmd.endpoints,
+        };
+        match cmd.signal {
+            AVDTP_SET_CONFIGURATION | AVDTP_RECONFIGURE => {
+                let mut cfg = cmd.config?;
+                if cmd.signal == AVDTP_SET_CONFIGURATION {
+                    self.media_opening = None;
+                    self.media_channel = None;
+                }
+                if cmd.signal == AVDTP_RECONFIGURE {
+                    // RECONFIGURE omits transport services already negotiated at SET.
+                    let prev = self.accepted.as_ref().filter(|(pair, _)| pair.matches(endpoints));
+                    cfg.delay_reporting = prev.and_then(|(_, cfg)| cfg.delay_reporting);
+                    if cfg.codec == Codec::Unknown && let Some((_, previous)) = prev {
+                        cfg.codec = previous.codec.clone();
+                    }
+                }
+                self.last_delay = None;
+                self.accepted = Some((endpoints, cfg));
+            }
+            AVDTP_START => self.streaming = Some(endpoints),
+            AVDTP_SUSPEND | AVDTP_CLOSE | AVDTP_ABORT => {
+                if self.streaming.is_some_and(|pair| pair.matches(endpoints)) {
+                    self.streaming = None;
+                }
+                if cmd.signal != AVDTP_SUSPEND {
+                    // An opposite-direction START or RECONFIGURE may still
+                    // be awaiting a reply for the stream that just ended.
+                    self.pending.retain(|_, old| !old.endpoints.matches(endpoints));
                     self.accepted = None;
+                    self.last_delay = None;
+                    self.media_opening = None;
+                    self.media_channel = None;
                 }
                 return None;
             }
             _ => {}
         }
-        let codec = self
-            .accepted
-            .as_ref()
-            .filter(|(sep, _)| *sep == cmd.endpoint)
-            .map_or("unknown", |(_, codec)| codec.as_str());
-        let action = if cmd.signal == AVDTP_START {
-            "START"
+        let cfg = self.accepted.as_ref().filter(|(pair, _)| pair.matches(endpoints));
+        let codec = cfg.map_or(&Codec::Unknown, |(_, cfg)| &cfg.codec);
+        if cmd.signal == AVDTP_START {
+            Some(format!("A2DP AVDTP START accepted: {codec}"))
         } else {
-            "configuration"
-        };
-        Some(format!("A2DP AVDTP {action} accepted: {codec}"))
+            let reporting = match cfg.and_then(|(_, cfg)| cfg.delay_reporting) {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unknown",
+            };
+            Some(format!("A2DP AVDTP configuration accepted: {codec} delay_reporting={reporting}"))
+        }
     }
 }
 
@@ -214,7 +425,19 @@ pub enum MitmAclRxAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LastTx {
     Target,
+    Motion,
+    Jitter(JitterBuffer),
+    RestoreBeforeClose { cid: u16, attempts: u8 },
     OtherClassic(u16),
+}
+
+// A permanent USB failure must not starve Windows' Bulk OUT queue.
+const MAX_JITTER_ATTEMPTS: u8 = 3;
+
+enum QueuedAcl {
+    Packet(Vec<u8>),
+    // Keep the restore ahead of its disconnect even if a write fails.
+    RestoreBeforeClose { cid: u16, attempts: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,9 +494,20 @@ pub struct L2capMitm {
     /// Latched when `HCI_Connection_Request` (`0x04`, ACL) arrives from `target_bd_addr`.
     pending_incoming_acl: bool,
     /// Outbound HCI ACL frames ready to transmit directly to the physical USB Bulk OUT pipe.
-    tx_queue: VecDeque<Vec<u8>>,
+    tx_queue: VecDeque<QueuedAcl>,
     /// At most one deferred sample request. Control and signaling PDUs take priority.
     motion_poll: Option<Weak<()>>,
+    /// A pipe owns the request, never the adapter. Resolve it at submission time
+    /// so a stalled controller cannot replay presets from a closed Studio session.
+    jitter_request: Option<(JitterBuffer, Weak<()>)>,
+    // A true bearer teardown restores Standard until the next stream or click.
+    // An ordinary SUSPEND retains the selection for the following START.
+    studio_wait_for_stream: bool,
+    // After restoring Standard during playback, the current stream may still
+    // use the previous buffer. Let Windows reach its next natural pause.
+    resume_keepalive_after_pause: bool,
+    written_jitter: JitterBuffer,
+    failed_jitter: Option<(JitterBuffer, u8)>,
     /// Decoded inbound raw AAP payloads ready to broadcast to Named Pipe IPC clients.
     inbound_aap: VecDeque<Vec<u8>>,
     avdtp: AvdtpMonitor,
@@ -315,6 +549,11 @@ impl L2capMitm {
             pending_incoming_acl: false,
             tx_queue: VecDeque::new(),
             motion_poll: None,
+            jitter_request: None,
+            studio_wait_for_stream: false,
+            resume_keepalive_after_pause: false,
+            written_jitter: JitterBuffer::Standard,
+            failed_jitter: None,
             inbound_aap: VecDeque::new(),
             avdtp: AvdtpMonitor::default(),
             diag_events: VecDeque::new(),
@@ -370,7 +609,66 @@ impl L2capMitm {
     pub fn has_pending_aap_tx(&self) -> bool {
         self.windows_fragment_remaining == 0
             && (!self.tx_queue.is_empty()
+                || self.pending_jitter_buffer().is_some()
                 || self.motion_poll.as_ref().is_some_and(|p| p.strong_count() != 0))
+    }
+
+    pub fn set_jitter_buffer(&mut self, mode: JitterBuffer, owner: Weak<()>) {
+        if self.is_aap_open() && !self.safe_mode {
+            self.jitter_request = (mode != JitterBuffer::Standard).then_some((mode, owner));
+            self.studio_wait_for_stream = false;
+            self.failed_jitter = None;
+        }
+    }
+
+    pub fn keepalive_suspended(&self) -> bool {
+        self.resume_keepalive_after_pause
+            || self.jitter_request.as_ref().is_some_and(|(_, owner)| owner.strong_count() != 0)
+            || self.written_jitter != JitterBuffer::Standard
+    }
+
+    fn pending_jitter_buffer(&self) -> Option<JitterBuffer> {
+        if self.safe_mode || !self.is_aap_open() || self.aap_stage != AapInitStage::Subscribed
+            || matches!(self.last_tx, Some(LastTx::Jitter(_)))
+        {
+            return None;
+        }
+        let target = self.studio_jitter_change()?;
+        let exhausted = self.failed_jitter.is_some_and(|(mode, attempts)| {
+            mode == target && attempts >= MAX_JITTER_ATTEMPTS
+        });
+        (!exhausted).then_some(target)
+    }
+
+    fn studio_jitter_change(&self) -> Option<JitterBuffer> {
+        let target = match &self.jitter_request {
+            Some((mode, owner)) if owner.strong_count() != 0 && !self.studio_wait_for_stream => *mode,
+            _ => JitterBuffer::Standard,
+        };
+        (target != self.written_jitter).then_some(target)
+    }
+
+    /// Only the Bulk OUT worker can commit a write. AAP may close while the
+    /// same physical ACL is still alive, including during the final restore.
+    pub fn complete_jitter_write(&mut self) {
+        let mode = match self.last_tx.take() {
+            Some(LastTx::RestoreBeforeClose { .. }) => JitterBuffer::Standard,
+            Some(LastTx::Jitter(mode)) => mode,
+            _ => return,
+        };
+        self.resume_keepalive_after_pause = mode == JitterBuffer::Standard
+            && self.written_jitter != JitterBuffer::Standard
+            && self.avdtp.streaming.is_some();
+        self.written_jitter = mode;
+        self.failed_jitter = None;
+    }
+
+    fn release_buffer_owner(&mut self) {
+        // Keep the last completed value and any in-flight write on this ACL.
+        // If restoration fails, a new subscription must try Standard again.
+        self.jitter_request = None;
+        self.studio_wait_for_stream = false;
+        self.failed_jitter = None;
     }
 
     pub fn queue_motion_poll(&mut self, request: Weak<()>) {
@@ -474,21 +772,45 @@ impl L2capMitm {
         if self.windows_fragment_remaining != 0 || self.at_classic_credit_cap() {
             return None;
         }
-        // Materialize the single-fragment poll only when we can submit it now.
-        if self.tx_queue.is_empty() {
-            let _live = self.motion_poll.take()?.upgrade()?;
-            self.queue_aap_payload(&MAX2_MOTION_POLL).ok()?;
-        }
-        let packet = self.tx_queue.pop_front()?;
+        // Both controls fit into one fragment. Re-evaluate the live request only
+        // after queued signaling and control traffic and when a credit is free.
+        let (packet, tx) = match self.tx_queue.pop_front() {
+            Some(QueuedAcl::Packet(packet)) => (packet, LastTx::Target),
+            Some(QueuedAcl::RestoreBeforeClose { cid, attempts }) => {
+                let packet = self.control_packet(cid, &JitterBuffer::Standard.encode())?;
+                (packet, LastTx::RestoreBeforeClose { cid, attempts })
+            }
+            None => {
+                let L2capState::Open { remote_cid } = self.state else {
+                    return None;
+                };
+                if let Some(target) = self.pending_jitter_buffer() {
+                    let packet = self.control_packet(remote_cid, &target.encode())?;
+                    (packet, LastTx::Jitter(target))
+                } else {
+                    let _live = self.motion_poll.take()?.upgrade()?;
+                    let packet = self.control_packet(remote_cid, &MAX2_MOTION_POLL)?;
+                    (packet, LastTx::Motion)
+                }
+            }
+        };
         self.in_flight.push_back(AclOwner::Aap);
-        self.last_tx = Some(LastTx::Target);
+        self.last_tx = Some(tx);
         Some(packet)
+    }
+
+    fn control_packet(&mut self, cid: u16, payload: &[u8]) -> Option<Vec<u8>> {
+        let handle = self.acl_handle?;
+        self.packets_tx = self.packets_tx.saturating_add(1);
+        // PB=0, a single non-flushable packet even at the minimum ACL MTU.
+        debug_assert!(payload.len() + 4 <= 27);
+        Some(build_acl_l2cap(handle, cid, payload))
     }
 
     pub fn next_is_continuation(&self) -> bool {
         self.tx_queue
             .front()
-            .is_some_and(|acl| acl[1] & 0x30 == 0x10)
+            .is_some_and(|tx| matches!(tx, QueuedAcl::Packet(acl) if acl[1] & 0x30 == 0x10))
     }
 
     /// Returns true if this write belongs to a tracked Classic handle and needs rollback on failure.
@@ -508,7 +830,8 @@ impl L2capMitm {
         }
         let data = &acl[4..];
         let pb = (flags >> 12) & 3;
-        self.inspect_windows_avdtp_tx(pb, data);
+        self.last_tx = Some(LastTx::Target);
+        self.inspect_avdtp(true, pb, data);
         self.windows_fragment_remaining = match pb {
             1 => self.windows_fragment_remaining.saturating_sub(data.len()),
             0 | 2 if data.len() >= 2 => {
@@ -518,28 +841,63 @@ impl L2capMitm {
             _ => 0,
         };
         self.in_flight.push_back(AclOwner::Windows);
-        self.last_tx = Some(LastTx::Target);
         true
+    }
+
+    pub fn finish_bulk_write(&mut self) {
+        self.last_tx = None;
+    }
+
+    pub fn awaiting_avdtp_write(&self) -> bool {
+        !self.avdtp.deferred.is_empty()
+    }
+
+    pub fn complete_avdtp_write(&mut self) {
+        for update in std::mem::take(&mut self.avdtp.deferred) {
+            match update {
+                AvdtpWrite::Connection { id, body } => {
+                    self.observe_l2cap_signal(true, L2CAP_CONN_RSP, id, &body);
+                }
+                AvdtpWrite::Disconnect { code, id, body } => {
+                    self.observe_l2cap_signal(true, code, id, &body);
+                }
+                AvdtpWrite::Reply { cid, header } => self.observe_avdtp_signal(true, cid, &header),
+            }
+        }
     }
 
     /// No later write can have started, but the interrupt reader may already have completed
     /// earlier packets or cleared the ledger on disconnect.
     pub fn abort_tx(&mut self) {
         match self.last_tx.take() {
+            None => return, // The handle was reset during the write.
             Some(LastTx::OtherClassic(handle)) => {
                 if let Some(cnt) = self.other_classic_in_flight.get_mut(&handle) {
                     *cnt = cnt.saturating_sub(1);
                 }
+                return;
             }
-            Some(LastTx::Target) | None => match self.in_flight.pop_back() {
-                Some(AclOwner::Windows) => self.windows_fragment_remaining = 0,
-                Some(AclOwner::Aap) => {
-                    while self.next_is_continuation() {
-                        self.tx_queue.pop_front();
-                    }
+            Some(LastTx::Jitter(mode)) => {
+                let attempts = match self.failed_jitter {
+                    Some((failed, n)) if failed == mode => n + 1,
+                    _ => 1,
+                };
+                self.failed_jitter = Some((mode, attempts));
+            }
+            Some(LastTx::RestoreBeforeClose { cid, attempts }) if attempts < MAX_JITTER_ATTEMPTS => {
+                self.tx_queue.push_front(QueuedAcl::RestoreBeforeClose { cid, attempts: attempts + 1 });
+            }
+            _ => {}
+        }
+        self.avdtp.deferred.clear();
+        match self.in_flight.pop_back() {
+            Some(AclOwner::Windows) => self.windows_fragment_remaining = 0,
+            Some(AclOwner::Aap) => {
+                while self.next_is_continuation() {
+                    self.tx_queue.pop_front();
                 }
-                None => {}
-            },
+            }
+            None => {}
         }
     }
 
@@ -556,17 +914,43 @@ impl L2capMitm {
         self.pending_incoming_acl = false;
         self.tx_queue.clear();
         self.motion_poll = None;
+        self.release_buffer_owner();
+        self.written_jitter = JitterBuffer::Standard;
+        self.resume_keepalive_after_pause = false;
         self.inbound_aap.clear();
         self.rx_reassembly.clear();
         self.rx_buffering_for_us = false;
         self.avdtp = AvdtpMonitor::default();
+        debug_assert!(self.private_channel_drained());
+    }
+
+    fn private_channel_drained(&self) -> bool {
+        self.tx_queue.is_empty()
+            && !self.in_flight.contains(&AclOwner::Aap)
+            && self.written_jitter == JitterBuffer::Standard
     }
 
     pub fn drain_diag_events(&mut self) -> Vec<String> {
         self.diag_events.drain(..).collect()
     }
 
-    fn inspect_windows_avdtp_tx(&mut self, pb: u16, data: &[u8]) {
+    fn observe_l2cap_signal(&mut self, from_windows: bool, code: u8, id: u8, data: &[u8]) {
+        let had_media = self.avdtp.media_channel.is_some();
+        let had_signaling = self.avdtp.channel.is_some();
+        self.avdtp.signaling(from_windows, code, id, data);
+        if (had_media && self.avdtp.media_channel.is_none())
+            || (had_signaling && self.avdtp.channel.is_none())
+        {
+            self.studio_wait_for_stream = true;
+            self.resume_keepalive_after_pause = false;
+            self.failed_jitter = None;
+        } else if !had_media && self.avdtp.media_channel.is_some() {
+            self.studio_wait_for_stream = false;
+        }
+    }
+
+    /// Observe complete PDUs without taking ownership of any ACL fragments.
+    fn inspect_avdtp(&mut self, from_windows: bool, pb: u16, data: &[u8]) {
         if !matches!(pb, 0 | 2) || data.len() < 4 {
             return;
         }
@@ -586,12 +970,37 @@ impl L2capMitm {
                 if off + 4 + clen > pdu.len() {
                     break;
                 }
-                self.avdtp
-                    .signaling(true, code, id, &pdu[off + 4..off + 4 + clen]);
+                let data = &pdu[off + 4..off + 4 + clen];
+                if !from_windows || !self.avdtp.defer_signaling(code, id, data) {
+                    self.observe_l2cap_signal(from_windows, code, id, data);
+                }
                 off += 4 + clen;
             }
-        } else if let Some(msg) = self.avdtp.command(cid, pdu) {
+        } else if !from_windows || !self.avdtp.defer_reply(cid, pdu) {
+            self.observe_avdtp_signal(from_windows, cid, pdu);
+        }
+    }
+
+    fn observe_avdtp_signal(&mut self, from_windows: bool, cid: u16, pdu: &[u8]) {
+        let streaming = self.avdtp.streaming.is_some();
+        let configured = self.avdtp.accepted.is_some();
+        let msg = self.avdtp.observe(from_windows, cid, pdu);
+        if (configured && self.avdtp.accepted.is_none())
+            || (streaming && self.avdtp.streaming.is_none()
+                && matches!(pdu.get(1).map(|v| v & 0x3f), Some(AVDTP_CLOSE | AVDTP_ABORT)))
+        {
+            self.studio_wait_for_stream = true;
+        } else if (!configured && self.avdtp.accepted.is_some())
+            || (!streaming && self.avdtp.streaming.is_some())
+        {
+            self.studio_wait_for_stream = false;
+        }
+        if let Some(msg) = msg {
             self.diag_events.push_back(msg);
+        }
+        if streaming != self.avdtp.streaming.is_some() {
+            self.resume_keepalive_after_pause = false;
+            self.failed_jitter = None;
         }
     }
 
@@ -619,6 +1028,14 @@ impl L2capMitm {
     pub fn disconnect_aap_cleanly(&mut self) {
         self.motion_poll = None;
         if let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) {
+            if self.written_jitter != JitterBuffer::Standard
+                || matches!(self.last_tx, Some(LastTx::Jitter(_)))
+            {
+                self.tx_queue.push_back(QueuedAcl::RestoreBeforeClose {
+                    cid: remote_cid,
+                    attempts: 1,
+                });
+            }
             let sig_id = self.alloc_sig_id();
             let mut body = Vec::with_capacity(8);
             body.push(L2CAP_DISCONN_REQ);
@@ -628,6 +1045,7 @@ impl L2capMitm {
             body.extend_from_slice(&LOCAL_AAP_CID.to_le_bytes());
             self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &body);
         }
+        self.release_buffer_owner();
         self.state = L2capState::Idle;
         self.aap_stage = AapInitStage::NotStarted;
         self.settings_burst_seen = false;
@@ -765,7 +1183,7 @@ impl L2capMitm {
     /// Returns `MitmAclRxAction::Forward` for every packet not belonging to our private L2CAP channel
     /// (zero impact on Xbox gamepad, mice, keyboards, A2DP stereo, AVRCP, SDP, RFCOMM).
     pub fn on_acl_rx(&mut self, acl: &[u8]) -> MitmAclRxAction {
-        if self.safe_mode || acl.len() < 4 {
+        if acl.len() < 4 {
             return MitmAclRxAction::Forward;
         }
         let Some(target_handle) = self.acl_handle else {
@@ -784,6 +1202,12 @@ impl L2capMitm {
             return MitmAclRxAction::Forward;
         }
         let payload = &acl[4..4 + data_len];
+        if self.safe_mode {
+            // A2DP can start, suspend or reopen while AAP is closed. Keep its
+            // signaling state current, but pass every packet through untouched.
+            self.inspect_avdtp(false, pb_flag, payload);
+            return MitmAclRxAction::Forward;
+        }
 
         match pb_flag {
             // 0b10 = First automatically flushable L2CAP fragment
@@ -799,25 +1223,9 @@ impl L2capMitm {
                 let cid = u16::from_le_bytes([payload[2], payload[3]]);
                 let body = &payload[4..];
 
-                if cid == LOCAL_AAP_CID {
-                    if body.len() >= l2cap_len {
-                        self.handle_inbound_aap_frame(&body[..l2cap_len]);
-                    } else {
-                        self.rx_reassembly.extend_from_slice(body);
-                        self.rx_expected_total_len = l2cap_len;
-                        self.rx_target_cid = cid;
-                        self.rx_buffering_for_us = true;
-                    }
-                    return MitmAclRxAction::Consume;
-                }
-
-                if cid == L2CAP_SIGNALING_CID {
-                    if body.len() >= l2cap_len {
-                        return self.process_signaling_pdu(
-                            target_handle,
-                            &body[..l2cap_len],
-                            false,
-                        );
+                if body.len() < l2cap_len {
+                    if !matches!(cid, LOCAL_AAP_CID | L2CAP_SIGNALING_CID) {
+                        return MitmAclRxAction::Forward;
                     }
                     self.rx_reassembly.extend_from_slice(body);
                     self.rx_expected_total_len = l2cap_len;
@@ -826,11 +1234,15 @@ impl L2capMitm {
                     return MitmAclRxAction::Consume;
                 }
 
-                if body.len() >= l2cap_len
-                    && let Some(msg) = self.avdtp.response(cid, &body[..l2cap_len])
-                {
-                    self.diag_events.push_back(msg);
+                let body = &body[..l2cap_len];
+                if cid == LOCAL_AAP_CID {
+                    self.handle_inbound_aap_frame(body);
+                    return MitmAclRxAction::Consume;
                 }
+                if cid == L2CAP_SIGNALING_CID {
+                    return self.process_signaling_pdu(target_handle, body, false);
+                }
+                self.observe_avdtp_signal(false, cid, body);
                 MitmAclRxAction::Forward
             }
             // 0b01 = Continuing L2CAP fragment
@@ -904,7 +1316,7 @@ impl L2capMitm {
             }
             let cmd_slice = &sig_pdu[offset..offset + 4 + cmd_len];
             let data = &cmd_slice[4..];
-            self.avdtp.signaling(false, code, id, data);
+            self.observe_l2cap_signal(false, code, id, data);
 
             if self.maybe_handle_single_signaling_cmd(handle, code, id, data) {
                 consumed_any = true;
@@ -1079,6 +1491,7 @@ impl L2capMitm {
                 rsp.extend_from_slice(&scid.to_le_bytes());
                 self.enqueue_l2cap_pdu(handle, L2CAP_SIGNALING_CID, &rsp);
                 self.motion_poll = None;
+                self.release_buffer_owner();
                 self.state = L2capState::Idle;
                 self.aap_stage = AapInitStage::NotStarted;
                 self.settings_burst_seen = false;
@@ -1107,6 +1520,10 @@ impl L2capMitm {
 
     fn handle_inbound_aap_frame(&mut self, aap_bytes: &[u8]) {
         self.packets_rx = self.packets_rx.saturating_add(1);
+        if is_jitter_buffer_control(aap_bytes) && aap_bytes.len() == 11 {
+            let ms = u32::from_le_bytes(aap_bytes[7..11].try_into().unwrap());
+            self.diag_events.push_back(format!("A2DP: AirPods reported jitter buffer {ms} ms"));
+        }
 
         // Advance staged Apple H2 AAP initialization cleanly upon each ACK
         if let (Some(handle), L2capState::Open { remote_cid }) = (self.acl_handle, self.state) {
@@ -1174,7 +1591,7 @@ impl L2capMitm {
             acl.extend_from_slice(&hdr_handle.to_le_bytes());
             acl.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
             acl.extend_from_slice(chunk);
-            self.tx_queue.push_back(acl);
+            self.tx_queue.push_back(QueuedAcl::Packet(acl));
             first = false;
             offset = end;
         }
@@ -1226,8 +1643,12 @@ impl L2capMitm {
 }
 
 fn build_acl_l2cap_rx(handle: u16, cid: u16, body: &[u8]) -> Vec<u8> {
+    build_acl_l2cap((handle & 0x0FFF) | 0x2000, cid, body)
+}
+
+fn build_acl_l2cap(handle_flags: u16, cid: u16, body: &[u8]) -> Vec<u8> {
     let mut acl = Vec::with_capacity(8 + body.len());
-    acl.extend_from_slice(&((handle & 0x0FFF) | 0x2000).to_le_bytes());
+    acl.extend_from_slice(&handle_flags.to_le_bytes());
     acl.extend_from_slice(&((4 + body.len()) as u16).to_le_bytes());
     acl.extend_from_slice(&(body.len() as u16).to_le_bytes());
     acl.extend_from_slice(&cid.to_le_bytes());
@@ -1235,32 +1656,36 @@ fn build_acl_l2cap_rx(handle: u16, cid: u16, body: &[u8]) -> Vec<u8> {
     acl
 }
 
-fn describe_avdtp_codec(caps: &[u8]) -> Option<String> {
-    let mut off = 0usize;
-    while off + 2 <= caps.len() {
-        let cat = caps[off];
-        let len = caps[off + 1] as usize;
-        if off + 2 + len > caps.len() {
-            break;
-        }
-        let body = &caps[off + 2..off + 2 + len];
-        if cat == 0x07 && body.len() >= 2 {
-            let codec = body[1];
-            return Some(match codec {
-                0x00 if body.len() >= 6 => format!("SBC bitpool={}..{}", body[4], body[5]),
-                0x02 if body.len() >= 8 => {
-                    let vbr = (body[5] & 0x80) != 0;
-                    let bitrate = (u32::from(body[5] & 0x7F) << 16)
-                        | (u32::from(body[6]) << 8)
-                        | u32::from(body[7]);
-                    format!("AAC bitrate={bitrate} vbr={vbr}")
-                }
-                other => format!("codec=0x{other:02X}"),
-            });
-        }
-        off += 2 + len;
+#[cfg(test)]
+pub(crate) fn test_playback_link() -> L2capMitm {
+    let mut m = L2capMitm::new(0);
+    m.acl_handle = Some(1);
+    m.encrypted = true;
+    m.state = L2capState::Open { remote_cid: 0x42 };
+    m.aap_stage = AapInitStage::Subscribed;
+    m.avdtp.channel = Some((0x41, 0x51));
+    m.avdtp.media_channel = Some((0x43, 0x53));
+    m.avdtp.accepted = Some((
+        StreamEndpoints {
+            windows: Some(1),
+            airpods: Some(2),
+        },
+        Configuration {
+            codec: Codec::Aac {
+                bitrate: 256000,
+                vbr: true,
+            },
+            delay_reporting: Some(true),
+        },
+    ));
+    m
+}
+
+#[cfg(test)]
+impl L2capMitm {
+    pub(crate) fn playback_active(&self) -> bool {
+        self.avdtp.streaming.is_some()
     }
-    None
 }
 
 #[cfg(test)]
@@ -1283,6 +1708,369 @@ mod tests {
         m.acl_handle = Some(1);
         m.state = L2capState::Open { remote_cid: 0x0509 };
         m
+    }
+
+    fn write_jitter(m: &mut L2capMitm, mode: JitterBuffer) {
+        assert!(m.has_pending_aap_tx());
+        let acl = m.pop_tx_acl().unwrap();
+        assert_eq!(&acl[8..], mode.encode());
+        m.complete_jitter_write();
+    }
+
+    #[test]
+    fn studio_writes_while_idle_and_keeps_the_override_across_natural_restarts() {
+        let mut m = connected();
+        m.classic_max_buffers = 32;
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.channel = Some((0x41, 0x55));
+        let owner = std::sync::Arc::new(());
+        let control = |m: &mut L2capMitm, signal, response| {
+            assert!(m.begin_windows_tx(&make_acl_rx(1, 0x55, &[0x10, signal, 4])));
+            assert_eq!(m.on_acl_rx(&make_acl_rx(1, 0x41, &[response, signal])), MitmAclRxAction::Forward);
+        };
+        let expect = |m: &mut L2capMitm, mode: JitterBuffer| {
+            write_jitter(m, mode);
+            assert!(!m.has_pending_aap_tx());
+        };
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        expect(&mut m, JitterBuffer::LowLatency);
+        control(&mut m, AVDTP_START, 0x13); // rejected
+        control(&mut m, AVDTP_START, 0x22); // unmatched transaction
+        assert!(m.pop_tx_acl().is_none());
+        control(&mut m, AVDTP_START, 0x12);
+        assert!(m.pop_tx_acl().is_none());
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        expect(&mut m, JitterBuffer::Balanced);
+        control(&mut m, AVDTP_SUSPEND, 0x13);
+        assert!(m.pop_tx_acl().is_none());
+        for _ in 0..3 {
+            control(&mut m, AVDTP_SUSPEND, 0x12);
+            assert!(!m.playback_active() && m.pop_tx_acl().is_none());
+            control(&mut m, AVDTP_START, 0x12);
+            assert!(m.playback_active() && m.pop_tx_acl().is_none());
+        }
+        control(&mut m, AVDTP_SUSPEND, 0x12);
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        expect(&mut m, JitterBuffer::LowLatency);
+        drop(owner);
+        expect(&mut m, JitterBuffer::Standard);
+        control(&mut m, AVDTP_CLOSE, 0x12);
+        control(&mut m, AVDTP_START, 0x12);
+        assert!(m.pop_tx_acl().is_none());
+    }
+
+    #[test]
+    fn keepalive_waits_for_a_real_pause_after_default_or_pipe_exit() {
+        for close in [false, true] {
+            let mut m = test_playback_link();
+            m.classic_max_buffers = 32;
+            let owner = std::sync::Arc::new(());
+            assert!(!m.keepalive_suspended());
+            m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+            assert!(m.keepalive_suspended());
+            write_jitter(&mut m, JitterBuffer::LowLatency);
+            m.avdtp.streaming = Some(m.avdtp.accepted.as_ref().unwrap().0);
+            if close {
+                drop(owner);
+            } else {
+                m.set_jitter_buffer(JitterBuffer::Standard, Weak::new());
+            }
+            assert!(m.keepalive_suspended());
+            write_jitter(&mut m, JitterBuffer::Standard);
+            assert!(m.keepalive_suspended());
+            for response in [0x13, 0x12] {
+                m.begin_windows_tx(&make_acl_rx(1, 0x51, &[0x10, AVDTP_SUSPEND, 8]));
+                m.on_acl_rx(&make_acl_rx(1, 0x41, &[response, AVDTP_SUSPEND]));
+                assert_eq!(m.keepalive_suspended(), response == 0x13);
+            }
+            assert!(!m.has_pending_aap_tx());
+        }
+    }
+
+    #[test]
+    fn keepalive_can_resume_immediately_after_idle_restore_or_link_loss() {
+        let mut m = test_playback_link();
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::Balanced);
+        m.set_jitter_buffer(JitterBuffer::Standard, Weak::new());
+        write_jitter(&mut m, JitterBuffer::Standard);
+        assert!(!m.keepalive_suspended());
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::Balanced);
+        m.reset_link();
+        assert!(!m.keepalive_suspended());
+    }
+
+    #[test]
+    fn losing_only_the_media_channel_restores_studio() {
+        let mut m = test_playback_link();
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        m.begin_windows_tx(&make_acl_rx(1, 0x51, &[0x20, AVDTP_START, 8]));
+        m.on_acl_rx(&make_acl_rx(1, 0x41, &[0x22, AVDTP_START]));
+        write_jitter(&mut m, JitterBuffer::LowLatency);
+        let disconnect = |peer| make_acl_rx(1, 1, &[6, 3, 4, 0, 0x43, 0, peer, 0]);
+        assert_eq!(m.on_acl_rx(&disconnect(0x54)), MitmAclRxAction::Forward);
+        assert!(m.playback_active());
+        assert_eq!(m.on_acl_rx(&disconnect(0x53)), MitmAclRxAction::Forward);
+        assert!(!m.playback_active());
+        assert_eq!(m.avdtp.channel, Some((0x41, 0x51)));
+        write_jitter(&mut m, JitterBuffer::Standard);
+    }
+
+    #[test]
+    fn failed_media_accept_keeps_standard_until_a_successful_retry() {
+        let mut m = test_playback_link();
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::Ms40, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::Ms40);
+        m.on_acl_rx(&make_acl_rx(1, 1, &[6, 3, 4, 0, 0x43, 0, 0x53, 0]));
+        write_jitter(&mut m, JitterBuffer::Standard);
+        m.on_acl_rx(&make_acl_rx(1, 1, &[2, 4, 4, 0, 0x19, 0, 0x54, 0]));
+        let accept = make_acl_rx(1, 1, &[3, 4, 8, 0, 0x44, 0, 0x54, 0, 0, 0, 0, 0]);
+        assert!(m.begin_windows_tx(&accept) && m.awaiting_avdtp_write());
+        m.abort_tx();
+        assert!(m.avdtp.media_channel.is_none() && !m.has_pending_aap_tx());
+        assert!(m.begin_windows_tx(&accept));
+        assert!(!m.has_pending_aap_tx());
+        m.complete_avdtp_write();
+        assert_eq!(m.avdtp.media_channel, Some((0x44, 0x54)));
+        write_jitter(&mut m, JitterBuffer::Ms40);
+    }
+
+    #[test]
+    fn outbound_disconnect_waits_for_a_complete_write_and_handles_compound_signaling() {
+        for code in [L2CAP_DISCONN_REQ, L2CAP_DISCONN_RSP] {
+            let mut m = test_playback_link();
+            m.avdtp.streaming = Some(m.avdtp.accepted.as_ref().unwrap().0);
+            let owner = std::sync::Arc::new(());
+            m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+            write_jitter(&mut m, JitterBuffer::LowLatency);
+            let mut signals = Vec::new();
+            for (local, peer) in [(0x41, 0x51), (0x43, 0x53), (0x45, 0x56)] {
+                let (a, b) = if code == L2CAP_DISCONN_REQ { (peer, local) } else { (local, peer) };
+                signals.extend([code, local, 4, 0, a, 0, b, 0]);
+            }
+            let acl = make_acl_rx(1, 1, &signals);
+            assert!(m.begin_windows_tx(&acl) && m.awaiting_avdtp_write());
+            m.abort_tx();
+            assert_eq!(m.avdtp.media_channel, Some((0x43, 0x53)));
+            assert!(m.playback_active() && !m.has_pending_aap_tx());
+            assert!(m.begin_windows_tx(&acl));
+            m.complete_avdtp_write();
+            assert!(m.avdtp.channel.is_none() && m.avdtp.media_channel.is_none());
+            write_jitter(&mut m, JitterBuffer::Standard);
+        }
+    }
+
+    #[test]
+    fn airpods_can_suspend_and_resume_a_windows_stream_with_distinct_seids() {
+        let mut m = connected();
+        m.classic_max_buffers = 32;
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.channel = Some((0x41, 0x55));
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        let windows = |m: &mut L2capMitm, pdu: &[u8]| {
+            assert!(m.begin_windows_tx(&make_acl_rx(1, 0x55, pdu)));
+            if m.awaiting_avdtp_write() {
+                m.complete_avdtp_write();
+            }
+        };
+        let airpods = |m: &mut L2capMitm, pdu: &[u8]| {
+            assert_eq!(m.on_acl_rx(&make_acl_rx(1, 0x41, pdu)), MitmAclRxAction::Forward);
+        };
+        // AirPods SEID 1, Windows SEID 3.
+        windows(&mut m, &[0x10, AVDTP_SET_CONFIGURATION, 4, 12, 7, 6, 0, 0, 0x21, 0x15, 2, 35]);
+        airpods(&mut m, &[0x12, AVDTP_SET_CONFIGURATION]);
+        windows(&mut m, &[0x20, AVDTP_START, 4]);
+        airpods(&mut m, &[0x22, AVDTP_START]);
+        write_jitter(&mut m, JitterBuffer::LowLatency);
+
+        // A different Windows endpoint and a rejected suspend must not stop it.
+        airpods(&mut m, &[0x30, AVDTP_SUSPEND, 4]);
+        windows(&mut m, &[0x32, AVDTP_SUSPEND]);
+        assert!(!m.has_pending_aap_tx());
+        // Same label and signal, opposite initiators. Reject only the Windows request.
+        windows(&mut m, &[0x40, AVDTP_SUSPEND, 4]);
+        airpods(&mut m, &[0x40, AVDTP_SUSPEND, 12]);
+        airpods(&mut m, &[0x43, AVDTP_SUSPEND]);
+        windows(&mut m, &[0x52, AVDTP_SUSPEND]);
+        assert!(!m.has_pending_aap_tx());
+        // A stalled Bulk OUT must not restore Standard or consume the transaction.
+        assert!(m.begin_windows_tx(&make_acl_rx(1, 0x55, &[0x42, AVDTP_SUSPEND])));
+        assert!(m.awaiting_avdtp_write());
+        m.abort_tx();
+        assert!(!m.has_pending_aap_tx());
+        windows(&mut m, &[0x42, AVDTP_SUSPEND]);
+        assert!(!m.playback_active() && !m.has_pending_aap_tx());
+        airpods(&mut m, &[0x50, AVDTP_START, 12]);
+        windows(&mut m, &[0x52, AVDTP_START]);
+        assert!(m.playback_active() && !m.has_pending_aap_tx());
+        airpods(&mut m, &[0x60, AVDTP_CLOSE, 12]);
+        windows(&mut m, &[0x62, AVDTP_CLOSE]);
+        write_jitter(&mut m, JitterBuffer::Standard);
+        assert!(m.avdtp.accepted.is_none());
+        windows(&mut m, &[0x70, AVDTP_SET_CONFIGURATION, 4, 12, 7, 6, 0, 0, 0x21, 0x15, 2, 35]);
+        airpods(&mut m, &[0x72, AVDTP_SET_CONFIGURATION]);
+        write_jitter(&mut m, JitterBuffer::LowLatency);
+    }
+
+    #[test]
+    fn jitter_waits_for_aap_and_credits_and_cancels_stale_requests() {
+        let mut m = connected();
+        m.avdtp.streaming = Some(StreamEndpoints { windows: None, airpods: Some(1) });
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        assert!(!m.has_pending_aap_tx());
+        m.aap_stage = AapInitStage::Subscribed;
+        m.classic_max_buffers = 1;
+        m.in_flight.push_back(AclOwner::Windows);
+        assert!(m.pop_tx_acl().is_none());
+        drop(owner);
+        m.in_flight.clear();
+        assert!(m.pop_tx_acl().is_none());
+
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::Balanced);
+        m.set_safe_mode(true);
+        m.in_flight.clear();
+        write_jitter(&mut m, JitterBuffer::Standard);
+        m.in_flight.clear();
+        assert_eq!(m.pop_tx_acl().unwrap()[8], L2CAP_DISCONN_REQ);
+        m.reset_link();
+        assert!(m.jitter_request.is_none() && !m.has_pending_aap_tx());
+    }
+
+    #[test]
+    fn failed_jitter_write_rechecks_ownership_and_restores_the_last_written_mode() {
+        let mut m = connected();
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.streaming = Some(StreamEndpoints { windows: None, airpods: Some(1) });
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        write_jitter(&mut m, JitterBuffer::LowLatency);
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        assert_eq!(&m.pop_tx_acl().unwrap()[8..], JitterBuffer::Balanced.encode());
+        assert_eq!(m.written_jitter, JitterBuffer::LowLatency);
+        drop(owner);
+        m.abort_tx();
+        assert_eq!(m.total_classic_in_flight(), 1);
+
+        let restore = m.pop_tx_acl().unwrap();
+        assert_eq!(&restore[8..], JitterBuffer::Standard.encode());
+        assert!(!m.has_pending_aap_tx());
+        m.abort_tx();
+        assert_eq!(m.written_jitter, JitterBuffer::LowLatency);
+        assert_eq!(m.total_classic_in_flight(), 1);
+        write_jitter(&mut m, JitterBuffer::Standard);
+        assert_eq!(m.written_jitter, JitterBuffer::Standard);
+        assert!(!m.has_pending_aap_tx());
+    }
+
+    #[test]
+    fn jitter_retries_are_bounded_and_a_late_write_cannot_follow_a_link_reset() {
+        let mut m = connected();
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.streaming = Some(StreamEndpoints { windows: None, airpods: Some(1) });
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        for _ in 0..MAX_JITTER_ATTEMPTS {
+            assert!(m.pop_tx_acl().is_some());
+            m.abort_tx();
+        }
+        assert_eq!(m.total_classic_in_flight(), 0);
+        assert!(!m.has_pending_aap_tx() && m.pop_tx_acl().is_none());
+        m.set_jitter_buffer(JitterBuffer::Balanced, std::sync::Arc::downgrade(&owner));
+        assert!(m.pop_tx_acl().is_some());
+        m.reset_link();
+        m.complete_jitter_write();
+        assert_eq!(m.written_jitter, JitterBuffer::Standard);
+        assert!(!m.has_pending_aap_tx());
+    }
+
+    fn reopen_aap(m: &mut L2capMitm) {
+        m.set_safe_mode(false);
+        let conn = m.pop_tx_acl().unwrap();
+        let [lo, hi] = LOCAL_AAP_CID.to_le_bytes();
+        m.on_acl_rx(&make_acl_rx(1, 1, &[3, conn[9], 8, 0, 9, 5, lo, hi, 0, 0, 0, 0]));
+        let cfg = m.pop_tx_acl().unwrap();
+        m.on_acl_rx(&make_acl_rx(1, 1, &[4, 7, 4, 0, lo, hi, 0, 0]));
+        m.on_acl_rx(&make_acl_rx(1, 1, &[5, cfg[9], 6, 0, lo, hi, 0, 0, 0, 0]));
+        m.on_acl_rx(&make_acl_rx(1, LOCAL_AAP_CID, &[1, 0, 4, 0]));
+        m.on_acl_rx(&make_acl_rx(1, LOCAL_AAP_CID, &[4, 0, 4, 0, 0x2b, 0]));
+        assert_eq!(m.aap_stage, AapInitStage::Subscribed);
+        while !m.tx_queue.is_empty() {
+            m.pop_tx_acl().unwrap();
+        }
+    }
+
+    #[test]
+    fn safe_mode_only_forgets_an_override_after_a_completed_restore_or_link_reset() {
+        for restored in [false, true] {
+            let mut m = test_playback_link();
+            m.classic_max_buffers = 32;
+            m.avdtp.streaming = Some(m.avdtp.accepted.as_ref().unwrap().0);
+            let owner = std::sync::Arc::new(());
+            m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+            write_jitter(&mut m, JitterBuffer::LowLatency);
+            m.set_safe_mode(true);
+            if restored {
+                write_jitter(&mut m, JitterBuffer::Standard);
+            } else {
+                for _ in 0..MAX_JITTER_ATTEMPTS {
+                    assert_eq!(&m.pop_tx_acl().unwrap()[8..], JitterBuffer::Standard.encode());
+                    m.abort_tx();
+                }
+                assert_eq!(m.written_jitter, JitterBuffer::LowLatency);
+            }
+            assert_eq!(m.pop_tx_acl().unwrap()[8], L2CAP_DISCONN_REQ);
+            assert!(!m.has_pending_aap_tx());
+            reopen_aap(&mut m);
+            if !restored {
+                assert_eq!(m.pending_jitter_buffer(), Some(JitterBuffer::Standard));
+                m.set_jitter_buffer(JitterBuffer::Standard, Weak::new());
+                write_jitter(&mut m, JitterBuffer::Standard);
+            }
+            assert_eq!(m.written_jitter, JitterBuffer::Standard);
+            assert!(!m.has_pending_aap_tx());
+        }
+    }
+
+    #[test]
+    fn safe_mode_retries_the_restore_before_disconnecting_even_during_a_write() {
+        let mut m = connected();
+        m.aap_stage = AapInitStage::Subscribed;
+        m.avdtp.streaming = Some(StreamEndpoints { windows: None, airpods: Some(1) });
+        let owner = std::sync::Arc::new(());
+        m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+        assert!(m.pop_tx_acl().is_some());
+        m.set_safe_mode(true);
+        m.complete_jitter_write();
+        assert_eq!(m.written_jitter, JitterBuffer::LowLatency);
+        for _ in 0..MAX_JITTER_ATTEMPTS {
+            let acl = m.pop_tx_acl().unwrap();
+            assert_eq!(&acl[6..8], &0x0509_u16.to_le_bytes());
+            assert_eq!(&acl[8..], JitterBuffer::Standard.encode());
+            m.abort_tx();
+        }
+        assert_eq!(m.pop_tx_acl().unwrap()[8], L2CAP_DISCONN_REQ);
+        assert!(!m.has_pending_aap_tx());
+    }
+
+    #[test]
+    fn buffer_reports_are_not_inferred_from_outgoing_requests() {
+        let mut m = connected();
+        let packet = JitterBuffer::LowLatency.encode();
+        m.queue_aap_payload(&packet).unwrap();
+        assert!(m.drain_diag_events().is_empty());
+        m.handle_inbound_aap_frame(&packet[..10]);
+        assert!(m.drain_diag_events().is_empty());
+        m.handle_inbound_aap_frame(&packet);
+        assert_eq!(m.drain_diag_events(), ["A2DP: AirPods reported jitter buffer 60 ms"]);
     }
 
     #[test]
@@ -1312,6 +2100,44 @@ mod tests {
         assert!(m.pop_tx_acl().is_none());
         assert_eq!(m.packets_tx, 2);
         assert_eq!(m.total_classic_in_flight(), 0);
+    }
+
+    #[test]
+    fn safe_mode_tracks_playback_without_consuming_packets_or_injecting_aap() {
+        for suspend in [false, true] {
+            let mut m = connected();
+            m.encrypted = true;
+            m.classic_max_buffers = 32;
+            let forward = |m: &mut L2capMitm, cid, body: &[u8]| {
+                assert_eq!(m.on_acl_rx(&make_acl_rx(1, cid, body)), MitmAclRxAction::Forward);
+            };
+            let enter_safe_mode = |m: &mut L2capMitm| {
+                m.set_safe_mode(true);
+                assert_eq!(m.pop_tx_acl().unwrap()[8], L2CAP_DISCONN_REQ);
+            };
+            if !suspend {
+                enter_safe_mode(&mut m);
+            }
+            // Also cover a signaling channel first opened while in game mode.
+            m.begin_windows_tx(&make_acl_rx(1, 1, &[2, 1, 4, 0, 0x19, 0, 0x41, 0]));
+            forward(&mut m, 1, &[3, 1, 8, 0, 0x55, 0, 0x41, 0, 0, 0, 0, 0]);
+            m.begin_windows_tx(&make_acl_rx(1, 0x55, &[0x10, AVDTP_START, 4]));
+            forward(&mut m, 0x41, &[0x12, AVDTP_START]);
+            assert!(m.avdtp.streaming.is_some());
+            if suspend {
+                enter_safe_mode(&mut m);
+                m.begin_windows_tx(&make_acl_rx(1, 0x55, &[0x20, AVDTP_SUSPEND, 4]));
+                forward(&mut m, 0x41, &[0x22, AVDTP_SUSPEND]);
+            }
+            forward(&mut m, LOCAL_AAP_CID, &[1, 0, 4, 0]);
+            assert!(m.pop_inbound_aap().is_none() && m.pop_tx_acl().is_none());
+
+            reopen_aap(&mut m);
+            let owner = std::sync::Arc::new(());
+            m.set_jitter_buffer(JitterBuffer::LowLatency, std::sync::Arc::downgrade(&owner));
+            assert_eq!(m.playback_active(), !suspend);
+            assert_eq!(m.pending_jitter_buffer(), Some(JitterBuffer::LowLatency));
+        }
     }
 
     #[test]
@@ -1924,6 +2750,77 @@ mod tests {
     }
 
     #[test]
+    fn delay_reporting_belongs_to_the_accepted_configuration() {
+        let mut a = AvdtpMonitor { channel: Some((0x41, 0x55)), ..Default::default() };
+        let cfg = [0x10, 3, 4, 12, 1, 0, 7, 8, 0, 2, 0x80, 1, 0x8c, 0x83, 0xe8, 0, 8, 0];
+        let report = [0x20, 13, 12, 0x06, 0x73]; // Windows SEID 3, 165.1 ms
+        a.observe(true, 0x55, &cfg);
+        assert!(a.observe(false, 0x41, &report).is_none());
+        a.observe(false, 0x41, &[0x13, 3]);
+        assert!(a.accepted.is_none());
+        a.observe(true, 0x55, &cfg);
+        let accepted = a.observe(false, 0x41, &[0x12, 3]).unwrap();
+        assert!(accepted.contains("AAC bitrate=256000 vbr=true delay_reporting=yes"));
+        assert!(a.last_delay.is_none());
+        assert_eq!(a.observe(false, 0x41, &report).unwrap(), "A2DP AVDTP DELAY_REPORT: 165.1 ms");
+        a.observe(true, 0x55, &[0x30, 5, 4, 7, 6, 0, 0, 0x21, 0x15, 2, 35]);
+        a.observe(false, 0x41, &[0x33, 5]);
+        assert_eq!(a.last_delay.unwrap().1, 1651);
+        a.observe(true, 0x55, &[0x40, 5, 4, 7, 6, 0, 0, 0x21, 0x15, 2, 35]);
+        let accepted = a.observe(false, 0x41, &[0x42, 5]).unwrap();
+        assert!(accepted.contains("SBC bitpool=2..35 delay_reporting=yes"));
+        assert!(a.last_delay.is_none());
+        a.observe(false, 0x41, &report);
+        a.observe(true, 0x55, &[0x50, 8, 4]);
+        a.observe(false, 0x41, &[0x52, 8]);
+        assert!(a.last_delay.is_none() && a.observe(false, 0x41, &report).is_none());
+    }
+
+    #[test]
+    fn delay_reports_are_directional_and_never_consume_or_inject_traffic() {
+        let mut m = connected();
+        m.avdtp.channel = Some((0x41, 0x55));
+        m.set_safe_mode(true);
+        m.tx_queue.clear();
+        let incoming = |m: &mut L2capMitm, handle, cid, pdu: &[u8]| {
+            assert_eq!(m.on_acl_rx(&make_acl_rx(handle, cid, pdu)), MitmAclRxAction::Forward);
+        };
+        // Sink initiated the configuration; Windows is still the source.
+        incoming(&mut m, 1, 0x41, &[0x10, 3, 12, 4, 8, 0, 7, 6, 0, 0, 0x21, 0x15, 2, 35]);
+        m.begin_windows_tx(&make_acl_rx(1, 0x55, &[0x12, 3]));
+        m.complete_avdtp_write();
+        m.drain_diag_events();
+        let valid = [0x20, 13, 12, 2, 128];
+        incoming(&mut m, 2, 0x41, &valid);
+        incoming(&mut m, 1, 0x55, &valid);
+        m.begin_windows_tx(&make_acl_rx(1, 0x55, &valid));
+        for bad in [
+            &valid[..4], &[0x20, 13, 12, 2, 128, 0], &[0x20, 13, 4, 2, 128],
+            &[0x22, 13, 12, 2, 128], &[0x24, 13, 12, 2, 128], &[0x20, 13, 13, 2, 128],
+        ] {
+            incoming(&mut m, 1, 0x41, bad);
+        }
+        assert!(m.avdtp.last_delay.is_none() && m.drain_diag_events().is_empty());
+        incoming(&mut m, 1, 0x41, &valid);
+        assert_eq!(m.drain_diag_events(), ["A2DP AVDTP DELAY_REPORT: 64.0 ms"]);
+        assert_eq!(m.avdtp.last_delay.unwrap().1, 640);
+        assert!(m.avdtp.streaming.is_none() && !m.has_pending_aap_tx());
+        m.reset_link();
+        assert!(m.avdtp.last_delay.is_none());
+    }
+
+    #[test]
+    fn avdtp_capabilities_are_length_checked_and_distinguish_apple_aac_eld() {
+        assert!(Configuration::parse(&[7, 6, 0, 0, 1, 2, 3, 4, 8]).is_none());
+        assert!(Configuration::parse(&[8, 1, 0]).is_none());
+        assert!(Configuration::parse(&[8, 0, 8, 0]).is_none());
+        assert!(Configuration::parse(&[7, 9, 0, 2]).is_none());
+        let c = Configuration::parse(&[8, 0, 7, 8, 0, 255, 0x4c, 0, 0, 0, 1, 0x80]).unwrap();
+        assert_eq!(c.codec, Codec::AppleAacEld);
+        assert_eq!(c.delay_reporting, Some(true));
+    }
+
+    #[test]
     fn avdtp_start_uses_only_accepted_configuration_after_media_reset() {
         let mut m = connected();
         let forward = |m: &mut L2capMitm, cid, body: &[u8]| {
@@ -1939,6 +2836,7 @@ mod tests {
             1,
             &[3, 1, 8, 0, 0x41, 0, 0x55, 0, 0, 0, 0, 0],
         ));
+        m.complete_avdtp_write();
         let command = |m: &mut L2capMitm, body: &[u8]| {
             assert!(m.begin_windows_tx(&make_acl_rx(1, 0x55, body)));
         };
@@ -1956,7 +2854,7 @@ mod tests {
         let aac = "AAC bitrate=205125 vbr=false";
         assert_eq!(
             m.drain_diag_events(),
-            [format!("A2DP AVDTP configuration accepted: {aac}")]
+            [format!("A2DP AVDTP configuration accepted: {aac} delay_reporting=no")]
         );
 
         // Media disconnect has local 0x55, identical to the remote signaling CID.
@@ -1981,7 +2879,7 @@ mod tests {
             m.drain_diag_events(),
             [
                 "A2DP AVDTP RECONFIGURE: SBC bitpool=2..35 (requested)",
-                "A2DP AVDTP configuration accepted: SBC bitpool=2..35",
+                "A2DP AVDTP configuration accepted: SBC bitpool=2..35 delay_reporting=no",
                 "A2DP AVDTP START accepted: SBC bitpool=2..35",
             ]
         );
@@ -2011,6 +2909,7 @@ mod tests {
         // Disconnect first AVDTP signaling channel and open a new one after A2DP reset.
         let disc = make_acl_rx(0x0002, L2CAP_SIGNALING_CID, &[0x06, 0x12, 0x04, 0x00, 0x55, 0x00, 0x41, 0x00]);
         m.begin_windows_tx(&disc);
+        m.complete_avdtp_write();
         let sig_req2 = make_acl_rx(0x0002, L2CAP_SIGNALING_CID, &[0x02, 0x13, 0x04, 0x00, 0x19, 0x00, 0x42, 0x00]);
         m.begin_windows_tx(&sig_req2);
         let sig_rsp2 = make_acl_rx(0x0002, L2CAP_SIGNALING_CID, &[0x03, 0x13, 0x08, 0x00, 0x66, 0x00, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00]);
@@ -2037,23 +2936,88 @@ mod tests {
             ]
         );
     }
-}
 
-#[cfg(test)]
-#[test]
-fn closing_other_endpoint_keeps_active_codec() {
-    let mut m = AvdtpMonitor { channel: Some((64, 65)), accepted: Some((1, "AAC".into())), ..Default::default() };
-    m.command(65, &[0x10, AVDTP_CLOSE, 2 << 2]);
-    m.response(64, &[0x12, AVDTP_CLOSE]);
-    assert!(m.accepted.is_some());
-}
+    fn configured_aac() -> AvdtpMonitor {
+        let mut m = AvdtpMonitor { channel: Some((64, 65)), ..Default::default() };
+        m.command(true, &[0, AVDTP_SET_CONFIGURATION, 4, 8, 7, 8, 0, 2, 0x80, 1, 0x8c, 3, 0x21, 0x45]);
+        m.response(false, &[2, AVDTP_SET_CONFIGURATION]).unwrap();
+        m
+    }
 
-#[cfg(test)]
-#[test]
-fn non_codec_reconfigure_preserves_audio_format() {
-    let mut m = AvdtpMonitor { channel: Some((64, 65)), accepted: Some((1, "AAC".into())), ..Default::default() };
-    // Content protection only, no Media Codec capability.
-    m.command(65, &[0x10, AVDTP_RECONFIGURE, 4, 4, 2, 2, 0]);
-    let status = m.response(64, &[0x12, AVDTP_RECONFIGURE]).unwrap();
-    assert!(status.contains("AAC"));
+    #[test]
+    fn a_failed_media_connection_reply_can_be_retried() {
+        let mut m = test_playback_link();
+        m.avdtp.media_channel = None;
+        m.on_acl_rx(&make_acl_rx(1, 1, &[2, 4, 4, 0, 0x19, 0, 0x54, 0]));
+        let reply = make_acl_rx(1, 1, &[3, 4, 8, 0, 0x44, 0, 0x54, 0, 0, 0, 0, 0]);
+        assert!(m.begin_windows_tx(&reply));
+        m.abort_tx();
+        assert!(!m.awaiting_avdtp_write() && m.avdtp.media_channel.is_none());
+        assert!(m.begin_windows_tx(&reply));
+        assert!(m.awaiting_avdtp_write() && m.avdtp.media_channel.is_none());
+        m.complete_avdtp_write();
+        assert_eq!(m.avdtp.media_channel, Some((0x44, 0x54)));
+    }
+
+    #[test]
+    fn accepted_close_or_abort_retires_old_transactions_in_both_directions() {
+        for close in [AVDTP_ABORT, AVDTP_CLOSE] {
+            for windows in [false, true] {
+                let mut monitor = configured_aac();
+                let peer = if windows { 4 } else { 8 };
+                let local = if windows { 8 } else { 4 };
+                monitor.command(windows, &[0x10, AVDTP_START, peer]);
+                monitor.command(windows, &[0x20, AVDTP_RECONFIGURE, peer]);
+                monitor.command(!windows, &[0x30, close, local]);
+                monitor.response(windows, &[0x32, close]);
+                monitor.response(!windows, &[0x12, AVDTP_START]);
+                monitor.response(!windows, &[0x22, AVDTP_RECONFIGURE]);
+                assert!(monitor.streaming.is_none() && monitor.accepted.is_none());
+                assert!(monitor.pending.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn closing_other_endpoint_keeps_active_codec() {
+        let mut m = configured_aac();
+        m.command(true, &[0x10, AVDTP_CLOSE, 2 << 2]);
+        m.response(false, &[0x12, AVDTP_CLOSE]);
+        assert!(m.accepted.is_some());
+    }
+
+    #[test]
+    fn non_codec_reconfigure_preserves_audio_format() {
+        let mut m = configured_aac();
+        // Content protection only, no Media Codec capability.
+        m.command(true, &[0x10, AVDTP_RECONFIGURE, 4, 4, 2, 2, 0]);
+        let status = m.response(false, &[0x12, AVDTP_RECONFIGURE]).unwrap();
+        assert!(status.contains("AAC"));
+    }
+
+    #[test]
+    fn unrelated_start_and_reconfigure_preserve_both_endpoints_and_delay() {
+        let mut m = configured_aac();
+        m.observe(false, 64, &[0x20, AVDTP_DELAY_REPORT, 8, 2, 128]).unwrap();
+        let delay = m.last_delay;
+        for from_windows in [true, false] {
+            let wrong = if from_windows { 8 } else { 4 };
+            for cmd in [
+                &[0x30, AVDTP_START, wrong][..],
+                &[0x30, AVDTP_RECONFIGURE, wrong, 4, 2, 2, 0],
+                &[0x30, AVDTP_RECONFIGURE, wrong, 7, 6, 0, 0, 0x21, 0x15, 2, 35],
+            ] {
+                m.command(from_windows, cmd);
+                assert!(m.response(!from_windows, &[0x32, cmd[1]]).is_none());
+                assert!(m.streaming.is_none() && m.pending.is_empty());
+                let (pair, cfg) = m.accepted.as_ref().unwrap();
+                assert_eq!((pair.windows, pair.airpods), (Some(2), Some(1)));
+                assert!(matches!(cfg.codec, Codec::Aac { .. }));
+                assert_eq!(m.last_delay, delay);
+            }
+        }
+        m.command(false, &[0x30, AVDTP_START, 8]);
+        assert!(m.response(true, &[0x32, AVDTP_START]).unwrap().contains("AAC"));
+        assert!(m.streaming.is_some());
+    }
 }

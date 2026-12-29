@@ -13,6 +13,7 @@ use airpods_audio::studio::{
     find_wasapi_endpoint_id, reset_a2dp_after_mic,
 };
 use airpods_audio::{enforce_hd_mic_route, query_audio_status};
+use airpods_protocol::aap::JitterBuffer;
 use airpods_protocol::studio::{
     AAP_MIC_HEADER, HeadTracker, MotionRecord, OPENTRACK_DEFAULT_ADDR, encode_opentrack_udp,
     parse_aac_eld_access_units, parse_rtbuddy_motion_records,
@@ -31,6 +32,8 @@ pub struct StudioDesired {
     pub tracking: bool,
     pub opentrack: bool,
     pub spatial: bool,
+    /// Latest explicit click. Consume once so a missing reply cannot cause a send loop.
+    pub jitter_request: Option<JitterBuffer>,
     pub spatial_width_pct: u8,
 }
 
@@ -42,6 +45,7 @@ impl Default for StudioDesired {
             tracking: false,
             opentrack: false,
             spatial: false,
+            jitter_request: None,
             spatial_width_pct: 100,
         }
     }
@@ -68,6 +72,10 @@ pub struct StudioSnapshot {
     pub mic_peak: f32,
     pub angles_deg: Option<[f32; 3]>,
     pub sensor_id: Option<u8>,
+    /// None until a compatible proxy advertises Pro 3 buffer control.
+    pub jitter_buffer: Option<JitterBuffer>,
+    pub jitter_busy: bool,
+    pub jitter_timed_out: bool,
     pub last_error: Option<String>,
 }
 
@@ -178,12 +186,9 @@ impl StudioController {
         // Start cleanly with mic=false & tracking=false (0% extra battery until toggled!)
         if let Ok(mut d) = self.desired.lock() {
             *d = StudioDesired {
-                mic: false,
                 clean: initial_clean,
-                tracking: false,
-                opentrack: false,
-                spatial: false,
                 spatial_width_pct: width,
+                ..StudioDesired::default()
             };
         }
         if let Ok(mut s) = self.snapshot.lock() {
@@ -216,6 +221,7 @@ impl StudioController {
                     &on_update,
                 );
                 if let Ok(mut d) = desired.lock() {
+                    d.jitter_request = None;
                     d.mic = false;
                     d.tracking = false;
                     d.opentrack = false;
@@ -294,9 +300,16 @@ impl PipeGuard {
     }
 
     fn send_studio(&self, mic: bool, motion: u8) -> Result<(), String> {
-        use airpods_protocol::ClientToService;
+        self.send(&airpods_protocol::ClientToService::Studio { mic, motion })
+    }
+
+    fn send_jitter_buffer(&self, mode: JitterBuffer, request_id: u64) -> Result<(), String> {
+        self.send(&airpods_protocol::ClientToService::SetJitterBuffer { mode, request_id })
+    }
+
+    fn send(&self, command: &airpods_protocol::ClientToService) -> Result<(), String> {
         use windows::Win32::Storage::FileSystem::WriteFile;
-        let mut line = serde_json::to_string(&ClientToService::Studio { mic, motion })
+        let mut line = serde_json::to_string(command)
             .map_err(|e| format!("IPC serialize: {e}"))?;
         line.push('\n');
         let mut written = 0u32;
@@ -390,6 +403,39 @@ const A2DP_START_RESET_WAIT: Duration = Duration::from_millis(450);
 // Keep the same pipe owner and give one more request a chance to complete.
 const CATALOG_WAIT: Duration = Duration::from_millis(2500);
 
+const JITTER_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct JitterRequests {
+    last_id: u64,
+    waiting: Option<(u64, Instant)>,
+}
+
+impl JitterRequests {
+    fn expire(&mut self, now: Instant) -> bool {
+        if self.waiting.is_some_and(|(_, deadline)| now >= deadline) {
+            self.waiting = None;
+            return true;
+        }
+        false
+    }
+
+    fn take_next(&mut self, desired: &mut StudioDesired, now: Instant) -> Option<(JitterBuffer, u64)> {
+        if self.waiting.is_some() {
+            return None;
+        }
+        let mode = desired.jitter_request.take()?;
+        self.last_id = self.last_id.wrapping_add(1).max(1);
+        self.waiting = Some((self.last_id, now + JITTER_ACK_TIMEOUT));
+        Some((mode, self.last_id))
+    }
+
+    fn acknowledge(&mut self, request_id: u64) -> bool {
+        // Busy and repeated selections can have the same payload as a late reply.
+        self.waiting.take_if(|(id, _)| *id == request_id).is_some()
+    }
+}
+
 struct MotionDiscovery {
     started: Instant,
     retried: bool,
@@ -469,6 +515,9 @@ fn run_studio_session(
         let mut read_buf = Vec::<u8>::with_capacity(8192);
 
         // 1. Verify AAP is connected and Safe Mode is off
+        let mut jitter_buffer = None;
+        let mut jitter_busy = false;
+        let mut jitter_requests = JitterRequests::default();
         let status_deadline = Instant::now() + Duration::from_secs(2);
         let mut got_status = false;
         while !stop.load(Ordering::Relaxed) && !got_status {
@@ -486,7 +535,9 @@ fn run_studio_session(
                         return Err("Подключите AirPods и выключите игровой режим".to_string());
                     }
                     got_status = true;
-                    break;
+                } else if let ServiceToClient::JitterBuffer { request_id: 0, requested, busy } = msg {
+                    jitter_buffer = Some(requested);
+                    jitter_busy = busy;
                 }
             }
             if !got_status {
@@ -499,6 +550,8 @@ fn run_studio_session(
 
         if let Ok(mut s) = snap.lock() {
             s.phase = StudioPhase::Running;
+            s.jitter_buffer = jitter_buffer;
+            s.jitter_busy = jitter_busy;
         }
         (on_update)();
 
@@ -546,7 +599,20 @@ fn run_studio_session(
         };
 
         while !stop.load(Ordering::Relaxed) {
-            let want = desired.lock().map(|d| *d).unwrap_or_default();
+            let now = Instant::now();
+            if jitter_requests.expire(now) {
+                if let Ok(mut s) = snap.lock() {
+                    s.jitter_timed_out = true;
+                }
+                (on_update)();
+            }
+            let (want, request) = desired.lock().map(|mut d| {
+                let request = jitter_buffer.and_then(|_| jitter_requests.take_next(&mut d, now));
+                (*d, request)
+            }).unwrap_or_default();
+            if let Some((mode, request_id)) = request {
+                pipe.send_jitter_buffer(mode, request_id)?;
+            }
             voice_dsp.set_muted(voice_ring.is_muted());
             voice_dsp.set_clean(want.clean);
 
@@ -899,6 +965,20 @@ fn run_studio_session(
                         } if !aap_connected || safe_mode => {
                             return Err("Связь AAP потеряна".to_string());
                         }
+                        ServiceToClient::JitterBuffer { request_id, requested, busy } => {
+                            // Status and capability can arrive in separate reads.
+                            let announcement = request_id == 0 && jitter_buffer.is_none();
+                            if !announcement && !jitter_requests.acknowledge(request_id) {
+                                continue;
+                            }
+                            jitter_buffer = Some(requested);
+                            if let Ok(mut s) = snap.lock() {
+                                s.jitter_buffer = jitter_buffer;
+                                s.jitter_busy = busy;
+                                s.jitter_timed_out = false;
+                            }
+                            (on_update)();
+                        }
                         ServiceToClient::AapFrame { hex, max2_motion } => {
                             let Some(raw) = decode_hex(&hex) else {
                                 continue;
@@ -1097,6 +1177,32 @@ mod tests {
         assert!(discovery.expired(started + 2 * CATALOG_WAIT));
         let mut stalled = MotionDiscovery { started, retried: false };
         assert!(!stalled.retry_due(started + 2 * CATALOG_WAIT));
+    }
+
+    #[test]
+    fn jitter_timeout_preserves_the_next_click_and_never_auto_retries() {
+        let mut requests = JitterRequests::default();
+        let mut desired = StudioDesired {
+            jitter_request: Some(JitterBuffer::LowLatency),
+            ..StudioDesired::default()
+        };
+        let now = Instant::now();
+        let deadline = now + JITTER_ACK_TIMEOUT;
+        assert_eq!(requests.take_next(&mut desired, now), Some((JitterBuffer::LowLatency, 1)));
+        desired.jitter_request = Some(JitterBuffer::Balanced);
+        assert!(requests.take_next(&mut desired, now).is_none());
+        assert!(!requests.expire(deadline - Duration::from_millis(1)));
+        assert!(requests.expire(deadline));
+        assert_eq!(requests.take_next(&mut desired, deadline), Some((JitterBuffer::Balanced, 2)));
+        assert!(!requests.acknowledge(1)); // Late Busy from the first request.
+        assert!(requests.expire(deadline + JITTER_ACK_TIMEOUT));
+        assert!(requests.take_next(&mut desired, deadline + JITTER_ACK_TIMEOUT).is_none());
+        desired.jitter_request = Some(JitterBuffer::Balanced);
+        assert_eq!(requests.take_next(&mut desired, deadline + JITTER_ACK_TIMEOUT), Some((JitterBuffer::Balanced, 3)));
+        assert!(!requests.acknowledge(0)); // Initial advertisement.
+        assert!(!requests.acknowledge(2)); // Same preset, different click.
+        assert!(requests.acknowledge(3));
+        assert!(!requests.acknowledge(3));
     }
 
     #[test]

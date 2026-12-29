@@ -146,6 +146,7 @@ pub struct AirPodsSnapshot {
     pub aap_available: bool,
     pub aap_connected: bool,
     pub safe_mode: bool,
+    pub keepalive_suspended: bool,
     pub last_disconnect_reason: Option<u8>,
     pub rssi_dbm: Option<i16>,
     pub source: TelemetrySource,
@@ -196,6 +197,7 @@ impl Default for AirPodsSnapshot {
             aap_available: false,
             aap_connected: false,
             safe_mode: false,
+            keepalive_suspended: false,
             last_disconnect_reason: None,
             rssi_dbm: None,
             source: TelemetrySource::None,
@@ -273,6 +275,7 @@ impl AirPodsSnapshot {
             && self.aap_available == other.aap_available
             && self.aap_connected == other.aap_connected
             && self.safe_mode == other.safe_mode
+            && self.keepalive_suspended == other.keepalive_suspended
             && self.last_disconnect_reason == other.last_disconnect_reason
             && self.source == other.source
             && self.audio_endpoint_active == other.audio_endpoint_active
@@ -611,6 +614,7 @@ impl TelemetryFusion {
         fresh.snapshot.classic_connected = self.snapshot.classic_connected;
         fresh.snapshot.aap_connected = self.snapshot.aap_connected;
         fresh.snapshot.safe_mode = self.snapshot.safe_mode;
+        fresh.snapshot.keepalive_suspended = self.snapshot.keepalive_suspended;
         fresh.snapshot.aap_available = self.snapshot.aap_available;
         fresh.snapshot.audio_endpoint_active = self.snapshot.audio_endpoint_active;
         fresh.snapshot.acl_connected_authoritative = self.snapshot.acl_connected_authoritative;
@@ -659,6 +663,10 @@ impl TelemetryFusion {
         self.refresh_connection(&mut events);
 
         events
+    }
+
+    pub fn set_keepalive_suspended(&mut self, suspended: bool) {
+        self.snapshot.keepalive_suspended = suspended && self.ipc_online && self.hci_acl_connected;
     }
 
     pub fn set_audio_status(&mut self, endpoint_active: bool, hfp_blocked_count: u32) {
@@ -929,6 +937,9 @@ impl TelemetryFusion {
     ) -> Vec<AirPodsEvent> {
         self.ipc_online = service_online;
         self.hci_acl_connected = acl_connected;
+        if !service_online || !acl_connected {
+            self.snapshot.keepalive_suspended = false;
+        }
         self.snapshot.safe_mode = safe_mode;
         self.snapshot.last_disconnect_reason = last_disconnect_reason;
         let mut events = self.update_aap_connection(aap_connected, now);
@@ -2457,4 +2468,20 @@ fn ble_models_do_not_share_a_live_session() {
     let later = now + Duration::from_secs(60);
     assert!(f.ingest_ble(&packet(0x2d), -45, later).is_some());
     assert_eq!(f.snapshot(later).model, AirPodsModel::AirPodsMax2);
+}
+
+#[cfg(test)]
+#[test]
+fn keepalive_hold_survives_model_correction_but_not_link_loss() {
+    let mut f = TelemetryFusion::new(FusionConfig::default());
+    let now = Instant::now();
+    f.set_ipc_status(true, true, true, false, None, now);
+    f.update_pnp(None, Some(0x2019), true, true);
+    let before = f.snapshot(now);
+    f.set_keepalive_suspended(true);
+    assert!(!before.semantic_eq(&f.snapshot(now)));
+    f.update_pnp(None, Some(0x2027), true, true);
+    assert!(f.snapshot(now).keepalive_suspended);
+    f.set_ipc_status(true, false, false, false, None, now);
+    assert!(!f.snapshot(now).keepalive_suspended);
 }

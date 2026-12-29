@@ -2,7 +2,6 @@ use crate::ipc_server::IpcServer;
 use crate::l2cap_mitm::{L2capMitm, MitmAclRxAction, MitmEventAction};
 use crate::pcap::{H4PacketType, HciDirection, PcapNgWriter};
 use crate::winusb_host::{UsbDeviceMetadata, UsbPipeError, WinUsbHost};
-use airpods_protocol::ServiceToClient;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -482,6 +481,7 @@ static UNLINK_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 // No lock is held during WinUSB I/O, so the interrupt reader can still release credits.
 #[allow(clippy::too_many_arguments)]
 fn send_next_aap_pdu(
+    ipc: &IpcServer,
     usb: &WinUsbHost,
     mitm: &Mutex<L2capMitm>,
     pcap: &Mutex<Option<PcapNgWriter>>,
@@ -508,7 +508,7 @@ fn send_next_aap_pdu(
             }
             m.pop_tx_acl()
         });
-        if wait_credit {
+        let next = if wait_credit {
             // All 7 Classic controller slots are busy; wait briefly for 0x13 to free 1 slot
             // so AAP takes the very next slot without overflowing the controller buffer pool.
             out_queue.wait_for_credit_change(
@@ -517,32 +517,28 @@ fn send_next_aap_pdu(
                 session_alive,
                 running,
             );
-            let retry = mitm.lock().ok().and_then(|mut m| {
+            mitm.lock().ok().and_then(|mut m| {
                 if !first && !m.next_is_continuation() {
                     return None;
                 }
                 m.pop_tx_acl()
-            });
-            let Some(acl) = retry else {
-                return;
-            };
-            if !transmit_aap_acl(usb, mitm, pcap, &acl, session_alive, device_lost, writer) {
-                return;
-            }
-            first = false;
-            continue;
-        }
+            })
+        } else {
+            next
+        };
         let Some(acl) = next else {
             return;
         };
-        if !transmit_aap_acl(usb, mitm, pcap, &acl, session_alive, device_lost, writer) {
+        if !transmit_aap_acl(ipc, usb, mitm, pcap, &acl, session_alive, device_lost, writer) {
             return;
         }
         first = false;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transmit_aap_acl(
+    ipc: &IpcServer,
     usb: &WinUsbHost,
     mitm: &Mutex<L2capMitm>,
     pcap: &Mutex<Option<PcapNgWriter>>,
@@ -556,8 +552,23 @@ fn transmit_aap_acl(
     {
         let _ = w.write_hci_packet(HciDirection::Sent, H4PacketType::AclData, acl);
     }
+    let jitter = acl.len() == 19 && airpods_protocol::aap::is_jitter_buffer_control(&acl[8..]);
     let result = usb.write_pipe(usb.meta.bulk_out_ep, acl);
     if matches!(result, Ok(n) if n == acl.len()) {
+        if let Ok(mut m) = mitm.lock() {
+            if jitter {
+                let held = m.keepalive_suspended();
+                m.complete_jitter_write();
+                if held != m.keepalive_suspended() {
+                    ipc.broadcast_status(&m, None);
+                }
+            }
+            m.finish_bulk_write();
+        }
+        if jitter {
+            let ms = u32::from_le_bytes(acl[15..19].try_into().unwrap());
+            println!("[aap] A2DP jitter buffer request sent: {ms} ms (0x0B)");
+        }
         return true;
     }
     if let Ok(mut m) = mitm.lock() {
@@ -567,6 +578,9 @@ fn transmit_aap_acl(
         eprintln!("[usbip] AAP Bulk OUT device disconnected ({msg}) — ending session");
         flag_device_lost(device_lost, session_alive, writer);
     } else if !matches!(result, Err(UsbPipeError::Aborted)) {
+        if jitter && matches!(result, Err(UsbPipeError::PipeStall(_))) {
+            usb.reset_pipe(usb.meta.bulk_out_ep);
+        }
         eprintln!(
             "[usbip] AAP Bulk OUT failed (expected {} bytes): {result:?}",
             acl.len()
@@ -683,6 +697,7 @@ fn run_urb_loop(
         .spawn(move || {
             while alive_out.load(Ordering::Relaxed) && run_out.load(Ordering::Relaxed) {
                 send_next_aap_pdu(
+                    &ipc_out,
                     &usb_out,
                     &mitm_out,
                     &pcap_out,
@@ -698,6 +713,7 @@ fn run_urb_loop(
                     OutNext::Exit => break,
                 };
                 let mut tracked = false;
+                let mut avdtp_write = false;
                 if job.pipe_id == usb_out.meta.bulk_out_ep {
                     if job.data.len() > 64 {
                         let n = A2DP_OUT_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -721,6 +737,7 @@ fn run_urb_loop(
                     }
                     let diags = if let Ok(mut m) = mitm_out.lock() {
                         tracked = m.begin_windows_tx(&job.data);
+                        avdtp_write = tracked && m.awaiting_avdtp_write();
                         m.drain_diag_events()
                     } else {
                         Vec::new()
@@ -738,11 +755,25 @@ fn run_urb_loop(
                 }
 
                 let result = usb_out.write_pipe(job.pipe_id, &job.data);
-                if tracked
-                    && !matches!(result, Ok(n) if n == job.data.len())
-                    && let Ok(mut m) = mitm_out.lock()
-                {
-                    m.abort_tx();
+                let written = matches!(result, Ok(n) if n == job.data.len());
+                if tracked && let Ok(mut m) = mitm_out.lock() {
+                    if !written {
+                        m.abort_tx();
+                    } else if avdtp_write {
+                        let held = m.keepalive_suspended();
+                        m.complete_avdtp_write();
+                        m.finish_bulk_write();
+                        if held != m.keepalive_suspended() {
+                            ipc_out.broadcast_status(&m, None);
+                        }
+                        let diags = m.drain_diag_events();
+                        drop(m);
+                        for msg in diags {
+                            ipc_out.broadcast_diag(msg);
+                        }
+                    } else {
+                        m.finish_bulk_write();
+                    }
                 }
                 match result {
                     Ok(n) => {
@@ -1081,6 +1112,7 @@ fn run_in_pipe_reader(
                         m.acl_handle(),
                         m.is_safe_mode(),
                         m.last_disconnect_reason(),
+                        m.keepalive_suspended(),
                     );
                     let prev_in_flight = m.total_classic_in_flight();
                     let act = m.on_hci_event(slice);
@@ -1091,6 +1123,7 @@ fn run_in_pipe_reader(
                         m.acl_handle(),
                         m.is_safe_mode(),
                         m.last_disconnect_reason(),
+                        m.keepalive_suspended(),
                     );
                     let wake =
                         m.has_pending_aap_tx() || m.total_classic_in_flight() < prev_in_flight;
@@ -1132,6 +1165,7 @@ fn run_in_pipe_reader(
                         m.acl_handle(),
                         m.is_safe_mode(),
                         m.last_disconnect_reason(),
+                        m.keepalive_suspended(),
                     );
                     let act = m.on_acl_rx(slice);
                     let mut frames = Vec::new();
@@ -1143,6 +1177,7 @@ fn run_in_pipe_reader(
                         m.acl_handle(),
                         m.is_safe_mode(),
                         m.last_disconnect_reason(),
+                        m.keepalive_suspended(),
                     );
                     (
                         act,
@@ -1281,19 +1316,7 @@ fn publish_mitm_status_throttled(mitm: &Arc<Mutex<L2capMitm>>, ipc: &IpcServer, 
     LAST_STATUS_PUBLISH_MS.store(now_ms, Ordering::Relaxed);
 
     if let Ok(m) = mitm.lock() {
-        ipc.broadcast_status(ServiceToClient::Status {
-            container: *airpods_transport::pnp::SERVICE_CONTAINER.lock().unwrap(),
-            ble_proximity: true,
-            le_scan_enabled: m.le_scan_enabled(),
-            last_disconnect_reason: m.last_disconnect_reason(),
-            aap_connected: m.is_aap_open(),
-            adapter_taken: true,
-            safe_mode: m.is_safe_mode(),
-            acl_handle: m.acl_handle(),
-            packets_rx: m.packets_rx,
-            packets_tx: m.packets_tx,
-            last_error: None,
-        });
+        ipc.broadcast_status(&m, None);
     }
 }
 
